@@ -1,27 +1,36 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
-import { loadProfiles, RunnerKindSchema, VariantLevelSchema } from "../config.ts";
+import {
+  loadProfiles,
+  resolveRouterConfig,
+  RunnerKindSchema,
+  VariantLevelSchema,
+} from "../config.ts";
+import { discoverProviders } from "../providers.ts";
 import { isCoolingDown, loadQuotaState } from "../quota.ts";
 import { executeWithFallback } from "../runners/index.ts";
-import { listOpenCodeModels } from "../runners/opencode.ts";
+import type { ProviderStatus } from "../types.ts";
 import {
   createIsolatedWorktree,
   inspectWorktreeDiff,
   removeIsolatedWorktree,
 } from "../worktree.ts";
 
-let modelCache: { at: number; ok: boolean; models: string[]; error?: string } | null = null;
-const MODEL_CACHE_TTL_MS = 60_000;
+let providerCache: { at: number; providers: ProviderStatus[] } | null = null;
+const PROVIDER_CACHE_TTL_MS = 60_000;
 
-async function getCachedOpenCodeModels(refresh: boolean) {
+async function getCachedProviders(refresh: boolean): Promise<{
+  providers: ProviderStatus[];
+  cached: boolean;
+}> {
   const now = Date.now();
-  if (!refresh && modelCache && now - modelCache.at < MODEL_CACHE_TTL_MS) {
-    return { ...modelCache, cached: true };
+  if (!refresh && providerCache && now - providerCache.at < PROVIDER_CACHE_TTL_MS) {
+    return { providers: providerCache.providers, cached: true };
   }
-  const fetched = await listOpenCodeModels();
-  modelCache = { at: now, ...fetched };
-  return { ...modelCache, cached: false };
+  const providers = await discoverProviders();
+  providerCache = { at: now, providers };
+  return { providers, cached: false };
 }
 
 export function buildResearchPrompt(query: string, paths?: string[]): string {
@@ -49,16 +58,16 @@ function errorResponse(message: string) {
 export function createAgentMeshServer(): McpServer {
   const server = new McpServer({
     name: "agent-mesh",
-    version: "0.1.0",
+    version: "0.2.0",
   });
 
   server.registerTool(
     "mesh_list_models",
     {
       description:
-        "List configured agent-mesh roles, active rate-limit cooldowns, and available OpenCode models.",
+        "List configured agent-mesh roles, complexity router config, active rate-limit cooldowns, auth errors, and auto-discovered providers/models (opencode, codex, claude, ollama).",
       inputSchema: {
-        refresh: z.boolean().optional().describe("Bypass 60s OpenCode models cache."),
+        refresh: z.boolean().optional().describe("Bypass 60s provider discovery cache."),
       },
     },
     async ({ refresh }) => {
@@ -67,20 +76,27 @@ export function createAgentMeshServer(): McpServer {
         const quota = loadQuotaState();
         const now = Date.now();
         const activeCooldowns = Object.values(quota).filter((entry) => isCoolingDown(entry, now));
-        const opencodeModels = await getCachedOpenCodeModels(Boolean(refresh));
+        const authErrors = Object.values(quota).filter((entry) => entry.authError);
+        const { providers, cached } = await getCachedProviders(Boolean(refresh));
 
         const payload = {
           profilesSource: source,
           defaultTimeoutMs: config.defaultTimeoutMs,
           roles: config.roles,
+          router: resolveRouterConfig(config),
           activeCooldowns,
-          opencodeModels: {
-            ok: opencodeModels.ok,
-            cached: opencodeModels.cached,
-            count: opencodeModels.models.length,
-            models: opencodeModels.models,
-            ...(opencodeModels.error ? { error: opencodeModels.error } : {}),
-          },
+          authErrors,
+          cached,
+          providers: providers.map((p) => ({
+            runner: p.runner,
+            installed: p.installed,
+            authenticated: p.authenticated,
+            authStatus: p.authStatus,
+            authDetail: p.authDetail,
+            ...(p.fixCommand ? { fixCommand: p.fixCommand } : {}),
+            modelCount: p.models.length,
+            models: p.models,
+          })),
         };
 
         return {
@@ -96,13 +112,13 @@ export function createAgentMeshServer(): McpServer {
     "mesh_research",
     {
       description:
-        "Run read-only codebase research using the configured research role (or an explicit OpenCode/Claude/Codex model and variant) and return concise findings with file:line citations.",
+        "Run read-only codebase research using the configured research role (or an explicit OpenCode/Codex/Claude/Ollama model and variant) and return concise findings with file:line citations.",
       inputSchema: {
         query: z.string().min(1).describe("What to find or analyze in the repository."),
         cwd: z.string().min(1).describe("Absolute path to the working directory/repository."),
         paths: z.array(z.string()).optional().describe("Optional relative paths or files to prioritize."),
         role: z.string().optional().describe('Role name from profiles.json (default: "research").'),
-        runner: RunnerKindSchema.optional().describe("Optional runner override (opencode | claude | codex)."),
+        runner: RunnerKindSchema.optional().describe("Optional runner override (opencode | codex | claude | ollama)."),
         model: z.string().optional().describe("Optional model id override (e.g. opencode/deepseek-v4.1-flash-free)."),
         variant: VariantLevelSchema.optional().describe("Optional reasoning variant (low | medium | high | max)."),
       },
@@ -138,8 +154,9 @@ export function createAgentMeshServer(): McpServer {
           .join(" | ");
 
         if (!result.ok) {
+          const authHint = result.authFixCommand ? `\nFix: ${result.authFixCommand}` : "";
           return errorResponse(
-            `[agent-mesh research failed] ${meta}\nError: ${result.error ?? "unknown error"}\n\n${result.output}`,
+            `[agent-mesh research failed] ${meta}\nError (${result.errorKind ?? "error"}): ${result.error ?? "unknown error"}${authHint}\n\n${result.output}`,
           );
         }
 
@@ -161,15 +178,19 @@ export function createAgentMeshServer(): McpServer {
     "mesh_delegate",
     {
       description:
-        "Delegate a coding, review, or verification task to a configured role or specific model/runner, optionally inside an isolated git worktree.",
+        "Delegate a coding, review, or verification task to a configured role, complexity auto-router (1..5), or specific model/runner, optionally inside an isolated git worktree.",
       inputSchema: {
         task: z.string().min(1).describe("Task specification, acceptance criteria, and test instructions."),
         cwd: z.string().min(1).describe("Absolute path to the target repository or working directory."),
         role: z
           .string()
           .optional()
-          .describe('Role name from profiles.json (default: "coder_routine"; use "checker" for review/audit).'),
-        runner: RunnerKindSchema.optional().describe("Optional runner override (opencode | claude | codex)."),
+          .describe('Role name from profiles.json (default: "coder_routine"; use "checker" for review/audit or "auto" for 1..5 complexity routing).'),
+        autoRoute: z
+          .boolean()
+          .optional()
+          .describe("Use the configured 1..5 complexity judge to select model and variant automatically when no explicit model override is given."),
+        runner: RunnerKindSchema.optional().describe("Optional runner override (opencode | codex | claude | ollama)."),
         model: z.string().optional().describe("Optional model id override."),
         variant: VariantLevelSchema.optional().describe("Optional reasoning variant (low | medium | high | max)."),
         worktree: z
@@ -182,7 +203,7 @@ export function createAgentMeshServer(): McpServer {
           .describe("Keep the isolated worktree even if no git changes were produced."),
       },
     },
-    async ({ task, cwd, role, runner, model, variant, worktree, keepWorktree }) => {
+    async ({ task, cwd, role, autoRoute, runner, model, variant, worktree, keepWorktree }) => {
       let wtInfo: Awaited<ReturnType<typeof createIsolatedWorktree>> | null = null;
       try {
         const { config } = loadProfiles();
@@ -199,6 +220,7 @@ export function createAgentMeshServer(): McpServer {
           role: targetRole,
           prompt: task,
           cwd: execCwd,
+          autoRoute: Boolean(autoRoute || targetRole === "auto"),
           override: {
             ...(runner ? { runner } : {}),
             ...(model ? { model } : {}),
@@ -235,7 +257,7 @@ export function createAgentMeshServer(): McpServer {
           };
         }
 
-        const { result, fallbackUsed, attempts } = execResult;
+        const { result, fallbackUsed, attempts, judge } = execResult;
         const summary = {
           ok: result.ok,
           role: targetRole,
@@ -245,6 +267,11 @@ export function createAgentMeshServer(): McpServer {
           durationMs: result.durationMs,
           fallbackUsed,
           attempts: attempts.length,
+          ...(judge ? { judge } : {}),
+          ...(result.errorKind && result.errorKind !== "none"
+            ? { errorKind: result.errorKind }
+            : {}),
+          ...(result.authFixCommand ? { authFixCommand: result.authFixCommand } : {}),
           ...(result.usage ? { usage: result.usage } : {}),
           ...(worktreeSummary ? { worktree: worktreeSummary } : {}),
           ...(result.error ? { error: result.error } : {}),

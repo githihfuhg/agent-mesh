@@ -1,68 +1,38 @@
 # agent-mesh
 
-Переносимое TypeScript/Bun-ядро, stdio MCP-сервер и готовый пакет инженерных скиллов для мультиагентного делегирования, не привязанный к одному главному агенту.
+Переносимое TypeScript/Bun-ядро, stdio MCP-сервер и пакет инженерных скиллов для мультиагентного делегирования, не привязанный к одному главному агенту.
 
-Сейчас можно использовать **Antigravity** (по подписке Google) как главный мозг, делегируя ресёрч, рутинный кодинг и независимое ревью в **любые модели, настроенные в OpenCode** (а также `claude` / `codex`) с авто-фолбэком по квотам и изолированными `git worktree`. При переезде на **OpenCode** в будущем ядро и набор скиллов остаются теми же — меняется только тонкий адаптер хоста.
+Сейчас можно использовать **Antigravity** (по подписке Google) как главный мозг, делегируя ресёрч, кодинг и ревью в **любые установленные провайдеры** (`opencode`, `codex`, `claude`, `ollama`) с раздельной обработкой `429`/ошибок авторизации, настраиваемым роутером сложности (`1..5`), изолированными `git worktree` и локальным Web UI.
 
-## Что внутри
-
-- `src/config.ts` — загрузка и Zod-валидация профилей (`~/.agent-mesh/profiles.json` → fallback `config/profiles.example.json`), резолв ролей (`research`, `coder_routine`, `checker`) и защита `neverDowngrade`.
-- `src/quota.ts` — персистентный трекинг `429`/лимитов (`~/.agent-mesh/state/quota.json`), экспоненциальный cooldown (`5 → 15 → 30 → 60` мин) и выбор доступных целей.
-- `src/runners/` — адаптеры под `opencode run --format json --model ... --variant ... --agent ...`, `claude`, `codex` + оркестратор `executeWithFallback`.
-- `src/worktree.ts` — изолированные `git worktree` под `~/.agent-mesh/worktrees/` для параллельных задач.
-- `src/mcp/server.ts` — MCP-сервер (`mesh_list_models`, `mesh_research`, `mesh_delegate`).
-- `src/installer.ts` & `src/cli.ts` — развёртывание 1 командой (`setup`) без внешних зависимостей и офлайн.
-- `skills/superpowers/` — завендоренный проверенный срез скиллов из [`obra/superpowers`](https://github.com/obra/superpowers) (`brainstorming`, `writing-plans`, `subagent-driven-development`, `test-driven-development`, `systematic-debugging`, `requesting-code-review`, `receiving-code-review`, `verification-before-completion`, `finishing-a-development-branch`).
-- `adapters/antigravity/` — плагин для Antigravity (`plugin.json`, `mcp_config.json`, `rules/AGENTS.md` мост к `mesh_*`, `skills/agent-mesh/SKILL.md`).
-- `adapters/opencode/` — профили агентов (`research.md`, `coder.md`, `checker.md`), мост `AGENTS.mesh-bridge.md` и пример MCP-подключения для OpenCode.
-
-## Установка 1 командой (офлайн, без внешних зависимостей)
+## Установка 1 командой (и глобальная команда `agent-mesh` в `PATH`)
 
 ```bash
 bun install
-
-# Развернуть конфиг, плагин Antigravity (MCP + мост + все скиллы) и агентов/скиллы OpenCode
 bun src/cli.ts setup
-
-# Проверить статус ролей, завендоренные скиллы и доступные модели OpenCode
-bun src/cli.ts status
 ```
 
-По умолчанию `setup` не перезаписывает уже существующий `~/.agent-mesh/profiles.json` (если нужно сбросить — передай `--force`).
+`setup` автоматически:
+1. Создаёт `~/.agent-mesh/profiles.json` (если ещё нет).
+2. Ставит глобальный шим `/opt/homebrew/bin/agent-mesh` (или `~/.local/bin/agent-mesh`), чтобы из любой папки работали команды:
+   - `agent-mesh ui` — локальный Web UI с мышкой (`http://127.0.0.1:4173`)
+   - `agent-mesh status` — роли, автоопределённые провайдеры (`opencode`, `codex`, `claude`, `ollama`), статус авторизации, cooldowns и скиллы
+   - `agent-mesh models` — все доступные модели по каждому провайдеру
+   - `agent-mesh route "описание задачи"` — тест судьи сложности на шкале `1..5`
+   - `agent-mesh tui` — опциональный клавиатурный терминальный дашборд
+3. Устанавливает плагин `agent-mesh` (MCP + мост `AGENTS.md` + 9 завендоренных скиллов `obra/superpowers`) в Antigravity и агентов/скиллы в OpenCode.
 
-## Интерактивный TUI (`bun src/cli.ts tui`)
+## Ключевые возможности
 
-Полноэкранный терминальный дашборд на Ink (переносимый — не зависит от Antigravity/OpenCode):
-
-```bash
-bun src/cli.ts tui
-```
-
-- **`[1] Roles & Models`** — правка `~/.agent-mesh/profiles.json` на лету: приоритет цепочки (`[` / `]`), переключение `variant` (`v`, с защитой `neverDowngrade`), добавление любой модели из `opencode models` с живым поиском (`a`), удаление (`x`), флаги `readOnly` (`o`) и `neverDowngrade` (`n`).
-- **`[2] Quota & Cooldowns`** — активные лимиты из `~/.agent-mesh/state/quota.json`, сброс одного (`r`) или всех (`R`) cooldown-ов.
-- **`[3] Ledger & Stats`** — агрегаты по вызовам, токенам, стоимости и задержкам из `~/.agent-mesh/logs/ledger.jsonl` (авто-обновление каждые 2.5 сек).
-
-## Мост между Superpowers и `agent-mesh`
-
-Правило [adapters/antigravity/rules/AGENTS.md](adapters/antigravity/rules/AGENTS.md) (и [adapters/opencode/AGENTS.mesh-bridge.md](adapters/opencode/AGENTS.mesh-bridge.md) для OpenCode) стыкует этапы Superpowers с ролями `agent-mesh`:
-- **Исследование (`brainstorming`, `writing-plans`):** уходит в `mesh_research` на быстрые/дешёвые модели OpenCode.
-- **Реализация (`subagent-driven-development`):** уходит в `mesh_delegate` (`role: "coder_routine"`, `worktree: true`).
-- **Ревью (`requesting-code-review`):** уходит в `mesh_delegate` (`role: "checker"`, `neverDowngrade: true`).
-
-## Ручное обновление Superpowers (опционально)
-
-Скиллы завендорены в репо и не тянут ничего на лету. Если когда-нибудь захочешь подтянуть свежий срез из `obra/superpowers`:
-
-```bash
-bun src/cli.ts sync-superpowers
-git diff skills/superpowers
-```
-
-## Переезд с Antigravity на OpenCode
-
-Ядро (`~/.agent-mesh/profiles.json`, `state/quota.json`, `logs/ledger.jsonl`, `src/mcp/server.ts`) и скиллы в `~/.config/opencode/skills/` уже готовы:
-1. Подключите `agent-mesh` в `opencode.json` по примеру из [adapters/opencode/opencode.mcp.example.json](adapters/opencode/opencode.mcp.example.json).
-2. Добавьте `google/...` модели в `~/.agent-mesh/profiles.json` по мере появления поддержки в OpenCode.
+- **Автоопределение провайдеров и auth-ошибок** (`src/providers.ts`, `src/quota.ts`):
+  - Сканирует `opencode` (`opencode models`), `codex` (`codex login status` + `~/.codex/models_cache.json`), `claude` и локальный `ollama`.
+  - Отделяет `not_installed`, `auth_error` (`401`/`403`/expired login → мгновенный фолбэк + команда починки вроде `codex login`), `rate_limited` (`429` → экспоненциальный cooldown `5 → 15 → 30 → 60` мин) и `execution_error`.
+  - Для `opencode` auth-ошибки изолируются по суб-провайдеру (`opencode-provider:openai`), не блокируя бесплатные/альтернативные модели в OpenCode.
+- **Настраиваемый роутер сложности `1..5`** (`src/router.ts`, `profiles.json -> router`):
+  - Любая быстрая модель может быть судьёй (`router.judge`).
+  - `scoreMap` (`1..5`) задаёт модель и степень рассуждения (`variant`) под каждый уровень сложности (по умолчанию даже на `5` используется `high`, а не `max`).
+  - Гарды: `minDowngradeConfidence`, `minCodingScore`, `minCheckerScore` (для `checker` с `neverDowngrade`), `riskEscalationThreshold`.
+- **Локальный Web UI (`agent-mesh ui`)** (`src/web/server.ts`, `src/web/ui.html`):
+  - 4 вкладки: **Providers & Auth**, **Roles & Chains**, **Complexity Router (1–5) + Live Prompt Tester**, **Quota & Ledger**.
 
 ## Разработка
 

@@ -2,9 +2,16 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { z } from "zod";
 import { exampleProfilesPath, profilesPath } from "./paths.ts";
-import type { ProfilesConfig, RoleConfig, RunnerKind, RunnerTarget, VariantLevel } from "./types.ts";
+import type {
+  ProfilesConfig,
+  RoleConfig,
+  RouterConfig,
+  RunnerKind,
+  RunnerTarget,
+  VariantLevel,
+} from "./types.ts";
 
-export const RunnerKindSchema = z.enum(["opencode", "claude", "codex"]);
+export const RunnerKindSchema = z.enum(["opencode", "codex", "claude", "ollama"]);
 export const VariantLevelSchema = z.enum(["low", "medium", "high", "max"]);
 
 export const RunnerTargetSchema = z.object({
@@ -23,11 +30,130 @@ export const RoleConfigSchema = z.object({
   chain: z.array(RunnerTargetSchema).min(1),
 });
 
+export const ScoreTierConfigSchema = z.object({
+  label: z.string().min(1),
+  description: z.string().min(1),
+  target: RunnerTargetSchema,
+  fallback: z.array(RunnerTargetSchema).optional(),
+});
+
+const ScoreNumberSchema = z.union([
+  z.literal(1),
+  z.literal(2),
+  z.literal(3),
+  z.literal(4),
+  z.literal(5),
+]);
+
+export const RouterConfigSchema = z.object({
+  enabled: z.boolean(),
+  judge: RunnerTargetSchema,
+  minDowngradeConfidence: z.number().min(0).max(1),
+  minCodingScore: ScoreNumberSchema,
+  minCheckerScore: ScoreNumberSchema,
+  riskEscalationThreshold: z.number().min(0).max(1),
+  scoreMap: z.object({
+    "1": ScoreTierConfigSchema,
+    "2": ScoreTierConfigSchema,
+    "3": ScoreTierConfigSchema,
+    "4": ScoreTierConfigSchema,
+    "5": ScoreTierConfigSchema,
+  }),
+});
+
 export const ProfilesConfigSchema = z.object({
   version: z.literal(1),
   defaultTimeoutMs: z.number().int().positive(),
   roles: z.record(z.string().min(1), RoleConfigSchema),
+  router: RouterConfigSchema.optional(),
 });
+
+export function defaultRouterConfig(): RouterConfig {
+  return {
+    enabled: true,
+    judge: {
+      runner: "opencode",
+      agent: "research",
+      model: "opencode/deepseek-v4.1-flash-free",
+      variant: "low",
+      timeoutMs: 25_000,
+    },
+    minDowngradeConfidence: 0.7,
+    minCodingScore: 2,
+    minCheckerScore: 4,
+    riskEscalationThreshold: 0.7,
+    scoreMap: {
+      "1": {
+        label: "Trivial / Lookup",
+        description: "Read-only search, summarize a file, rename a symbol, single small lookup.",
+        target: {
+          runner: "opencode",
+          agent: "research",
+          model: "opencode/deepseek-v4.1-flash-free",
+          variant: "low",
+        },
+      },
+      "2": {
+        label: "Simple Edit / Tests",
+        description: "Small isolated bugfix, add unit tests, straightforward edit in 1-2 files.",
+        target: {
+          runner: "opencode",
+          agent: "coder",
+          model: "opencode-go/qwen3.8-flash",
+          variant: "low",
+        },
+      },
+      "3": {
+        label: "Routine Engineering",
+        description: "Well-specified feature or refactor across a few files with clear acceptance criteria.",
+        target: {
+          runner: "opencode",
+          agent: "coder",
+          model: "opencode-go/qwen3.8-max",
+          variant: "medium",
+        },
+      },
+      "4": {
+        label: "Complex Logic / Multi-File",
+        description: "Cross-module changes, non-trivial debugging, careful spec or quality review.",
+        target: {
+          runner: "codex",
+          model: "gpt-6.1-sol",
+          variant: "high",
+        },
+        fallback: [
+          {
+            runner: "opencode",
+            agent: "coder",
+            model: "opencode-go/deepseek-v4-pro",
+            variant: "high",
+          },
+        ],
+      },
+      "5": {
+        label: "Architecture / Security / Critical",
+        description: "Undecided design, race conditions, security audit, irreversible data/migrations.",
+        target: {
+          runner: "codex",
+          model: "gpt-6.2-sol",
+          variant: "high",
+        },
+        fallback: [
+          {
+            runner: "opencode",
+            agent: "checker",
+            model: "opencode-go/qwen4-max",
+            variant: "high",
+          },
+        ],
+      },
+    },
+  };
+}
+
+export function resolveRouterConfig(config: ProfilesConfig): RouterConfig {
+  return config.router ?? defaultRouterConfig();
+}
 
 export interface LoadedProfiles {
   config: ProfilesConfig;
@@ -104,7 +230,7 @@ function targetIdentity(target: RunnerTarget): string {
   return [target.runner, target.model ?? "", target.variant ?? "", target.agent ?? ""].join("|");
 }
 
-function deduplicateTargets(targets: RunnerTarget[]): RunnerTarget[] {
+export function deduplicateTargets(targets: RunnerTarget[]): RunnerTarget[] {
   const seen = new Set<string>();
   const unique: RunnerTarget[] = [];
   for (const target of targets) {
@@ -128,7 +254,10 @@ export function resolveRoleChain(
     throw new Error(`Unknown role "${role}". Available roles: ${available}`);
   }
 
-  if (!override || (!override.runner && !override.model && !override.variant && !override.agent && !override.timeoutMs)) {
+  if (
+    !override ||
+    (!override.runner && !override.model && !override.variant && !override.agent && !override.timeoutMs)
+  ) {
     return {
       roleConfig,
       chain: roleConfig.chain.map((target) => ({ ...target })),
@@ -139,15 +268,20 @@ export function resolveRoleChain(
   const defaultAgent = defaultAgentForRole(role);
   const runner: RunnerKind = override.runner ?? (override.model ? "opencode" : baseTarget.runner);
 
-  let agent = override.agent ?? (runner === "opencode" ? baseTarget.agent ?? defaultAgent : undefined);
+  let agent =
+    override.agent ?? (runner === "opencode" ? baseTarget.agent ?? defaultAgent : undefined);
   let variant = override.variant ?? baseTarget.variant;
-  let model = override.model ?? (override.runner && override.runner !== baseTarget.runner ? undefined : baseTarget.model);
+  let model =
+    override.model ??
+    (override.runner && override.runner !== baseTarget.runner ? undefined : baseTarget.model);
 
   if (roleConfig.neverDowngrade) {
     if (runner === "opencode" && (!agent || agent === "research")) {
       agent = "checker";
     }
-    const baseVariantRank = baseTarget.variant ? VARIANT_ORDER[baseTarget.variant] : VARIANT_ORDER.high;
+    const baseVariantRank = baseTarget.variant
+      ? VARIANT_ORDER[baseTarget.variant]
+      : VARIANT_ORDER.high;
     if (variant && VARIANT_ORDER[variant] < baseVariantRank) {
       variant = baseTarget.variant ?? "high";
     }
@@ -166,9 +300,10 @@ export function resolveRoleChain(
     ...(override.timeoutMs ? { timeoutMs: override.timeoutMs } : {}),
   };
 
-  // Pin to single target only if caller explicitly pinned a non-default runner without wanting role fallbacks?
-  // Prepending primaryTarget ahead of the role's configured chain preserves automatic rate-limit fallback.
-  const chain = deduplicateTargets([primaryTarget, ...roleConfig.chain.map((target) => ({ ...target }))]);
+  const chain = deduplicateTargets([
+    primaryTarget,
+    ...roleConfig.chain.map((target) => ({ ...target })),
+  ]);
 
   return { roleConfig, chain };
 }

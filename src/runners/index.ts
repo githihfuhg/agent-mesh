@@ -1,15 +1,30 @@
 import { resolveRoleChain, type RoleOverride } from "../config.ts";
 import { appendLedger } from "../ledger.ts";
-import { loadQuotaState, orderTargetsByHealth, recordRateLimit, recordSuccess } from "../quota.ts";
-import type { ProfilesConfig, RunRequest, RunResult, RunnerTarget } from "../types.ts";
+import {
+  loadQuotaState,
+  orderTargetsByHealth,
+  recordAuthError,
+  recordRateLimit,
+  recordSuccess,
+} from "../quota.ts";
+import { classifyTask } from "../router.ts";
+import type {
+  JudgeSummary,
+  ProfilesConfig,
+  RunRequest,
+  RunResult,
+  RunnerTarget,
+} from "../types.ts";
 import { runClaude } from "./claude.ts";
 import { runCodex } from "./codex.ts";
+import { runOllama } from "./ollama.ts";
 import { runOpenCode } from "./opencode.ts";
 
 export interface AttemptSummary {
   target: RunnerTarget;
   ok: boolean;
   rateLimited: boolean;
+  errorKind?: RunResult["errorKind"];
   error?: string;
 }
 
@@ -17,6 +32,7 @@ export interface ExecuteResult {
   result: RunResult;
   attempts: AttemptSummary[];
   fallbackUsed: boolean;
+  judge?: JudgeSummary;
 }
 
 export type RunTargetFn = (req: RunRequest) => Promise<RunResult>;
@@ -25,10 +41,12 @@ export async function defaultRunTarget(req: RunRequest): Promise<RunResult> {
   switch (req.target.runner) {
     case "opencode":
       return runOpenCode(req);
-    case "claude":
-      return runClaude(req);
     case "codex":
       return runCodex(req);
+    case "claude":
+      return runClaude(req);
+    case "ollama":
+      return runOllama(req);
   }
 }
 
@@ -38,20 +56,68 @@ export async function executeWithFallback(opts: {
   prompt: string;
   cwd: string;
   readOnly?: boolean;
+  autoRoute?: boolean;
   override?: RoleOverride;
   config: ProfilesConfig;
   quotaPath?: string;
   ledgerFilePath?: string;
   runTargetFn?: RunTargetFn;
+  judgeRunnerFn?: RunTargetFn;
 }): Promise<ExecuteResult> {
-  const { roleConfig, chain } = resolveRoleChain(opts.config, opts.role, opts.override);
-  const state = loadQuotaState(opts.quotaPath);
-  const { ready, coolingDown } = orderTargetsByHealth(chain, state);
+  const effectiveRole = opts.role === "auto" ? "coder_routine" : opts.role;
   const runTarget = opts.runTargetFn ?? defaultRunTarget;
 
-  // If every target is cooling down, try the one that expires soonest as a last resort.
+  let { roleConfig, chain } = resolveRoleChain(opts.config, effectiveRole, opts.override);
+  let judgeSummary: JudgeSummary | undefined;
+
+  const shouldAutoRoute =
+    (opts.autoRoute || opts.role === "auto") &&
+    !opts.override?.model &&
+    !opts.override?.runner;
+
+  if (shouldAutoRoute) {
+    const routed = await classifyTask({
+      task: opts.prompt,
+      role: effectiveRole,
+      cwd: opts.cwd,
+      config: opts.config,
+      runTargetFn: opts.judgeRunnerFn ?? runTarget,
+    });
+    judgeSummary = routed.judge;
+    chain = routed.chain;
+  }
+
+  const state = loadQuotaState(opts.quotaPath);
+  const { ready, coolingDown, blockedAuth } = orderTargetsByHealth(chain, state);
+
   const ordered =
-    ready.length > 0 ? ready : coolingDown.length > 0 ? [coolingDown[0]!.target] : chain;
+    ready.length > 0 ? ready : coolingDown.length > 0 ? [coolingDown[0]!.target] : [];
+
+  if (ordered.length === 0) {
+    const fixes = [...new Set(blockedAuth.map((b) => b.fixCommand).filter(Boolean))];
+    const details = blockedAuth
+      .map(
+        (b) =>
+          `${b.target.runner}:${b.target.model ?? "default"} (${b.fixCommand ? `fix: ${b.fixCommand}` : b.reason})`,
+      )
+      .join("; ");
+    return {
+      result: {
+        ok: false,
+        runner: chain[0]!.runner,
+        output: "",
+        durationMs: 0,
+        exitCode: 1,
+        rateLimited: false,
+        errorKind: "auth_error",
+        ...(fixes[0] ? { authFixCommand: fixes[0] } : {}),
+        error: `All configured targets are blocked by authentication errors: ${details}`,
+      },
+      attempts: [],
+      fallbackUsed: false,
+      ...(judgeSummary ? { judge: judgeSummary } : {}),
+    };
+  }
 
   const attempts: AttemptSummary[] = [];
   let lastResult: RunResult | null = null;
@@ -72,10 +138,11 @@ export async function executeWithFallback(opts: {
       target,
       ok: result.ok,
       rateLimited: result.rateLimited,
+      ...(result.errorKind ? { errorKind: result.errorKind } : {}),
       ...(result.error ? { error: result.error } : {}),
     });
 
-    const fallbackUsed = i > 0 || ready.length === 0;
+    const fallbackUsed = i > 0 || ready.length === 0 || blockedAuth.length > 0;
 
     if (result.ok) {
       recordSuccess(target, opts.quotaPath);
@@ -83,7 +150,7 @@ export async function executeWithFallback(opts: {
         {
           ts: new Date().toISOString(),
           op: opts.op,
-          role: opts.role,
+          role: effectiveRole,
           runner: target.runner,
           ...(target.model ? { model: target.model } : {}),
           ...(target.variant ? { variant: target.variant } : {}),
@@ -91,15 +158,24 @@ export async function executeWithFallback(opts: {
           durationMs: result.durationMs,
           ok: true,
           rateLimited: false,
+          errorKind: "none",
+          ...(judgeSummary ? { judge: judgeSummary } : {}),
           cwd: opts.cwd,
           ...(result.usage ? { usage: result.usage } : {}),
         },
         opts.ledgerFilePath,
       );
-      return { result, attempts, fallbackUsed };
+      return {
+        result,
+        attempts,
+        fallbackUsed,
+        ...(judgeSummary ? { judge: judgeSummary } : {}),
+      };
     }
 
-    if (result.rateLimited) {
+    if (result.errorKind === "auth_error") {
+      recordAuthError(target, result.error ?? result.output, opts.quotaPath);
+    } else if (result.rateLimited || result.errorKind === "rate_limited") {
       recordRateLimit(target, result.error ?? result.output, opts.quotaPath);
     }
 
@@ -107,7 +183,7 @@ export async function executeWithFallback(opts: {
       {
         ts: new Date().toISOString(),
         op: opts.op,
-        role: opts.role,
+        role: effectiveRole,
         runner: target.runner,
         ...(target.model ? { model: target.model } : {}),
         ...(target.variant ? { variant: target.variant } : {}),
@@ -115,13 +191,13 @@ export async function executeWithFallback(opts: {
         durationMs: result.durationMs,
         ok: false,
         rateLimited: result.rateLimited,
+        ...(result.errorKind ? { errorKind: result.errorKind } : {}),
+        ...(judgeSummary ? { judge: judgeSummary } : {}),
         cwd: opts.cwd,
         ...(result.usage ? { usage: result.usage } : {}),
       },
       opts.ledgerFilePath,
     );
-
-    // Rate limits always fail over; other execution failures also fail over to the next target in the chain.
   }
 
   return {
@@ -133,9 +209,11 @@ export async function executeWithFallback(opts: {
         durationMs: 0,
         exitCode: 1,
         rateLimited: false,
+        errorKind: "execution_error",
         error: "No targets available in role chain.",
       },
     attempts,
-    fallbackUsed: attempts.length > 1 || ready.length === 0,
+    fallbackUsed: attempts.length > 1 || ready.length === 0 || blockedAuth.length > 0,
+    ...(judgeSummary ? { judge: judgeSummary } : {}),
   };
 }

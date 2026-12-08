@@ -1,6 +1,6 @@
-import { isRateLimitError } from "../quota.ts";
+import { resolveBinary } from "../providers.ts";
 import type { RunRequest, RunResult, RunUsage } from "../types.ts";
-import { runSubprocess } from "./shared.ts";
+import { classifyRunResult, runSubprocess } from "./shared.ts";
 
 export interface ParsedOpenCodeEvents {
   text: string;
@@ -112,7 +112,8 @@ export function parseOpenCodeJsonEvents(stdout: string): ParsedOpenCodeEvents {
       }
     }
 
-    const rawCost = typeof part?.cost === "number" ? part.cost : typeof ev.cost === "number" ? ev.cost : undefined;
+    const rawCost =
+      typeof part?.cost === "number" ? part.cost : typeof ev.cost === "number" ? ev.cost : undefined;
     if (rawCost !== undefined) {
       costUsd += rawCost;
       sawCost = true;
@@ -145,8 +146,12 @@ export function parseOpenCodeJsonEvents(stdout: string): ParsedOpenCodeEvents {
 export async function listOpenCodeModels(
   timeoutMs: number = 15_000,
 ): Promise<{ ok: boolean; models: string[]; error?: string }> {
+  const binary = resolveBinary("opencode");
+  if (!binary) {
+    return { ok: false, models: [], error: "opencode binary not found in PATH" };
+  }
   try {
-    const res = await runSubprocess(["opencode", "models"], {
+    const res = await runSubprocess([binary, "models"], {
       cwd: process.cwd(),
       timeoutMs,
     });
@@ -171,8 +176,24 @@ export async function listOpenCodeModels(
 }
 
 export async function runOpenCode(req: RunRequest): Promise<RunResult> {
+  const binary = resolveBinary("opencode");
+  if (!binary) {
+    return {
+      ok: false,
+      runner: "opencode",
+      ...(req.target.model ? { model: req.target.model } : {}),
+      ...(req.target.variant ? { variant: req.target.variant } : {}),
+      output: "",
+      durationMs: 0,
+      exitCode: 127,
+      rateLimited: false,
+      errorKind: "not_installed",
+      error: "opencode CLI is not installed or not found in PATH.",
+    };
+  }
+
   const timeoutMs = req.timeoutMs ?? req.target.timeoutMs ?? 180_000;
-  const args = ["opencode", "run", "--format", "json"];
+  const args = [binary, "run", "--format", "json"];
 
   if (req.target.model) {
     args.push("--model", req.target.model);
@@ -190,17 +211,22 @@ export async function runOpenCode(req: RunRequest): Promise<RunResult> {
     const res = await runSubprocess(args, { cwd: req.cwd, timeoutMs });
     const parsed = parseOpenCodeJsonEvents(res.stdout);
     const combinedErrors = [res.stderr.trim(), parsed.errorText ?? ""].filter(Boolean).join("\n");
-    const rateLimited = isRateLimitError(`${combinedErrors}\n${parsed.text}`);
-    const ok = !res.timedOut && res.exitCode === 0 && !parsed.errorText && !rateLimited;
+    const classified = classifyRunResult({
+      runner: "opencode",
+      timedOut: res.timedOut,
+      exitCode: res.exitCode,
+      hasExplicitError: Boolean(parsed.errorText),
+      diagnosticText: `${combinedErrors}\n${parsed.text}`,
+    });
 
     const error = res.timedOut
       ? `opencode run timed out after ${timeoutMs}ms`
-      : !ok
+      : !classified.ok
         ? combinedErrors || `opencode run failed with exit code ${res.exitCode}`
         : undefined;
 
     return {
-      ok,
+      ok: classified.ok,
       runner: "opencode",
       ...(req.target.model ? { model: req.target.model } : {}),
       ...(req.target.variant ? { variant: req.target.variant } : {}),
@@ -208,12 +234,21 @@ export async function runOpenCode(req: RunRequest): Promise<RunResult> {
       rawEvents: parsed.events,
       durationMs: res.durationMs,
       exitCode: res.exitCode,
-      rateLimited,
+      rateLimited: classified.rateLimited,
+      errorKind: classified.errorKind,
+      ...(classified.authFixCommand ? { authFixCommand: classified.authFixCommand } : {}),
       ...(error ? { error } : {}),
       ...(parsed.usage ? { usage: parsed.usage } : {}),
     };
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
+    const classified = classifyRunResult({
+      runner: "opencode",
+      timedOut: false,
+      exitCode: 1,
+      hasExplicitError: true,
+      diagnosticText: message,
+    });
     return {
       ok: false,
       runner: "opencode",
@@ -222,7 +257,9 @@ export async function runOpenCode(req: RunRequest): Promise<RunResult> {
       output: "",
       durationMs: 0,
       exitCode: 1,
-      rateLimited: isRateLimitError(message),
+      rateLimited: classified.rateLimited,
+      errorKind: classified.errorKind,
+      ...(classified.authFixCommand ? { authFixCommand: classified.authFixCommand } : {}),
       error: message,
     };
   }

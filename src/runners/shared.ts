@@ -1,3 +1,11 @@
+import {
+  authFixCommandFor,
+  isAuthError,
+  isNotInstalledError,
+  isRateLimitError,
+} from "../quota.ts";
+import type { ErrorKind, RunnerKind } from "../types.ts";
+
 export interface SubprocessOutput {
   exitCode: number;
   stdout: string;
@@ -46,4 +54,41 @@ export async function runSubprocess(
   } finally {
     clearTimeout(timer);
   }
+}
+
+export interface ClassifiedError {
+  ok: boolean;
+  errorKind: ErrorKind;
+  rateLimited: boolean;
+  authFixCommand?: string;
+}
+
+export function classifyRunResult(opts: {
+  runner: RunnerKind;
+  timedOut: boolean;
+  exitCode: number;
+  hasExplicitError?: boolean;
+  diagnosticText: string;
+}): ClassifiedError {
+  if (opts.timedOut) {
+    return { ok: false, errorKind: "timeout", rateLimited: false };
+  }
+  if (isNotInstalledError(opts.diagnosticText)) {
+    return { ok: false, errorKind: "not_installed", rateLimited: false };
+  }
+  if (isAuthError(opts.diagnosticText)) {
+    return {
+      ok: false,
+      errorKind: "auth_error",
+      rateLimited: false,
+      authFixCommand: authFixCommandFor(opts.runner),
+    };
+  }
+  if (isRateLimitError(opts.diagnosticText)) {
+    return { ok: false, errorKind: "rate_limited", rateLimited: true };
+  }
+  if (opts.exitCode !== 0 || opts.hasExplicitError) {
+    return { ok: false, errorKind: "execution_error", rateLimited: false };
+  }
+  return { ok: true, errorKind: "none", rateLimited: false };
 }

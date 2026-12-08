@@ -1,0 +1,187 @@
+import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { loadProfiles, resolveRouterConfig, saveProfiles } from "../config.ts";
+import { readLedger, summarizeLedger } from "../ledger.ts";
+import { ledgerPath, profilesPath, quotaStatePath } from "../paths.ts";
+import { discoverProviders } from "../providers.ts";
+import { clearAllCooldowns, clearCooldown, loadQuotaState } from "../quota.ts";
+import { classifyTask } from "../router.ts";
+import { defaultRunTarget, type RunTargetFn } from "../runners/index.ts";
+import type { ProfilesConfig } from "../types.ts";
+
+export interface WebUiServerOptions {
+  port?: number;
+  hostname?: string;
+  openBrowser?: boolean;
+  profilesPath?: string;
+  quotaPath?: string;
+  ledgerPath?: string;
+  homeDir?: string;
+  runTargetFn?: RunTargetFn;
+}
+
+export interface WebUiServerHandle {
+  server: ReturnType<typeof Bun.serve>;
+  url: string;
+  stop: () => void;
+}
+
+function jsonResponse(data: unknown, status: number = 200): Response {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: { "Content-Type": "application/json; charset=utf-8" },
+  });
+}
+
+export async function startWebUiServer(opts?: WebUiServerOptions): Promise<WebUiServerHandle> {
+  const htmlPath = join(dirname(import.meta.path), "ui.html");
+  const htmlContent = readFileSync(htmlPath, "utf8");
+
+  const port = opts?.port ?? 4173;
+  const hostname = opts?.hostname ?? "127.0.0.1";
+  const customProfilesPath = opts?.profilesPath;
+  const customQuotaPath = opts?.quotaPath ?? quotaStatePath();
+  const customLedgerPath = opts?.ledgerPath ?? ledgerPath();
+
+  const server = Bun.serve({
+    hostname,
+    port,
+    async fetch(req) {
+      const url = new URL(req.url);
+
+      if (req.method === "GET" && url.pathname === "/") {
+        return new Response(htmlContent, {
+          headers: { "Content-Type": "text/html; charset=utf-8" },
+        });
+      }
+
+      if (req.method === "GET" && url.pathname === "/api/state") {
+        try {
+          const { config, source } = loadProfiles(customProfilesPath);
+          const hydrated: ProfilesConfig = {
+            ...config,
+            router: resolveRouterConfig(config),
+          };
+          const quotaState = loadQuotaState(customQuotaPath);
+          const ledgerSummary = summarizeLedger(readLedger(customLedgerPath));
+          const providers = await discoverProviders({
+            ...(opts?.homeDir ? { homeDir: opts.homeDir } : {}),
+            quotaPath: customQuotaPath,
+          });
+
+          return jsonResponse({
+            profilesSource: source,
+            userProfilesPath: customProfilesPath ?? profilesPath(),
+            config: hydrated,
+            quotaState,
+            ledgerSummary,
+            providers,
+          });
+        } catch (error) {
+          return jsonResponse(
+            { error: error instanceof Error ? error.message : String(error) },
+            500,
+          );
+        }
+      }
+
+      if (req.method === "POST" && url.pathname === "/api/providers/rescan") {
+        try {
+          const providers = await discoverProviders({
+            ...(opts?.homeDir ? { homeDir: opts.homeDir } : {}),
+            quotaPath: customQuotaPath,
+          });
+          return jsonResponse({ providers });
+        } catch (error) {
+          return jsonResponse(
+            { error: error instanceof Error ? error.message : String(error) },
+            500,
+          );
+        }
+      }
+
+      if (req.method === "PUT" && url.pathname === "/api/config") {
+        try {
+          const body = (await req.json()) as ProfilesConfig;
+          const savedTo = saveProfiles(body, customProfilesPath);
+          const { config } = loadProfiles(savedTo);
+          return jsonResponse({
+            ok: true,
+            savedTo,
+            config: {
+              ...config,
+              router: resolveRouterConfig(config),
+            },
+          });
+        } catch (error) {
+          return jsonResponse(
+            { error: error instanceof Error ? error.message : String(error) },
+            400,
+          );
+        }
+      }
+
+      if (req.method === "POST" && url.pathname === "/api/quota/clear") {
+        try {
+          const body = (await req.json().catch(() => ({}))) as { key?: string };
+          if (body.key) {
+            clearCooldown(body.key, customQuotaPath);
+          } else {
+            clearAllCooldowns(customQuotaPath);
+          }
+          return jsonResponse({ ok: true, quotaState: loadQuotaState(customQuotaPath) });
+        } catch (error) {
+          return jsonResponse(
+            { error: error instanceof Error ? error.message : String(error) },
+            400,
+          );
+        }
+      }
+
+      if (req.method === "POST" && url.pathname === "/api/router/test") {
+        try {
+          const body = (await req.json()) as { task?: string; role?: string };
+          if (!body.task?.trim()) {
+            return jsonResponse({ error: "Missing task text" }, 400);
+          }
+          const { config } = loadProfiles(customProfilesPath);
+          const routed = await classifyTask({
+            task: body.task.trim(),
+            role: body.role?.trim() || "coder_routine",
+            cwd: process.cwd(),
+            config: { ...config, router: resolveRouterConfig(config) },
+            runTargetFn: opts?.runTargetFn ?? defaultRunTarget,
+          });
+          return jsonResponse({
+            judge: routed.judge,
+            selectedTarget: routed.chain[0] ?? null,
+            chain: routed.chain,
+          });
+        } catch (error) {
+          return jsonResponse(
+            { error: error instanceof Error ? error.message : String(error) },
+            500,
+          );
+        }
+      }
+
+      return jsonResponse({ error: "Not found" }, 404);
+    },
+  });
+
+  const serverUrl = `http://${hostname}:${server.port}`;
+
+  if (opts?.openBrowser !== false && process.platform === "darwin") {
+    try {
+      Bun.spawn(["open", serverUrl], { stdout: "ignore", stderr: "ignore" });
+    } catch {
+      // Best effort.
+    }
+  }
+
+  return {
+    server,
+    url: serverUrl,
+    stop: () => server.stop(true),
+  };
+}

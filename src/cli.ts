@@ -1,10 +1,16 @@
 #!/usr/bin/env bun
-import { loadProfiles, RunnerKindSchema, VariantLevelSchema } from "./config.ts";
+import {
+  loadProfiles,
+  resolveRouterConfig,
+  RunnerKindSchema,
+  VariantLevelSchema,
+} from "./config.ts";
 import { initConfig, installAdapters, runSetup } from "./installer.ts";
 import { buildResearchPrompt } from "./mcp/server.ts";
+import { discoverProviders } from "./providers.ts";
 import { isCoolingDown, loadQuotaState } from "./quota.ts";
-import { executeWithFallback } from "./runners/index.ts";
-import { listOpenCodeModels } from "./runners/opencode.ts";
+import { classifyTask } from "./router.ts";
+import { defaultRunTarget, executeWithFallback } from "./runners/index.ts";
 import { listVendoredSuperpowers, syncSuperpowers } from "./superpowers.ts";
 import type { RunnerKind, VariantLevel } from "./types.ts";
 import {
@@ -59,28 +65,35 @@ function printUsage() {
   console.log(`agent-mesh CLI
 
 Usage:
-  agent-mesh tui (alias: ui)
+  agent-mesh ui [--port <n>] [--no-open]
+  agent-mesh tui
   agent-mesh setup [--antigravity] [--opencode] [--force]
   agent-mesh status
   agent-mesh models
+  agent-mesh route [--role <r>] "<task>"
   agent-mesh init-config [--force]
   agent-mesh install-adapters [--antigravity] [--opencode] [--force]
   agent-mesh sync-superpowers [--ref <branch-or-tag>]
   agent-mesh research --cwd <dir> [--role <r>] [--runner <runner>] [--model <p/m>] [--variant <v>] "<query>"
-  agent-mesh delegate --cwd <dir> [--role <r>] [--runner <runner>] [--model <p/m>] [--variant <v>] [--worktree] [--keep-worktree] "<task>"
+  agent-mesh delegate --cwd <dir> [--role <r|auto>] [--auto-route] [--runner <runner>] [--model <p/m>] [--variant <v>] [--worktree] [--keep-worktree] "<task>"
 `);
 }
 
 async function cmdStatus() {
   const { config, source } = loadProfiles();
+  const router = resolveRouterConfig(config);
   const quota = loadQuotaState();
   const now = Date.now();
   const cooling = Object.values(quota).filter((entry) => isCoolingDown(entry, now));
-  const models = await listOpenCodeModels();
+  const authBlocks = Object.values(quota).filter((entry) => entry.authError);
+  const providers = await discoverProviders();
   const superpowers = listVendoredSuperpowers();
 
   console.log(`Profiles source: ${source}`);
   console.log(`Default timeout: ${config.defaultTimeoutMs}ms`);
+  console.log(
+    `Complexity router: ${router.enabled ? "enabled" : "disabled"} (judge=${router.judge.runner}:${router.judge.model ?? "default"})`,
+  );
   console.log("Roles:");
   for (const [name, role] of Object.entries(config.roles)) {
     const targets = role.chain
@@ -94,38 +107,62 @@ async function cmdStatus() {
       .join(", ");
     console.log(`  - ${name}${tags ? ` [${tags}]` : ""}: ${targets}`);
   }
-  console.log(`Active cooldowns: ${cooling.length}`);
+  console.log("Providers:");
+  for (const p of providers) {
+    const fix = p.fixCommand ? ` | fix: ${p.fixCommand}` : "";
+    console.log(
+      `  - ${p.runner}: ${p.authStatus.toUpperCase()} (${p.models.length} models)${fix} — ${p.authDetail}`,
+    );
+  }
+  console.log(`Active cooldowns: ${cooling.length}, Auth blocks: ${authBlocks.length}`);
   for (const c of cooling) {
     const mins = Math.max(1, Math.ceil((c.cooldownUntil - now) / 60_000));
-    console.log(`  - ${c.key}: ${c.failures} failure(s), ~${mins}m left`);
+    console.log(`  - cooldown ${c.key}: ${c.failures} failure(s), ~${mins}m left`);
+  }
+  for (const a of authBlocks) {
+    console.log(`  - auth_error ${a.key}: ${a.authFixCommand ?? "check credentials"}`);
   }
   console.log(
     `Vendored Superpowers skills: ${superpowers.length}${superpowers.length > 0 ? ` (${superpowers.join(", ")})` : ""}`,
-  );
-  console.log(
-    models.ok
-      ? `OpenCode models detected: ${models.models.length}`
-      : `OpenCode models unavailable: ${models.error ?? "unknown error"}`,
   );
 }
 
 async function cmdModels() {
   const { config, source } = loadProfiles();
-  const models = await listOpenCodeModels();
+  const providers = await discoverProviders();
   console.log(`Profiles (${source}):`);
   for (const [name, role] of Object.entries(config.roles)) {
     console.log(`  ${name}: ${role.description}`);
   }
   console.log("");
-  if (!models.ok) {
-    console.error(`Failed to list OpenCode models: ${models.error}`);
+  for (const p of providers) {
+    console.log(
+      `[${p.runner}] status=${p.authStatus} models=${p.models.length}${p.fixCommand ? ` fix="${p.fixCommand}"` : ""}`,
+    );
+    for (const m of p.models) {
+      console.log(`  ${m}`);
+    }
+  }
+}
+
+async function cmdRoute(argv: string[]) {
+  const { flags, positionals } = parseArgs(argv);
+  const task = positionals.join(" ").trim();
+  if (!task) {
+    console.error("Missing task text.");
     process.exitCode = 1;
     return;
   }
-  console.log(`OpenCode models (${models.models.length}):`);
-  for (const m of models.models) {
-    console.log(`  ${m}`);
-  }
+  const role = stringFlag(flags, "role") ?? "coder_routine";
+  const { config } = loadProfiles();
+  const routed = await classifyTask({
+    task,
+    role,
+    cwd: process.cwd(),
+    config,
+    runTargetFn: defaultRunTarget,
+  });
+  console.log(JSON.stringify({ judge: routed.judge, selectedTarget: routed.chain[0], chain: routed.chain }, null, 2));
 }
 
 function cmdInitConfig(force: boolean) {
@@ -151,6 +188,7 @@ function cmdSetup(opts: { antigravity: boolean; opencode: boolean; force: boolea
       ? `Created config: ${res.config.path}`
       : `Config preserved: ${res.config.path}`,
   );
+  console.log(`Installed global CLI: ${res.bin.path}`);
   for (const line of res.adapters.actions) {
     console.log(line);
   }
@@ -165,6 +203,27 @@ async function cmdSyncSuperpowers(ref?: string) {
   console.log("Review changes with `git diff skills/superpowers` before committing.");
 }
 
+async function cmdUi(argv: string[]) {
+  const { flags } = parseArgs(argv);
+  const rawPort = stringFlag(flags, "port");
+  const port = rawPort ? Number(rawPort) : 4173;
+  const openBrowser = !boolFlag(flags, "no-open");
+
+  const { startWebUiServer } = await import("./web/server.ts");
+  const handle = await startWebUiServer({ port, openBrowser });
+  console.log(`agent-mesh Web UI running at ${handle.url}`);
+  console.log("Press Ctrl+C to stop.");
+
+  await new Promise<void>((resolve) => {
+    const shutdown = () => {
+      handle.stop();
+      resolve();
+    };
+    process.on("SIGINT", shutdown);
+    process.on("SIGTERM", shutdown);
+  });
+}
+
 async function cmdRun(op: "research" | "delegate", argv: string[]) {
   const { flags, positionals } = parseArgs(argv);
   const promptText = positionals.join(" ").trim();
@@ -176,6 +235,7 @@ async function cmdRun(op: "research" | "delegate", argv: string[]) {
 
   const cwd = stringFlag(flags, "cwd") ?? process.cwd();
   const role = stringFlag(flags, "role") ?? (op === "research" ? "research" : "coder_routine");
+  const autoRoute = boolFlag(flags, "auto-route") || role === "auto";
   const rawRunner = stringFlag(flags, "runner");
   const model = stringFlag(flags, "model");
   const rawVariant = stringFlag(flags, "variant");
@@ -202,6 +262,7 @@ async function cmdRun(op: "research" | "delegate", argv: string[]) {
       role,
       prompt: op === "research" ? buildResearchPrompt(promptText) : promptText,
       cwd: execCwd,
+      autoRoute,
       ...(op === "research" ? { readOnly: true } : {}),
       override: {
         ...(runner ? { runner } : {}),
@@ -222,9 +283,15 @@ async function cmdRun(op: "research" | "delegate", argv: string[]) {
       }
     }
 
+    const judgeNote = res.judge
+      ? ` judge=${res.judge.rawScore}->${res.judge.effectiveScore}`
+      : "";
     console.log(
-      `[agent-mesh] ok=${res.result.ok} runner=${res.result.runner} model=${res.result.model ?? "default"} durationMs=${res.result.durationMs} fallbackUsed=${res.fallbackUsed}`,
+      `[agent-mesh] ok=${res.result.ok} runner=${res.result.runner} model=${res.result.model ?? "default"} durationMs=${res.result.durationMs} fallbackUsed=${res.fallbackUsed}${judgeNote}`,
     );
+    if (res.result.authFixCommand) {
+      console.error(`Auth fix: ${res.result.authFixCommand}`);
+    }
     if (res.result.output) console.log(res.result.output);
     if (!res.result.ok) {
       if (res.result.error) console.error(`Error: ${res.result.error}`);
@@ -248,8 +315,10 @@ async function main() {
   }
 
   switch (cmd) {
-    case "tui":
-    case "ui": {
+    case "ui":
+      await cmdUi(rest);
+      break;
+    case "tui": {
       const { launchTui } = await import("./tui/index.tsx");
       await launchTui();
       break;
@@ -268,6 +337,9 @@ async function main() {
       break;
     case "models":
       await cmdModels();
+      break;
+    case "route":
+      await cmdRoute(rest);
       break;
     case "init-config": {
       const { flags } = parseArgs(rest);

@@ -9,9 +9,9 @@ Use the `agent-mesh` MCP tools whenever offloading work to external/cheaper mode
 
 ## Available Tools
 
-- `mesh_list_models`: Inspect configured roles (`research`, `coder_routine`, `checker`), active rate-limit cooldowns, and all available OpenCode `provider/model` IDs.
-- `mesh_research`: Run read-only exploration on fast/cheap models (OpenCode open-source/flash models by default, or pass explicit `model` + `variant`). Returns concise `path:line` citations.
-- `mesh_delegate`: Delegate implementation (`role: "coder_routine"`, set `worktree: true` for isolated parallel branches) or independent verification/review (`role: "checker"`).
+- `mesh_list_models`: Inspect configured roles (`research`, `coder_routine`, `checker`), complexity router (`1..5`), active cooldowns/auth blocks, and auto-discovered models across `opencode`, `codex`, `claude`, and `ollama`.
+- `mesh_research`: Run read-only exploration on fast/cheap models (or pass explicit `model` + `variant`). Returns concise `path:line` citations.
+- `mesh_delegate`: Delegate implementation (`role: "coder_routine"`, or `autoRoute: true` / `role: "auto"` for 1–5 complexity scoring; set `worktree: true` for isolated parallel branches) or independent verification/review (`role: "checker"`).
 
 ## Rules
 

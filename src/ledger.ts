@@ -16,6 +16,7 @@ export interface LedgerSummary {
   successCount: number;
   failCount: number;
   rateLimitedCount: number;
+  authErrorCount: number;
   fallbackCount: number;
   totalInputTokens: number;
   totalOutputTokens: number;
@@ -66,6 +67,7 @@ export function summarizeLedger(rows: LedgerRow[]): LedgerSummary {
   let successCount = 0;
   let failCount = 0;
   let rateLimitedCount = 0;
+  let authErrorCount = 0;
   let fallbackCount = 0;
   let totalInputTokens = 0;
   let totalOutputTokens = 0;
@@ -78,6 +80,7 @@ export function summarizeLedger(rows: LedgerRow[]): LedgerSummary {
     if (row.ok) successCount += 1;
     else failCount += 1;
     if (row.rateLimited) rateLimitedCount += 1;
+    if (row.errorKind === "auth_error") authErrorCount += 1;
     if (row.fallbackUsed) fallbackCount += 1;
 
     if (row.usage) {
@@ -107,6 +110,7 @@ export function summarizeLedger(rows: LedgerRow[]): LedgerSummary {
     successCount,
     failCount,
     rateLimitedCount,
+    authErrorCount,
     fallbackCount,
     totalInputTokens,
     totalOutputTokens,

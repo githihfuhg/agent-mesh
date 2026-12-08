@@ -1,4 +1,7 @@
 import {
+  accessSync,
+  chmodSync,
+  constants,
   copyFileSync,
   cpSync,
   existsSync,
@@ -198,9 +201,53 @@ export function installAdapters(opts?: {
   return { actions };
 }
 
+export interface GlobalBinResult {
+  path: string;
+  status: "installed" | "skipped";
+  detail?: string;
+}
+
+function defaultBinDir(homeDir: string): string {
+  const homebrew = "/opt/homebrew/bin";
+  if (existsSync(homebrew)) {
+    try {
+      accessSync(homebrew, constants.W_OK);
+      return homebrew;
+    } catch {
+      // Fallback to ~/.local/bin.
+    }
+  }
+  return join(homeDir, ".local", "bin");
+}
+
+export function installGlobalBin(opts?: {
+  binDir?: string;
+  homeDir?: string;
+  sourceRoot?: string;
+  bunPath?: string;
+}): GlobalBinResult {
+  const home = opts?.homeDir ?? homedir();
+  const root = opts?.sourceRoot ?? repoRoot();
+  const binDir = opts?.binDir ?? defaultBinDir(home);
+  const bunBin = opts?.bunPath ?? Bun.which("bun") ?? "/opt/homebrew/bin/bun";
+  const cliEntry = join(root, "src", "cli.ts");
+  const target = join(binDir, "agent-mesh");
+
+  mkdirSync(binDir, { recursive: true });
+  const script = `#!/bin/sh\nexec ${JSON.stringify(bunBin)} ${JSON.stringify(cliEntry)} "$@"\n`;
+  writeFileSync(target, script, "utf8");
+  chmodSync(target, 0o755);
+
+  return {
+    path: target,
+    status: "installed",
+  };
+}
+
 export interface SetupResult {
   config: InitConfigResult;
   adapters: InstallAdaptersResult;
+  bin: GlobalBinResult;
 }
 
 export function runSetup(opts?: {
@@ -208,8 +255,10 @@ export function runSetup(opts?: {
   opencode?: boolean;
   force?: boolean;
   homeDir?: string;
+  binDir?: string;
   profilesTargetPath?: string;
   sourceRoot?: string;
+  bunPath?: string;
 }): SetupResult {
   const config = initConfig({
     force: opts?.force,
@@ -223,5 +272,11 @@ export function runSetup(opts?: {
     homeDir: opts?.homeDir,
     sourceRoot: opts?.sourceRoot,
   });
-  return { config, adapters };
+  const bin = installGlobalBin({
+    binDir: opts?.binDir,
+    homeDir: opts?.homeDir,
+    sourceRoot: opts?.sourceRoot,
+    bunPath: opts?.bunPath,
+  });
+  return { config, adapters, bin };
 }

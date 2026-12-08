@@ -1,6 +1,6 @@
-import { isRateLimitError } from "../quota.ts";
+import { resolveBinary } from "../providers.ts";
 import type { RunRequest, RunResult, RunUsage } from "../types.ts";
-import { runSubprocess } from "./shared.ts";
+import { classifyRunResult, runSubprocess } from "./shared.ts";
 
 function parseClaudeJson(stdout: string): {
   text: string;
@@ -47,8 +47,24 @@ function parseClaudeJson(stdout: string): {
 }
 
 export async function runClaude(req: RunRequest): Promise<RunResult> {
+  const binary = resolveBinary("claude");
+  if (!binary) {
+    return {
+      ok: false,
+      runner: "claude",
+      ...(req.target.model ? { model: req.target.model } : {}),
+      ...(req.target.variant ? { variant: req.target.variant } : {}),
+      output: "",
+      durationMs: 0,
+      exitCode: 127,
+      rateLimited: false,
+      errorKind: "not_installed",
+      error: "claude CLI is not installed or not found in PATH.",
+    };
+  }
+
   const timeoutMs = req.timeoutMs ?? req.target.timeoutMs ?? 240_000;
-  const args = ["claude", "-p", req.prompt, "--output-format", "json"];
+  const args = [binary, "-p", req.prompt, "--output-format", "json"];
 
   if (req.target.model) {
     args.push("--model", req.target.model);
@@ -61,17 +77,22 @@ export async function runClaude(req: RunRequest): Promise<RunResult> {
     const res = await runSubprocess(args, { cwd: req.cwd, timeoutMs });
     const parsed = parseClaudeJson(res.stdout);
     const stderr = res.stderr.trim();
-    const rateLimited = isRateLimitError(`${stderr}\n${parsed.text}`);
-    const ok = !res.timedOut && res.exitCode === 0 && !parsed.isError && !rateLimited;
+    const classified = classifyRunResult({
+      runner: "claude",
+      timedOut: res.timedOut,
+      exitCode: res.exitCode,
+      hasExplicitError: parsed.isError,
+      diagnosticText: `${stderr}\n${parsed.text}`,
+    });
 
     const error = res.timedOut
       ? `claude timed out after ${timeoutMs}ms`
-      : !ok
+      : !classified.ok
         ? stderr || (parsed.isError ? parsed.text : `claude exited with code ${res.exitCode}`)
         : undefined;
 
     return {
-      ok,
+      ok: classified.ok,
       runner: "claude",
       ...(req.target.model ? { model: req.target.model } : {}),
       ...(req.target.variant ? { variant: req.target.variant } : {}),
@@ -79,12 +100,21 @@ export async function runClaude(req: RunRequest): Promise<RunResult> {
       ...(parsed.raw ? { rawEvents: [parsed.raw] } : {}),
       durationMs: res.durationMs,
       exitCode: res.exitCode,
-      rateLimited,
+      rateLimited: classified.rateLimited,
+      errorKind: classified.errorKind,
+      ...(classified.authFixCommand ? { authFixCommand: classified.authFixCommand } : {}),
       ...(error ? { error } : {}),
       ...(parsed.usage ? { usage: parsed.usage } : {}),
     };
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
+    const classified = classifyRunResult({
+      runner: "claude",
+      timedOut: false,
+      exitCode: 1,
+      hasExplicitError: true,
+      diagnosticText: message,
+    });
     return {
       ok: false,
       runner: "claude",
@@ -92,7 +122,9 @@ export async function runClaude(req: RunRequest): Promise<RunResult> {
       output: "",
       durationMs: 0,
       exitCode: 1,
-      rateLimited: isRateLimitError(message),
+      rateLimited: classified.rateLimited,
+      errorKind: classified.errorKind,
+      ...(classified.authFixCommand ? { authFixCommand: classified.authFixCommand } : {}),
       error: message,
     };
   }

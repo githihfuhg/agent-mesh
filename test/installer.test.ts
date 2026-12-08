@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { existsSync, lstatSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runSetup } from "../src/installer.ts";
@@ -23,18 +23,24 @@ describe("installer & vendored superpowers", () => {
 
   it("runs 1-command setup into isolated home and preserves existing profiles.json", () => {
     const profilesTarget = join(tempHome, ".agent-mesh", "profiles.json");
+    const binDir = join(tempHome, "bin");
 
     const first = runSetup({
       homeDir: tempHome,
+      binDir,
       profilesTargetPath: profilesTarget,
     });
     expect(first.config.status).toBe("created");
     expect(existsSync(profilesTarget)).toBe(true);
+    expect(first.bin.path).toBe(join(binDir, "agent-mesh"));
+    expect(existsSync(first.bin.path)).toBe(true);
+    expect((statSync(first.bin.path).mode & 0o111) !== 0).toBe(true);
 
     // Customize profiles.json and confirm second setup without --force preserves it.
     writeFileSync(profilesTarget, '{"custom": true}\n', "utf8");
     const second = runSetup({
       homeDir: tempHome,
+      binDir,
       profilesTargetPath: profilesTarget,
     });
     expect(second.config.status).toBe("exists");
