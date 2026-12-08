@@ -30,6 +30,18 @@ bun src/cli.ts status
 
 По умолчанию `setup` не перезаписывает уже существующий `~/.agent-mesh/profiles.json` (если нужно сбросить — передай `--force`).
 
+## Интерактивный TUI (`bun src/cli.ts tui`)
+
+Полноэкранный терминальный дашборд на Ink (переносимый — не зависит от Antigravity/OpenCode):
+
+```bash
+bun src/cli.ts tui
+```
+
+- **`[1] Roles & Models`** — правка `~/.agent-mesh/profiles.json` на лету: приоритет цепочки (`[` / `]`), переключение `variant` (`v`, с защитой `neverDowngrade`), добавление любой модели из `opencode models` с живым поиском (`a`), удаление (`x`), флаги `readOnly` (`o`) и `neverDowngrade` (`n`).
+- **`[2] Quota & Cooldowns`** — активные лимиты из `~/.agent-mesh/state/quota.json`, сброс одного (`r`) или всех (`R`) cooldown-ов.
+- **`[3] Ledger & Stats`** — агрегаты по вызовам, токенам, стоимости и задержкам из `~/.agent-mesh/logs/ledger.jsonl` (авто-обновление каждые 2.5 сек).
+
 ## Мост между Superpowers и `agent-mesh`
 
 Правило [adapters/antigravity/rules/AGENTS.md](adapters/antigravity/rules/AGENTS.md) (и [adapters/opencode/AGENTS.mesh-bridge.md](adapters/opencode/AGENTS.mesh-bridge.md) для OpenCode) стыкует этапы Superpowers с ролями `agent-mesh`:

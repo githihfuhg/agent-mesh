@@ -100,3 +100,29 @@ export function orderTargetsByHealth(
   coolingDown.sort((a, b) => a.cooldownUntil - b.cooldownUntil);
   return { ready, coolingDown };
 }
+
+export function clearCooldown(
+  key: string,
+  filePath: string = quotaStatePath(),
+  nowMs: number = Date.now(),
+): boolean {
+  const state = loadQuotaState(filePath);
+  if (!state[key]) return false;
+  state[key] = {
+    key,
+    failures: 0,
+    cooldownUntil: 0,
+    updatedAt: new Date(nowMs).toISOString(),
+  };
+  saveQuotaState(state, filePath);
+  return true;
+}
+
+export function clearAllCooldowns(filePath: string = quotaStatePath()): number {
+  const state = loadQuotaState(filePath);
+  const count = Object.values(state).filter(
+    (entry) => entry.failures > 0 || entry.cooldownUntil > 0,
+  ).length;
+  saveQuotaState({}, filePath);
+  return count;
+}

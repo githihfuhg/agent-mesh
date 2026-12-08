@@ -1,4 +1,5 @@
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname } from "node:path";
 import { z } from "zod";
 import { exampleProfilesPath, profilesPath } from "./paths.ts";
 import type { ProfilesConfig, RoleConfig, RunnerKind, RunnerTarget, VariantLevel } from "./types.ts";
@@ -62,6 +63,20 @@ export function loadProfiles(customPath?: string): LoadedProfiles {
   return { config: parsed.data, source };
 }
 
+export function saveProfiles(config: ProfilesConfig, targetPath?: string): string {
+  const parsed = ProfilesConfigSchema.safeParse(config);
+  if (!parsed.success) {
+    const issues = parsed.error.issues
+      .map((issue) => `${issue.path.join(".") || "<root>"}: ${issue.message}`)
+      .join("; ");
+    throw new Error(`Invalid profiles configuration: ${issues}`);
+  }
+  const dest = targetPath ?? profilesPath();
+  mkdirSync(dirname(dest), { recursive: true });
+  writeFileSync(dest, `${JSON.stringify(parsed.data, null, 2)}\n`, "utf8");
+  return dest;
+}
+
 export interface RoleOverride {
   runner?: RunnerKind;
   model?: string;
@@ -79,7 +94,7 @@ const VARIANT_ORDER: Record<VariantLevel, number> = {
 
 const WEAK_MODEL_PATTERN = /(?:^|\/|-)((?:haiku|flash-free|mini|nano|40b-free)\b|-free$)/i;
 
-function defaultAgentForRole(role: string): string {
+export function defaultAgentForRole(role: string): string {
   if (role === "research") return "research";
   if (role === "checker") return "checker";
   return "coder";

@@ -59,6 +59,7 @@ function printUsage() {
   console.log(`agent-mesh CLI
 
 Usage:
+  agent-mesh tui (alias: ui)
   agent-mesh setup [--antigravity] [--opencode] [--force]
   agent-mesh status
   agent-mesh models
@@ -247,6 +248,12 @@ async function main() {
   }
 
   switch (cmd) {
+    case "tui":
+    case "ui": {
+      const { launchTui } = await import("./tui/index.tsx");
+      await launchTui();
+      break;
+    }
     case "setup": {
       const { flags } = parseArgs(rest);
       cmdSetup({
