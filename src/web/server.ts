@@ -1,5 +1,5 @@
-import { readFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { existsSync, readFileSync, statSync } from "node:fs";
+import { dirname, extname, join, resolve, sep } from "node:path";
 import { loadProfiles, resolveRouterConfig, saveProfiles } from "../config.ts";
 import { readLedger, summarizeLedger } from "../ledger.ts";
 import { ledgerPath, profilesPath, quotaStatePath } from "../paths.ts";
@@ -26,6 +26,20 @@ export interface WebUiServerHandle {
   stop: () => void;
 }
 
+const MIME_TYPES: Record<string, string> = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "application/javascript; charset=utf-8",
+  ".mjs": "application/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".json": "application/json; charset=utf-8",
+  ".svg": "image/svg+xml",
+  ".png": "image/png",
+  ".ico": "image/x-icon",
+  ".woff2": "font/woff2",
+  ".woff": "font/woff",
+  ".map": "application/json; charset=utf-8",
+};
+
 function jsonResponse(data: unknown, status: number = 200): Response {
   return new Response(JSON.stringify(data), {
     status,
@@ -33,9 +47,41 @@ function jsonResponse(data: unknown, status: number = 200): Response {
   });
 }
 
+function serveStaticFile(distDir: string, pathname: string): Response {
+  const indexHtmlPath = join(distDir, "index.html");
+  if (!existsSync(indexHtmlPath)) {
+    return new Response(
+      "agent-mesh Web UI bundle not built yet. Run: cd web && ./node_modules/.bin/vite build",
+      {
+        status: 503,
+        headers: { "Content-Type": "text/plain; charset=utf-8" },
+      },
+    );
+  }
+
+  const trimmed = pathname === "/" ? "index.html" : pathname.replace(/^\/+/, "");
+  const candidate = resolve(distDir, trimmed);
+
+  if (candidate !== distDir && !candidate.startsWith(distDir + sep)) {
+    return new Response("Forbidden", { status: 403 });
+  }
+
+  const targetFile =
+    existsSync(candidate) && statSync(candidate).isFile() ? candidate : indexHtmlPath;
+  const ext = extname(targetFile).toLowerCase();
+  const contentType = MIME_TYPES[ext] ?? "application/octet-stream";
+  const isImmutableAsset = targetFile.startsWith(join(distDir, "assets") + sep);
+
+  return new Response(readFileSync(targetFile), {
+    headers: {
+      "Content-Type": contentType,
+      "Cache-Control": isImmutableAsset ? "public, max-age=31536000, immutable" : "no-cache",
+    },
+  });
+}
+
 export async function startWebUiServer(opts?: WebUiServerOptions): Promise<WebUiServerHandle> {
-  const htmlPath = join(dirname(import.meta.path), "ui.html");
-  const htmlContent = readFileSync(htmlPath, "utf8");
+  const distDir = resolve(dirname(import.meta.path), "../../web/dist");
 
   const port = opts?.port ?? 4173;
   const hostname = opts?.hostname ?? "127.0.0.1";
@@ -48,12 +94,6 @@ export async function startWebUiServer(opts?: WebUiServerOptions): Promise<WebUi
     port,
     async fetch(req) {
       const url = new URL(req.url);
-
-      if (req.method === "GET" && url.pathname === "/") {
-        return new Response(htmlContent, {
-          headers: { "Content-Type": "text/html; charset=utf-8" },
-        });
-      }
 
       if (req.method === "GET" && url.pathname === "/api/state") {
         try {
@@ -163,6 +203,14 @@ export async function startWebUiServer(opts?: WebUiServerOptions): Promise<WebUi
             500,
           );
         }
+      }
+
+      if (url.pathname.startsWith("/api/")) {
+        return jsonResponse({ error: "Not found" }, 404);
+      }
+
+      if (req.method === "GET") {
+        return serveStaticFile(distDir, url.pathname);
       }
 
       return jsonResponse({ error: "Not found" }, 404);

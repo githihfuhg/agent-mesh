@@ -1,0 +1,234 @@
+import React from 'react';
+import { ArrowDown, ArrowUp, GripVertical, Trash2 } from 'lucide-react';
+import { useSortable } from '@dnd-kit/sortable';
+import { CSS } from '@dnd-kit/utilities';
+import {
+  RUNNERS,
+  VARIANTS,
+  type ProviderStatus,
+  type RunnerKind,
+  type RunnerTarget,
+  type VariantLevel,
+} from '../api/types';
+import { cx } from '../shared/lib/cn';
+import { ModelPickerDialog, providerLabel, providerTone } from '../shared/ui/model-picker';
+import { IconButton, SegmentedControl, Select, StatusText } from '../shared/ui/ui';
+
+export function TargetControlRow({
+  target,
+  providers,
+  onChange,
+  leading,
+  trailing,
+  showReorder,
+  canMoveUp,
+  canMoveDown,
+  onMoveUp,
+  onMoveDown,
+  onRemove,
+  className,
+  rowRef,
+  rowStyle,
+  dragHandleProps,
+}: {
+  target: RunnerTarget;
+  providers: ProviderStatus[];
+  onChange: (next: RunnerTarget) => void;
+  leading?: React.ReactNode;
+  trailing?: React.ReactNode;
+  showReorder?: boolean;
+  canMoveUp?: boolean;
+  canMoveDown?: boolean;
+  onMoveUp?: () => void;
+  onMoveDown?: () => void;
+  onRemove?: () => void;
+  className?: string;
+  rowRef?: (node: HTMLElement | null) => void;
+  rowStyle?: React.CSSProperties;
+  dragHandleProps?: React.HTMLAttributes<HTMLButtonElement>;
+}) {
+  const [pickerOpen, setPickerOpen] = React.useState(false);
+  const providerStatus = providers.find((p) => p.runner === target.runner);
+
+  const runnerOptions = React.useMemo(
+    () =>
+      RUNNERS.map((runner) => ({
+        value: runner,
+        label: runner,
+      })),
+    [],
+  );
+
+  const hasActions = Boolean(trailing || showReorder || onRemove);
+
+  return (
+    <div
+      ref={rowRef}
+      style={rowStyle}
+      className={cx(
+        'chain-row',
+        Boolean(leading || dragHandleProps) && 'has-leading',
+        hasActions && 'has-actions',
+        className,
+      )}
+    >
+      {leading ? (
+        leading
+      ) : dragHandleProps ? (
+        <button
+          type="button"
+          className="drag-handle"
+          aria-label="Drag to reorder"
+          {...dragHandleProps}
+        >
+          <GripVertical size={15} aria-hidden="true" />
+        </button>
+      ) : null}
+
+      <Select
+        aria-label="Provider"
+        value={target.runner}
+        options={runnerOptions}
+        onValueChange={(next) => {
+          const nextRunner = next as RunnerKind;
+          onChange({
+            ...target,
+            runner: nextRunner,
+            model: nextRunner === target.runner ? target.model : undefined,
+          });
+        }}
+      />
+
+      <button
+        type="button"
+        className="model-trigger"
+        title={target.model || 'Use runner default model'}
+        onClick={() => setPickerOpen(true)}
+      >
+        <span className={cx('model-trigger-name', !target.model && 'is-default')}>
+          {target.model || 'Default model'}
+        </span>
+        <StatusText tone={providerTone(providerStatus)}>{providerLabel(providerStatus)}</StatusText>
+      </button>
+
+      <SegmentedControl
+        aria-label="Reasoning effort"
+        value={target.variant ?? ''}
+        options={VARIANTS}
+        onValueChange={(next) =>
+          onChange({
+            ...target,
+            variant: next ? (next as VariantLevel) : undefined,
+          })
+        }
+      />
+
+      {hasActions ? (
+        <div className="action-row" style={{ justifyContent: 'flex-end', flexWrap: 'nowrap' }}>
+          {trailing}
+          {showReorder ? (
+            <>
+              <IconButton
+                icon={ArrowUp}
+                aria-label="Move up"
+                title="Move up"
+                disabled={!canMoveUp}
+                onClick={onMoveUp}
+              />
+              <IconButton
+                icon={ArrowDown}
+                aria-label="Move down"
+                title="Move down"
+                disabled={!canMoveDown}
+                onClick={onMoveDown}
+              />
+            </>
+          ) : null}
+          {onRemove ? (
+            <IconButton
+              icon={Trash2}
+              danger
+              aria-label="Remove target"
+              title="Remove target"
+              onClick={onRemove}
+            />
+          ) : null}
+        </div>
+      ) : null}
+
+      <ModelPickerDialog
+        open={pickerOpen}
+        onOpenChange={setPickerOpen}
+        providers={providers}
+        currentRunner={target.runner}
+        currentModel={target.model}
+        onSelect={(runner, model) =>
+          onChange({
+            ...target,
+            runner,
+            model,
+          })
+        }
+      />
+    </div>
+  );
+}
+
+export function SortableChainRow({
+  id,
+  index,
+  total,
+  target,
+  providers,
+  onChange,
+  onMoveUp,
+  onMoveDown,
+  onRemove,
+}: {
+  id: string;
+  index: number;
+  total: number;
+  target: RunnerTarget;
+  providers: ProviderStatus[];
+  onChange: (next: RunnerTarget) => void;
+  onMoveUp: () => void;
+  onMoveDown: () => void;
+  onRemove: () => void;
+}) {
+  const { attributes, listeners, setNodeRef, transform, transition, isDragging } = useSortable({ id });
+  const style: React.CSSProperties = {
+    transform: CSS.Transform.toString(transform),
+    transition,
+  };
+
+  return (
+    <TargetControlRow
+      rowRef={setNodeRef}
+      rowStyle={style}
+      className={isDragging ? 'is-dragging' : undefined}
+      target={target}
+      providers={providers}
+      onChange={onChange}
+      leading={
+        <div className="flex items-center gap-1.5">
+          <button
+            type="button"
+            className="drag-handle"
+            aria-label={`Drag priority ${index + 1}`}
+            {...attributes}
+            {...listeners}
+          >
+            <GripVertical size={15} aria-hidden="true" />
+          </button>
+          <span className="rank-num">{index + 1}</span>
+        </div>
+      }
+      showReorder
+      canMoveUp={index > 0}
+      canMoveDown={index < total - 1}
+      onMoveUp={onMoveUp}
+      onMoveDown={onMoveDown}
+      onRemove={onRemove}
+    />
+  );
+}

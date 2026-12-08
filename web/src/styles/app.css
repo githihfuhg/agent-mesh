@@ -1,0 +1,13 @@
+@import "tailwindcss";
+@import "./theme.css";
+@import "./base.css";
+@import "./motion.css";
+@import "../shared/ui/panels.css";
+@import "../shared/ui/buttons.css";
+@import "../shared/ui/status.css";
+@import "../shared/ui/select.css";
+@import "../shared/ui/forms.css";
+@import "../shared/ui/data-table.css";
+@import "../shared/ui/segmented-control.css";
+@import "../shared/ui/dialogs.css";
+@import "../components/layout/layout.css";

@@ -1,0 +1,103 @@
+.button {
+  position: relative;
+  min-height: var(--control-size);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  padding: 5px 11px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface-control);
+  color: var(--fg);
+  font-size: var(--text-sm);
+  font-weight: var(--weight-medium);
+  text-decoration: none;
+  white-space: nowrap;
+  transition:
+    background-color var(--motion-fast) var(--ease-standard),
+    border-color var(--motion-fast) var(--ease-standard),
+    color var(--motion-fast) var(--ease-standard),
+    box-shadow var(--motion-fast) var(--ease-standard),
+    opacity var(--motion-fast) var(--ease-standard),
+    scale var(--motion-fast) var(--ease-standard);
+}
+
+.button:hover:where(:not(:disabled)) {
+  border-color: var(--border-strong);
+  background: var(--surface-hover);
+  color: var(--fg-strong);
+}
+
+.button.primary {
+  border-color: var(--fg-strong);
+  background: var(--fg-strong);
+  color: var(--panel);
+  font-weight: var(--weight-semibold);
+}
+
+.button.primary:hover:not(:disabled) {
+  border-color: color-mix(in srgb, var(--fg-strong) 86%, var(--panel));
+  background: color-mix(in srgb, var(--fg-strong) 86%, var(--panel));
+  color: var(--panel);
+}
+
+.button.primary .pending-count {
+  border-color: color-mix(in srgb, var(--panel) 26%, transparent);
+  background: color-mix(in srgb, var(--panel) 16%, transparent);
+  color: var(--panel);
+}
+
+.button.danger {
+  border-color: color-mix(in srgb, var(--danger) 42%, transparent);
+  background: var(--danger-soft);
+  color: var(--danger-text);
+}
+
+.button.danger:hover:not(:disabled) {
+  border-color: color-mix(in srgb, var(--danger) 62%, transparent);
+  background: color-mix(in srgb, var(--danger) 18%, transparent);
+  color: var(--danger-text);
+}
+
+.button.ghost {
+  border-color: transparent;
+  background: transparent;
+}
+
+.button.ghost:hover:not(:disabled) {
+  border-color: var(--border);
+  background: var(--surface-hover);
+}
+
+.button.icon-only {
+  inline-size: var(--control-size);
+  aspect-ratio: 1;
+  padding: 0;
+}
+
+.button:not(.ghost) {
+  box-shadow: var(--shadow-control);
+}
+
+.button:not(.ghost):active:not(:disabled) {
+  box-shadow: var(--shadow-control-pressed);
+}
+
+@media (hover: hover) {
+  .button:not(.ghost):hover:not(:disabled) {
+    box-shadow: var(--shadow-control-hover);
+  }
+}
+
+.button > svg {
+  width: 15px;
+  height: 15px;
+  flex-shrink: 0;
+}
+
+@media (max-width: 760px) {
+  .button {
+    white-space: normal;
+  }
+}

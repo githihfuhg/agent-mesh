@@ -1,0 +1,127 @@
+.app-select {
+  position: relative;
+  width: 100%;
+  min-width: 0;
+}
+
+.app-select-trigger {
+  width: 100%;
+  height: var(--control-size);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 0 9px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface-control);
+  color: var(--fg);
+  font-size: var(--text-sm);
+  text-align: left;
+  box-shadow: var(--shadow-control);
+  transition:
+    background-color var(--motion-fast) var(--ease-standard),
+    border-color var(--motion-fast) var(--ease-standard),
+    box-shadow var(--motion-fast) var(--ease-standard);
+}
+
+.app-select-trigger:hover:not(:disabled),
+.app-select-trigger[data-state="open"] {
+  border-color: var(--border-strong);
+  background: var(--surface-hover);
+}
+
+.app-select-trigger[aria-expanded="true"] {
+  box-shadow: var(--shadow-control-pressed);
+}
+
+.app-select-trigger svg {
+  flex: 0 0 auto;
+  color: var(--muted);
+  transition: transform var(--motion-fast) var(--ease-standard);
+}
+
+.app-select-trigger[data-state="open"] > svg {
+  transform: rotate(180deg);
+}
+
+.app-select-value {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.app-select-list {
+  z-index: 200;
+  min-width: var(--radix-select-trigger-width);
+  max-height: min(320px, var(--radix-select-content-available-height));
+  overflow: hidden;
+  padding: 5px;
+  border: 1px solid var(--border-strong);
+  border-radius: 10px;
+  background: var(--surface-overlay);
+  box-shadow: var(--shadow-overlay);
+  transform-origin: var(--radix-select-content-transform-origin);
+  animation: pop-in var(--motion-fast) var(--ease-out);
+}
+
+.app-select-viewport {
+  max-height: inherit;
+  overflow-y: auto;
+}
+
+.app-select-group {
+  padding: 8px 9px 4px;
+  color: var(--muted);
+  font-size: var(--text-2xs);
+  font-weight: var(--weight-bold);
+  letter-spacing: .1em;
+  text-transform: uppercase;
+}
+
+.app-select-group:not(:first-child) {
+  margin-top: 4px;
+  border-top: 1px solid var(--border);
+}
+
+.app-select-option {
+  width: 100%;
+  min-height: var(--control-size);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 6px 9px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--fg);
+  font-size: var(--text-sm);
+  text-align: left;
+  cursor: default;
+  outline: none;
+  user-select: none;
+  transition: background-color var(--motion-fast) var(--ease-standard), color var(--motion-fast) var(--ease-standard);
+}
+
+.app-select-option[data-disabled] {
+  opacity: var(--disabled-opacity);
+  cursor: not-allowed;
+}
+
+.app-select-option[data-state="checked"] {
+  background: var(--info-soft);
+  color: var(--fg-strong);
+}
+
+.app-select-option[data-highlighted] {
+  background: var(--surface-hover);
+  color: var(--fg-strong);
+}
+
+.app-select-option .app-select-check {
+  display: inline-flex;
+  flex: 0 0 auto;
+  color: var(--info);
+}

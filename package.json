@@ -11,6 +11,7 @@
     "mcp": "bun src/mcp/server.ts",
     "cli": "bun src/cli.ts",
     "tui": "bun src/cli.ts tui",
+    "build:ui": "cd web && ./node_modules/.bin/tsc --noEmit && ./node_modules/.bin/vite build",
     "test": "bun test",
     "typecheck": "tsc --noEmit"
   },

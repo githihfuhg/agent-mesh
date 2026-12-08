@@ -51,8 +51,19 @@ describe("web UI server", () => {
     const htmlRes = await fetch(`${handle.url}/`);
     expect(htmlRes.status).toBe(200);
     const html = await htmlRes.text();
-    expect(html).toContain("agent-mesh");
-    expect(html).toContain("Complexity Router");
+    expect(html).toContain("<title>agent-mesh</title>");
+    expect(html).toContain('<div id="root"></div>');
+
+    const assetMatch = html.match(/\/assets\/[^"']+\.js/);
+    expect(assetMatch).toBeTruthy();
+    if (assetMatch) {
+      const assetRes = await fetch(`${handle.url}${assetMatch[0]}`);
+      expect(assetRes.status).toBe(200);
+      expect(assetRes.headers.get("content-type")).toContain("javascript");
+    }
+
+    const unknownApiRes = await fetch(`${handle.url}/api/does-not-exist`);
+    expect(unknownApiRes.status).toBe(404);
 
     const stateRes = await fetch(`${handle.url}/api/state`);
     expect(stateRes.status).toBe(200);

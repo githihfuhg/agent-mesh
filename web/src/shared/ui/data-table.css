@@ -1,0 +1,143 @@
+.table-wrap {
+  min-width: 0;
+  overflow: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-panel);
+  background: var(--surface-1);
+}
+
+.data-table {
+  min-width: 0;
+  line-height: var(--leading-body);
+}
+
+.data-table th,
+.data-table td {
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--border);
+  vertical-align: middle;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.data-table th {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--table-head-bg);
+  color: var(--muted);
+  font-size: var(--text-2xs);
+  font-weight: var(--weight-semibold);
+  line-height: var(--leading-tight);
+  letter-spacing: .04em;
+  text-transform: uppercase;
+  text-align: start;
+  overflow-wrap: normal;
+}
+
+.data-table th.table-actions-head {
+  text-align: end;
+}
+
+.data-table td {
+  color: var(--fg);
+  font-size: var(--text-sm);
+  text-align: start;
+  transition: background-color var(--motion-fast) var(--ease-standard);
+}
+
+.data-table tr:last-child td {
+  border-bottom: 0;
+}
+
+.data-table tbody tr:hover td {
+  background: var(--surface-1);
+}
+
+.table-actions {
+  width: 100%;
+  display: inline-flex;
+  justify-content: flex-end;
+  gap: 6px;
+  flex-wrap: nowrap;
+}
+
+.data-table tbody tr {
+  animation: rise-in var(--motion-base) var(--ease-out) backwards;
+}
+
+.table-wrap:has(> .is-stacked) {
+  border-color: transparent;
+  background: transparent;
+}
+
+.data-table.is-stacked {
+  display: block;
+}
+
+.data-table.is-stacked thead {
+  position: absolute;
+  inline-size: 1px;
+  block-size: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+.data-table.is-stacked tbody {
+  display: grid;
+  gap: 8px;
+}
+
+.data-table.is-stacked tr {
+  display: grid;
+  min-width: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  overflow: hidden;
+  background: var(--surface-1);
+  padding: 4px 0;
+}
+
+.data-table.is-stacked td {
+  display: grid;
+  grid-template-columns: minmax(6rem, .42fr) minmax(0, 1fr);
+  align-items: center;
+  gap: 12px;
+  min-height: 32px;
+  padding: 5px 12px;
+  border-bottom: 0;
+}
+
+.data-table.is-stacked td::before {
+  content: attr(data-label) / "";
+  color: var(--muted);
+  font-family: var(--sans);
+  font-size: var(--text-2xs);
+  font-weight: var(--weight-semibold);
+  text-transform: uppercase;
+  letter-spacing: .04em;
+}
+
+.data-table.is-stacked td:first-child {
+  display: block;
+  padding-top: 8px;
+  padding-bottom: 6px;
+  font-weight: var(--weight-semibold);
+}
+
+.data-table.is-stacked td:first-child::before {
+  display: none;
+}
+
+.data-table.is-stacked td:has(> .table-actions) {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: 4px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+}
+
+.data-table.is-stacked td:has(> .table-actions)::before {
+  display: none;
+}
