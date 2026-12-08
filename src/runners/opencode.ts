@@ -1,0 +1,229 @@
+import { isRateLimitError } from "../quota.ts";
+import type { RunRequest, RunResult, RunUsage } from "../types.ts";
+import { runSubprocess } from "./shared.ts";
+
+export interface ParsedOpenCodeEvents {
+  text: string;
+  events: unknown[];
+  usage?: RunUsage;
+  errorText?: string;
+}
+
+function asRecord(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+}
+
+function extractTextFromContent(content: unknown): string {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  return content
+    .map((item) => {
+      const rec = asRecord(item);
+      if (!rec) return "";
+      if (rec.type === "text" && typeof rec.text === "string") return rec.text;
+      return "";
+    })
+    .filter(Boolean)
+    .join("");
+}
+
+export function parseOpenCodeJsonEvents(stdout: string): ParsedOpenCodeEvents {
+  const events: unknown[] = [];
+  const textChunks: string[] = [];
+  const errorChunks: string[] = [];
+  let inputTokens = 0;
+  let outputTokens = 0;
+  let costUsd = 0;
+  let sawUsage = false;
+  let sawCost = false;
+
+  const lines = stdout.split(/\r?\n/);
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line) continue;
+
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(line);
+    } catch {
+      continue;
+    }
+
+    events.push(parsed);
+    const ev = asRecord(parsed);
+    if (!ev) continue;
+
+    const part = asRecord(ev.part);
+    const message = asRecord(ev.message);
+
+    if (ev.type === "error") {
+      const errObj = asRecord(ev.error);
+      const errData = asRecord(errObj?.data);
+      const errMsg =
+        (typeof errData?.message === "string" && errData.message) ||
+        (typeof errObj?.message === "string" && errObj.message) ||
+        (typeof ev.message === "string" && ev.message) ||
+        (typeof ev.error === "string" && ev.error) ||
+        JSON.stringify(ev.error ?? ev);
+      errorChunks.push(errMsg);
+    }
+
+    if (ev.type === "text" && typeof part?.text === "string") {
+      textChunks.push(part.text);
+    } else if (typeof ev.text === "string" && ev.type !== "tool_use" && ev.type !== "tool_result") {
+      textChunks.push(ev.text);
+    } else if (typeof ev.delta === "string") {
+      textChunks.push(ev.delta);
+    } else if (message?.content !== undefined) {
+      const extracted = extractTextFromContent(message.content);
+      if (extracted) textChunks.push(extracted);
+    } else if (ev.content !== undefined) {
+      const extracted = extractTextFromContent(ev.content);
+      if (extracted) textChunks.push(extracted);
+    }
+
+    const tokens = asRecord(part?.tokens) ?? asRecord(ev.tokens) ?? asRecord(ev.usage);
+    if (tokens) {
+      const inp =
+        typeof tokens.input === "number"
+          ? tokens.input
+          : typeof tokens.input_tokens === "number"
+            ? tokens.input_tokens
+            : typeof tokens.inputTokens === "number"
+              ? tokens.inputTokens
+              : undefined;
+      const out =
+        typeof tokens.output === "number"
+          ? tokens.output
+          : typeof tokens.output_tokens === "number"
+            ? tokens.output_tokens
+            : typeof tokens.outputTokens === "number"
+              ? tokens.outputTokens
+              : undefined;
+      if (inp !== undefined) {
+        inputTokens += inp;
+        sawUsage = true;
+      }
+      if (out !== undefined) {
+        outputTokens += out;
+        sawUsage = true;
+      }
+    }
+
+    const rawCost = typeof part?.cost === "number" ? part.cost : typeof ev.cost === "number" ? ev.cost : undefined;
+    if (rawCost !== undefined) {
+      costUsd += rawCost;
+      sawCost = true;
+    }
+  }
+
+  const text =
+    textChunks.length > 0
+      ? textChunks.join("").trim()
+      : events.length === 0
+        ? stdout.trim()
+        : "";
+
+  const usage: RunUsage | undefined =
+    sawUsage || sawCost
+      ? {
+          ...(sawUsage ? { inputTokens, outputTokens } : {}),
+          ...(sawCost ? { costUsd } : {}),
+        }
+      : undefined;
+
+  return {
+    text,
+    events,
+    ...(usage ? { usage } : {}),
+    ...(errorChunks.length > 0 ? { errorText: errorChunks.join("\n") } : {}),
+  };
+}
+
+export async function listOpenCodeModels(
+  timeoutMs: number = 15_000,
+): Promise<{ ok: boolean; models: string[]; error?: string }> {
+  try {
+    const res = await runSubprocess(["opencode", "models"], {
+      cwd: process.cwd(),
+      timeoutMs,
+    });
+    if (res.exitCode !== 0) {
+      return {
+        ok: false,
+        models: [],
+        error: res.stderr.trim() || res.stdout.trim() || `opencode models exited with ${res.exitCode}`,
+      };
+    }
+
+    const models = res.stdout
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter((line) => /^[a-z0-9._-]+\/[a-z0-9._:/-]+$/i.test(line));
+
+    return { ok: true, models };
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    return { ok: false, models: [], error: message };
+  }
+}
+
+export async function runOpenCode(req: RunRequest): Promise<RunResult> {
+  const timeoutMs = req.timeoutMs ?? req.target.timeoutMs ?? 180_000;
+  const args = ["opencode", "run", "--format", "json"];
+
+  if (req.target.model) {
+    args.push("--model", req.target.model);
+  }
+  if (req.target.variant) {
+    args.push("--variant", req.target.variant);
+  }
+  if (req.target.agent) {
+    args.push("--agent", req.target.agent);
+  }
+  args.push("--dir", req.cwd);
+  args.push("--", req.prompt);
+
+  try {
+    const res = await runSubprocess(args, { cwd: req.cwd, timeoutMs });
+    const parsed = parseOpenCodeJsonEvents(res.stdout);
+    const combinedErrors = [res.stderr.trim(), parsed.errorText ?? ""].filter(Boolean).join("\n");
+    const rateLimited = isRateLimitError(`${combinedErrors}\n${parsed.text}`);
+    const ok = !res.timedOut && res.exitCode === 0 && !parsed.errorText && !rateLimited;
+
+    const error = res.timedOut
+      ? `opencode run timed out after ${timeoutMs}ms`
+      : !ok
+        ? combinedErrors || `opencode run failed with exit code ${res.exitCode}`
+        : undefined;
+
+    return {
+      ok,
+      runner: "opencode",
+      ...(req.target.model ? { model: req.target.model } : {}),
+      ...(req.target.variant ? { variant: req.target.variant } : {}),
+      output: parsed.text || combinedErrors,
+      rawEvents: parsed.events,
+      durationMs: res.durationMs,
+      exitCode: res.exitCode,
+      rateLimited,
+      ...(error ? { error } : {}),
+      ...(parsed.usage ? { usage: parsed.usage } : {}),
+    };
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    return {
+      ok: false,
+      runner: "opencode",
+      ...(req.target.model ? { model: req.target.model } : {}),
+      ...(req.target.variant ? { variant: req.target.variant } : {}),
+      output: "",
+      durationMs: 0,
+      exitCode: 1,
+      rateLimited: isRateLimitError(message),
+      error: message,
+    };
+  }
+}

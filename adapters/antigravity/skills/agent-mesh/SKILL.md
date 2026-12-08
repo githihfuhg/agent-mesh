@@ -1,0 +1,21 @@
+---
+name: agent-mesh
+description: Delegate read-only codebase research, routine implementation in isolated worktrees, and independent code review to any model configured in OpenCode (with automatic quota fallback) via the agent-mesh MCP server.
+---
+
+# Agent Mesh Delegation
+
+Use the `agent-mesh` MCP tools whenever offloading work to external/cheaper models or running an independent reviewer keeps the main conversation context clean and cost-effective.
+
+## Available Tools
+
+- `mesh_list_models`: Inspect configured roles (`research`, `coder_routine`, `checker`), active rate-limit cooldowns, and all available OpenCode `provider/model` IDs.
+- `mesh_research`: Run read-only exploration on fast/cheap models (OpenCode open-source/flash models by default, or pass explicit `model` + `variant`). Returns concise `path:line` citations.
+- `mesh_delegate`: Delegate implementation (`role: "coder_routine"`, set `worktree: true` for isolated parallel branches) or independent verification/review (`role: "checker"`).
+
+## Rules
+
+1. Call `mesh_list_models` if you need to check which OpenCode models are configured or currently cooling down from a rate limit.
+2. Prefer `mesh_research` for broad repository searches or multi-file tracing so raw file noise stays out of the main context.
+3. For parallel code changes, pass `worktree: true` to `mesh_delegate` so each worker edits an isolated branch under `~/.agent-mesh/worktrees`.
+4. Never downgrade `role: "checker"` to a fast/cheap tier; keep verification on strong models.
