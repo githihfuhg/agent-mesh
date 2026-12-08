@@ -51,6 +51,24 @@
         }
       ]
     },
+    "ui_design": {
+      "description": "UI layout, design systems, CSS/Tailwind styling, typography, and frontend visual components.",
+      "readOnly": false,
+      "maxConcurrency": 3,
+      "chain": [
+        {
+          "runner": "opencode",
+          "agent": "coder",
+          "model": "opencode-go/qwen3.8-max",
+          "variant": "high"
+        },
+        {
+          "runner": "codex",
+          "model": "gpt-6.1-sol",
+          "variant": "high"
+        }
+      ]
+    },
     "checker": {
       "description": "Independent code review, test verification, race/security audit. Never downgraded.",
       "readOnly": true,
@@ -155,6 +173,38 @@
           }
         ]
       }
+    },
+    "uiRoute": {
+      "enabled": true,
+      "label": "UI / Design",
+      "description": "Visual design, frontend layout, CSS/Tailwind styling, typography, animations, design systems, and UI components.",
+      "target": {
+        "runner": "opencode",
+        "agent": "coder",
+        "model": "opencode-go/qwen3.8-max",
+        "variant": "high"
+      },
+      "fallback": [
+        {
+          "runner": "codex",
+          "model": "gpt-6.1-sol",
+          "variant": "high"
+        }
+      ]
     }
+  },
+  "inheritance": {
+    "enabled": true,
+    "includeSkillsIndex": true,
+    "inlineMatchedSkills": true,
+    "includeProjectRules": true,
+    "bridgeMcpToRunners": true,
+    "excludeMcpServers": ["agent-mesh"],
+    "extraSkillDirs": []
+  },
+  "worktree": {
+    "alwaysCleanupDirectory": true,
+    "deleteEmptyBranch": true,
+    "autoPruneStaleHours": 24
   }
 }

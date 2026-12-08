@@ -3,17 +3,22 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { z } from "zod";
 import {
   loadProfiles,
+  resolveInheritanceConfig,
   resolveRouterConfig,
+  resolveWorktreeConfig,
   RunnerKindSchema,
   VariantLevelSchema,
 } from "../config.ts";
+import { captureContextSnapshot } from "../context.ts";
 import { discoverProviders } from "../providers.ts";
 import { isCoolingDown, loadQuotaState } from "../quota.ts";
 import { executeWithFallback } from "../runners/index.ts";
 import type { ProviderStatus } from "../types.ts";
 import {
   createIsolatedWorktree,
-  inspectWorktreeDiff,
+  finalizeIsolatedWorktree,
+  listManagedWorktrees,
+  pruneManagedWorktrees,
   removeIsolatedWorktree,
 } from "../worktree.ts";
 
@@ -65,12 +70,13 @@ export function createAgentMeshServer(): McpServer {
     "mesh_list_models",
     {
       description:
-        "List configured agent-mesh roles, complexity router config, active rate-limit cooldowns, auth errors, and auto-discovered providers/models (opencode, codex, antigravity, claude, ollama).",
+        "List configured agent-mesh roles, complexity + UI router config, inheritance policy, discovered skills & MCP portability, worktrees, active cooldowns/auth errors, and discovered providers/models.",
       inputSchema: {
         refresh: z.boolean().optional().describe("Bypass 60s provider discovery cache."),
+        cwd: z.string().optional().describe("Optional working directory for workspace skill/MCP inspection."),
       },
     },
-    async ({ refresh }) => {
+    async ({ refresh, cwd }) => {
       try {
         const { config, source } = loadProfiles();
         const quota = loadQuotaState();
@@ -78,12 +84,32 @@ export function createAgentMeshServer(): McpServer {
         const activeCooldowns = Object.values(quota).filter((entry) => isCoolingDown(entry, now));
         const authErrors = Object.values(quota).filter((entry) => entry.authError);
         const { providers, cached } = await getCachedProviders(Boolean(refresh));
+        const inheritance = resolveInheritanceConfig(config);
+        const worktreePolicy = resolveWorktreeConfig(config);
+        const context = captureContextSnapshot({ cwd, inheritance });
+        const worktrees = listManagedWorktrees();
 
         const payload = {
           profilesSource: source,
           defaultTimeoutMs: config.defaultTimeoutMs,
           roles: config.roles,
           router: resolveRouterConfig(config),
+          inheritance,
+          worktreePolicy,
+          context: {
+            skillCount: context.skills.length,
+            skills: context.skills.map((s) => ({
+              name: s.name,
+              source: s.source,
+              description: s.description,
+            })),
+            mcpServers: context.mcpServers,
+            projectRules: context.projectRules.map((r) => r.label),
+          },
+          worktrees: {
+            count: worktrees.length,
+            entries: worktrees,
+          },
           activeCooldowns,
           authErrors,
           cached,
@@ -121,9 +147,11 @@ export function createAgentMeshServer(): McpServer {
         runner: RunnerKindSchema.optional().describe("Optional runner override (opencode | codex | antigravity | claude | ollama)."),
         model: z.string().optional().describe("Optional model id override (e.g. opencode/deepseek-v4.1-flash-free)."),
         variant: VariantLevelSchema.optional().describe("Optional reasoning variant (low | medium | high | max)."),
+        skills: z.array(z.string()).optional().describe("Optional skill names to inline from host skills."),
+        inheritContext: z.boolean().optional().describe("Inherit host skills, project rules, and portable MCP servers (default: config inheritance.enabled)."),
       },
     },
-    async ({ query, cwd, paths, role, runner, model, variant }) => {
+    async ({ query, cwd, paths, role, runner, model, variant, skills, inheritContext }) => {
       try {
         const { config } = loadProfiles();
         const targetRole = role ?? "research";
@@ -133,6 +161,8 @@ export function createAgentMeshServer(): McpServer {
           prompt: buildResearchPrompt(query, paths),
           cwd,
           readOnly: true,
+          skills,
+          inheritContext,
           override: {
             ...(runner ? { runner } : {}),
             ...(model ? { model } : {}),
@@ -178,40 +208,45 @@ export function createAgentMeshServer(): McpServer {
     "mesh_delegate",
     {
       description:
-        "Delegate a coding, review, or verification task to a configured role, complexity auto-router (1..5), or specific model/runner, optionally inside an isolated git worktree.",
+        "Delegate a coding, UI/design, review, or verification task to a configured role (e.g. coder_routine, ui_design, checker, auto), with complexity + UI routing, inherited host skills/MCP, and automatic worktree cleanup.",
       inputSchema: {
         task: z.string().min(1).describe("Task specification, acceptance criteria, and test instructions."),
         cwd: z.string().min(1).describe("Absolute path to the target repository or working directory."),
         role: z
           .string()
           .optional()
-          .describe('Role name from profiles.json (default: "coder_routine"; use "checker" for review/audit or "auto" for 1..5 complexity routing).'),
+          .describe('Role name from profiles.json (default: "coder_routine"; use "ui_design" for frontend/UI, "checker" for review/audit, or "auto" for router classification).'),
         autoRoute: z
           .boolean()
           .optional()
-          .describe("Use the configured 1..5 complexity judge to select model and variant automatically when no explicit model override is given."),
+          .describe("Use the configured complexity + UI judge to select model and variant automatically when no explicit model override is given."),
         runner: RunnerKindSchema.optional().describe("Optional runner override (opencode | codex | antigravity | claude | ollama)."),
         model: z.string().optional().describe("Optional model id override."),
         variant: VariantLevelSchema.optional().describe("Optional reasoning variant (low | medium | high | max)."),
+        skills: z.array(z.string()).optional().describe("Optional host skill names to inline into the worker prompt."),
+        inheritContext: z.boolean().optional().describe("Inherit host skills, project rules, and portable MCP servers (default: config inheritance.enabled)."),
         worktree: z
           .boolean()
           .optional()
-          .describe("Run inside an isolated git worktree branch under ~/.agent-mesh/worktrees."),
+          .describe("Run inside an isolated git worktree branch under ~/.agent-mesh/worktrees; commits changes to the branch and removes the worktree directory automatically on finish."),
         keepWorktree: z
           .boolean()
           .optional()
-          .describe("Keep the isolated worktree even if no git changes were produced."),
+          .describe("Keep the checked-out worktree directory on disk after finishing (overrides alwaysCleanupDirectory)."),
       },
     },
-    async ({ task, cwd, role, autoRoute, runner, model, variant, worktree, keepWorktree }) => {
+    async ({ task, cwd, role, autoRoute, runner, model, variant, skills, inheritContext, worktree, keepWorktree }) => {
       let wtInfo: Awaited<ReturnType<typeof createIsolatedWorktree>> | null = null;
       try {
         const { config } = loadProfiles();
+        const worktreePolicy = resolveWorktreeConfig(config);
         const targetRole = role ?? "coder_routine";
         let execCwd = cwd;
 
         if (worktree) {
-          wtInfo = await createIsolatedWorktree(cwd, task.slice(0, 48));
+          wtInfo = await createIsolatedWorktree(cwd, task.slice(0, 48), {
+            autoPruneStaleHours: worktreePolicy.autoPruneStaleHours,
+          });
           execCwd = wtInfo.worktreePath;
         }
 
@@ -221,6 +256,8 @@ export function createAgentMeshServer(): McpServer {
           prompt: task,
           cwd: execCwd,
           autoRoute: Boolean(autoRoute || targetRole === "auto"),
+          skills,
+          inheritContext,
           override: {
             ...(runner ? { runner } : {}),
             ...(model ? { model } : {}),
@@ -229,33 +266,13 @@ export function createAgentMeshServer(): McpServer {
           config,
         });
 
-        let worktreeSummary:
-          | {
-              worktreePath: string;
-              branch: string;
-              hasChanges: boolean;
-              statusShort: string;
-              diffStat: string;
-              cleanedUp: boolean;
-            }
-          | undefined;
-
-        if (wtInfo) {
-          const diff = await inspectWorktreeDiff(wtInfo.worktreePath);
-          let cleanedUp = false;
-          if (!diff.hasChanges && !keepWorktree) {
-            await removeIsolatedWorktree(wtInfo.repoRoot, wtInfo.worktreePath, wtInfo.branch, true);
-            cleanedUp = true;
-          }
-          worktreeSummary = {
-            worktreePath: wtInfo.worktreePath,
-            branch: wtInfo.branch,
-            hasChanges: diff.hasChanges,
-            statusShort: diff.statusShort,
-            diffStat: diff.diffStat,
-            cleanedUp,
-          };
-        }
+        const worktreeSummary = wtInfo
+          ? await finalizeIsolatedWorktree(wtInfo, {
+              keepWorktree,
+              alwaysCleanupDirectory: worktreePolicy.alwaysCleanupDirectory,
+              deleteEmptyBranch: worktreePolicy.deleteEmptyBranch,
+            })
+          : undefined;
 
         const { result, fallbackUsed, attempts, judge } = execResult;
         const summary = {
@@ -288,6 +305,33 @@ export function createAgentMeshServer(): McpServer {
             () => undefined,
           );
         }
+        return errorResponse(error instanceof Error ? error.message : String(error));
+      }
+    },
+  );
+
+  server.registerTool(
+    "mesh_cleanup_worktrees",
+    {
+      description:
+        "Clean up lingering agent-mesh git worktree directories under ~/.agent-mesh/worktrees to free memory and disk space.",
+      inputSchema: {
+        worktreePath: z.string().optional().describe("Specific worktree path to remove (omit to clean all matching worktrees)."),
+        deleteBranches: z.boolean().optional().describe("Also force-delete the associated agent-mesh/* git branches."),
+        olderThanHours: z.number().min(0).optional().describe("Only remove worktrees older than N hours (0 or omit removes all)."),
+      },
+    },
+    async ({ worktreePath, deleteBranches, olderThanHours }) => {
+      try {
+        const res = await pruneManagedWorktrees({
+          ...(worktreePath ? { targetPath: worktreePath } : {}),
+          ...(olderThanHours !== undefined ? { maxAgeMs: olderThanHours * 3600_000 } : {}),
+          deleteBranches: Boolean(deleteBranches),
+        });
+        return {
+          content: [{ type: "text", text: JSON.stringify(res, null, 2) }],
+        };
+      } catch (error) {
         return errorResponse(error instanceof Error ? error.message : String(error));
       }
     },

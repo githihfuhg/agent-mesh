@@ -1,6 +1,7 @@
 import React from 'react';
 import {
   Activity,
+  Boxes,
   GitBranch,
   Layers,
   LayoutDashboard,
@@ -25,7 +26,7 @@ import {
 import { cx } from '../../shared/lib/cn';
 import { Button, IconButton } from '../../shared/ui/ui';
 
-export type NavTab = 'overview' | 'roles' | 'router' | 'quota';
+export type NavTab = 'overview' | 'roles' | 'router' | 'context' | 'quota';
 
 export interface CommandItem {
   id: string;
@@ -47,6 +48,7 @@ export function AppShell({
   providersCountLabel,
   rolesCount,
   routerEnabled,
+  contextCount,
   blocksCount,
   commandItems,
   busy,
@@ -63,6 +65,7 @@ export function AppShell({
   providersCountLabel: string;
   rolesCount: number;
   routerEnabled: boolean;
+  contextCount: number;
   blocksCount: number;
   commandItems: CommandItem[];
   busy: boolean;
@@ -97,6 +100,7 @@ export function AppShell({
     { id: 'overview', label: 'Overview', icon: LayoutDashboard, badge: providersCountLabel },
     { id: 'roles', label: 'Roles', icon: Layers, badge: rolesCount },
     { id: 'router', label: 'Router', icon: GitBranch, badge: routerEnabled ? 'On' : 'Off' },
+    { id: 'context', label: 'Context', icon: Boxes, badge: contextCount > 0 ? contextCount : undefined },
     {
       id: 'quota',
       label: 'Quota & Ledger',

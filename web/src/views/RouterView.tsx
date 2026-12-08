@@ -1,12 +1,14 @@
 import React from 'react';
-import { Play } from 'lucide-react';
+import { Play, Plus } from 'lucide-react';
 import { testRouter } from '../api/client';
 import type {
   ProfilesConfig,
   ProviderStatus,
   RouterConfig,
   RouterTestResponse,
+  RunnerTarget,
   ScoreLevel,
+  SpecializedRouteConfig,
 } from '../api/types';
 import { TargetControlRow } from '../components/TargetEditorRow';
 import {
@@ -21,6 +23,20 @@ import {
 } from '../shared/ui/ui';
 
 const SCORES: ScoreLevel[] = ['1', '2', '3', '4', '5'];
+
+const DEFAULT_UI_ROUTE: SpecializedRouteConfig = {
+  enabled: true,
+  label: 'UI / Design',
+  description:
+    'Visual design, frontend layout, CSS/Tailwind styling, typography, animations, design systems, and UI components.',
+  target: {
+    runner: 'opencode',
+    agent: 'coder',
+    model: 'opencode-go/qwen3.8-max',
+    variant: 'high',
+  },
+  fallback: [],
+};
 
 export function RouterView({
   config,
@@ -48,6 +64,14 @@ export function RouterView({
     onUpdateConfig((prev) => ({
       ...prev,
       router: updater(prev.router),
+    }));
+  };
+
+  const uiRoute = router.uiRoute ?? DEFAULT_UI_ROUTE;
+  const updateUiRoute = (updater: (prev: SpecializedRouteConfig) => SpecializedRouteConfig) => {
+    updateRouter((r) => ({
+      ...r,
+      uiRoute: updater(r.uiRoute ?? DEFAULT_UI_ROUTE),
     }));
   };
 
@@ -176,6 +200,92 @@ export function RouterView({
         </div>
       </Panel>
 
+      <Panel
+        title="UI / Design route"
+        subtitle="Dedicated model override selected automatically when the judge classifies a task as UI or visual design."
+        actions={
+          <Checkbox
+            checked={uiRoute.enabled}
+            onCheckedChange={(checked) => updateUiRoute((u) => ({ ...u, enabled: checked }))}
+          >
+            Enable UI route
+          </Checkbox>
+        }
+      >
+        <div className="flex flex-wrap items-center gap-2">
+          <input
+            type="text"
+            aria-label="UI route label"
+            value={uiRoute.label}
+            style={{ maxWidth: '220px' }}
+            onChange={(e) => updateUiRoute((u) => ({ ...u, label: e.target.value }))}
+          />
+          <input
+            type="text"
+            aria-label="UI route classification criteria"
+            className="flex-1 min-w-[240px]"
+            value={uiRoute.description}
+            onChange={(e) => updateUiRoute((u) => ({ ...u, description: e.target.value }))}
+          />
+        </div>
+
+        <div className="grid gap-1.5">
+          <span className="muted" style={{ fontSize: 'var(--text-xs)', fontWeight: 600 }}>
+            Primary UI / Design model
+          </span>
+          <TargetControlRow
+            target={uiRoute.target}
+            providers={providers}
+            onChange={(nextTarget) => updateUiRoute((u) => ({ ...u, target: nextTarget }))}
+          />
+        </div>
+
+        <div className="grid gap-2">
+          <div className="flex items-center justify-between gap-2">
+            <span className="muted" style={{ fontSize: 'var(--text-xs)', fontWeight: 600 }}>
+              UI fallback targets ({uiRoute.fallback?.length ?? 0})
+            </span>
+            <Button
+              icon={Plus}
+              onClick={() => {
+                const ready = providers.find((p) => p.authStatus === 'ok') ?? providers[0];
+                const extra: RunnerTarget = {
+                  runner: ready?.runner ?? 'codex',
+                  model: ready?.models[0],
+                  variant: 'high',
+                };
+                updateUiRoute((u) => ({
+                  ...u,
+                  fallback: [...(u.fallback ?? []), extra],
+                }));
+              }}
+            >
+              Add fallback
+            </Button>
+          </div>
+
+          {(uiRoute.fallback ?? []).map((fb, idx) => (
+            <TargetControlRow
+              key={`ui-fb-${idx}`}
+              target={fb}
+              providers={providers}
+              onChange={(nextFb) =>
+                updateUiRoute((u) => ({
+                  ...u,
+                  fallback: (u.fallback ?? []).map((item, i) => (i === idx ? nextFb : item)),
+                }))
+              }
+              onRemove={() =>
+                updateUiRoute((u) => ({
+                  ...u,
+                  fallback: (u.fallback ?? []).filter((_, i) => i !== idx),
+                }))
+              }
+            />
+          ))}
+        </div>
+      </Panel>
+
       <Panel title="Score map (1–5)" subtitle="Primary provider, model, and reasoning effort selected for each complexity tier.">
         <div className="chain-list">
           {SCORES.map((scoreKey) => {
@@ -294,6 +404,12 @@ export function RouterView({
             </div>
 
             <dl>
+              <div className="config-row">
+                <dt>Category / Route</dt>
+                <dd className="mono">
+                  {testResult.judge.category ?? 'general'} ({testResult.judge.matchedRoute ?? 'score'})
+                </dd>
+              </div>
               <div className="config-row">
                 <dt>Selected target</dt>
                 <dd className="mono">

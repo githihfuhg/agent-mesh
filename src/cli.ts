@@ -1,10 +1,13 @@
 #!/usr/bin/env bun
 import {
   loadProfiles,
+  resolveInheritanceConfig,
   resolveRouterConfig,
+  resolveWorktreeConfig,
   RunnerKindSchema,
   VariantLevelSchema,
 } from "./config.ts";
+import { captureContextSnapshot, syncSkillsAcrossClients } from "./context.ts";
 import { initConfig, installAdapters, runSetup } from "./installer.ts";
 import { buildResearchPrompt } from "./mcp/server.ts";
 import { discoverProviders } from "./providers.ts";
@@ -15,17 +18,21 @@ import { listVendoredSuperpowers, syncSuperpowers } from "./superpowers.ts";
 import type { RunnerKind, VariantLevel } from "./types.ts";
 import {
   createIsolatedWorktree,
-  inspectWorktreeDiff,
+  finalizeIsolatedWorktree,
+  listManagedWorktrees,
+  pruneManagedWorktrees,
   removeIsolatedWorktree,
 } from "./worktree.ts";
 
 interface ParsedFlags {
   flags: Record<string, string | boolean>;
+  multi: Record<string, string[]>;
   positionals: string[];
 }
 
 function parseArgs(argv: string[]): ParsedFlags {
   const flags: Record<string, string | boolean> = {};
+  const multi: Record<string, string[]> = {};
   const positionals: string[] = [];
 
   for (let i = 0; i < argv.length; i++) {
@@ -37,19 +44,23 @@ function parseArgs(argv: string[]): ParsedFlags {
     const key = token.slice(2);
     const eq = key.indexOf("=");
     if (eq !== -1) {
-      flags[key.slice(0, eq)] = key.slice(eq + 1);
+      const name = key.slice(0, eq);
+      const val = key.slice(eq + 1);
+      flags[name] = val;
+      (multi[name] ??= []).push(val);
       continue;
     }
     const next = argv[i + 1];
     if (next !== undefined && !next.startsWith("--")) {
       flags[key] = next;
+      (multi[key] ??= []).push(next);
       i++;
     } else {
       flags[key] = true;
     }
   }
 
-  return { flags, positionals };
+  return { flags, multi, positionals };
 }
 
 function stringFlag(flags: Record<string, string | boolean>, name: string): string | undefined {
@@ -71,17 +82,23 @@ Usage:
   agent-mesh status
   agent-mesh models
   agent-mesh route [--role <r>] "<task>"
+  agent-mesh sync-context
+  agent-mesh worktrees [list|clean] [--branches] [--older-than <hours>]
   agent-mesh init-config [--force]
   agent-mesh install-adapters [--antigravity] [--opencode] [--force]
   agent-mesh sync-superpowers [--ref <branch-or-tag>]
-  agent-mesh research --cwd <dir> [--role <r>] [--runner <runner>] [--model <p/m>] [--variant <v>] "<query>"
-  agent-mesh delegate --cwd <dir> [--role <r|auto>] [--auto-route] [--runner <runner>] [--model <p/m>] [--variant <v>] [--worktree] [--keep-worktree] "<task>"
+  agent-mesh research --cwd <dir> [--role <r>] [--runner <runner>] [--model <p/m>] [--variant <v>] [--skill <name>] [--no-inherit] "<query>"
+  agent-mesh delegate --cwd <dir> [--role <r|auto|ui_design>] [--auto-route] [--runner <runner>] [--model <p/m>] [--variant <v>] [--skill <name>] [--no-inherit] [--worktree] [--keep-worktree] "<task>"
 `);
 }
 
 async function cmdStatus() {
   const { config, source } = loadProfiles();
   const router = resolveRouterConfig(config);
+  const inheritance = resolveInheritanceConfig(config);
+  const worktreePolicy = resolveWorktreeConfig(config);
+  const context = captureContextSnapshot({ cwd: process.cwd(), inheritance });
+  const worktrees = listManagedWorktrees();
   const quota = loadQuotaState();
   const now = Date.now();
   const cooling = Object.values(quota).filter((entry) => isCoolingDown(entry, now));
@@ -93,6 +110,17 @@ async function cmdStatus() {
   console.log(`Default timeout: ${config.defaultTimeoutMs}ms`);
   console.log(
     `Complexity router: ${router.enabled ? "enabled" : "disabled"} (judge=${router.judge.runner}:${router.judge.model ?? "default"})`,
+  );
+  if (router.uiRoute) {
+    console.log(
+      `UI/Design route: ${router.uiRoute.enabled ? "enabled" : "disabled"} (${router.uiRoute.target.runner}:${router.uiRoute.target.model ?? "default"})`,
+    );
+  }
+  console.log(
+    `Context inheritance: ${inheritance.enabled ? "enabled" : "disabled"} (${context.skills.length} skills, ${context.mcpServers.filter((m) => m.portable && !m.excluded).length}/${context.mcpServers.length} portable MCPs)`,
+  );
+  console.log(
+    `Worktree policy: cleanup=${worktreePolicy.alwaysCleanupDirectory} | lingering=${worktrees.length}`,
   );
   console.log("Roles:");
   for (const [name, role] of Object.entries(config.roles)) {
@@ -225,7 +253,7 @@ async function cmdUi(argv: string[]) {
 }
 
 async function cmdRun(op: "research" | "delegate", argv: string[]) {
-  const { flags, positionals } = parseArgs(argv);
+  const { flags, multi, positionals } = parseArgs(argv);
   const promptText = positionals.join(" ").trim();
   if (!promptText) {
     console.error(`Missing ${op === "research" ? "query" : "task"} text.`);
@@ -241,6 +269,11 @@ async function cmdRun(op: "research" | "delegate", argv: string[]) {
   const rawVariant = stringFlag(flags, "variant");
   const useWorktree = boolFlag(flags, "worktree");
   const keepWorktree = boolFlag(flags, "keep-worktree");
+  const noInherit = boolFlag(flags, "no-inherit");
+  const skills = (multi.skill ?? [])
+    .flatMap((item) => item.split(","))
+    .map((s) => s.trim())
+    .filter(Boolean);
 
   const runner: RunnerKind | undefined = rawRunner ? RunnerKindSchema.parse(rawRunner) : undefined;
   const variant: VariantLevel | undefined = rawVariant
@@ -248,12 +281,15 @@ async function cmdRun(op: "research" | "delegate", argv: string[]) {
     : undefined;
 
   const { config } = loadProfiles();
+  const worktreePolicy = resolveWorktreeConfig(config);
   let wt: Awaited<ReturnType<typeof createIsolatedWorktree>> | null = null;
 
   try {
     let execCwd = cwd;
     if (op === "delegate" && useWorktree) {
-      wt = await createIsolatedWorktree(cwd, promptText.slice(0, 48));
+      wt = await createIsolatedWorktree(cwd, promptText.slice(0, 48), {
+        autoPruneStaleHours: worktreePolicy.autoPruneStaleHours,
+      });
       execCwd = wt.worktreePath;
     }
 
@@ -263,6 +299,8 @@ async function cmdRun(op: "research" | "delegate", argv: string[]) {
       prompt: op === "research" ? buildResearchPrompt(promptText) : promptText,
       cwd: execCwd,
       autoRoute,
+      ...(skills.length > 0 ? { skills } : {}),
+      ...(noInherit ? { inheritContext: false } : {}),
       ...(op === "research" ? { readOnly: true } : {}),
       override: {
         ...(runner ? { runner } : {}),
@@ -273,14 +311,15 @@ async function cmdRun(op: "research" | "delegate", argv: string[]) {
     });
 
     if (wt) {
-      const diff = await inspectWorktreeDiff(wt.worktreePath);
-      if (!diff.hasChanges && !keepWorktree) {
-        await removeIsolatedWorktree(wt.repoRoot, wt.worktreePath, wt.branch, true);
-        console.log(`[worktree] no changes; removed ${wt.worktreePath}`);
-      } else {
-        console.log(`[worktree] branch=${wt.branch} path=${wt.worktreePath}`);
-        if (diff.diffStat) console.log(diff.diffStat);
-      }
+      const finalized = await finalizeIsolatedWorktree(wt, {
+        keepWorktree,
+        alwaysCleanupDirectory: worktreePolicy.alwaysCleanupDirectory,
+        deleteEmptyBranch: worktreePolicy.deleteEmptyBranch,
+      });
+      console.log(
+        `[worktree] branch=${finalized.branch} cleanedUp=${finalized.cleanedUp} hasChanges=${finalized.hasChanges} autoCommitted=${finalized.autoCommitted}`,
+      );
+      if (finalized.diffStat) console.log(finalized.diffStat);
     }
 
     const judgeNote = res.judge
@@ -358,6 +397,54 @@ async function main() {
     case "sync-superpowers": {
       const { flags } = parseArgs(rest);
       await cmdSyncSuperpowers(stringFlag(flags, "ref"));
+      break;
+    }
+    case "sync-context": {
+      const { config } = loadProfiles();
+      const inheritance = resolveInheritanceConfig(config);
+      const synced = syncSkillsAcrossClients({ extraDirs: inheritance.extraSkillDirs });
+      const snap = captureContextSnapshot({ cwd: process.cwd(), inheritance });
+      console.log(
+        `Synced ${synced.synced.length} skill link(s), skipped ${synced.skipped.length}.`,
+      );
+      for (const item of synced.synced) {
+        console.log(`  - ${item.action}: ${item.skill} -> ${item.target}`);
+      }
+      console.log(
+        `Discovered MCP servers: ${snap.mcpServers.map((m) => `${m.name}(${m.portable ? "portable" : "host-only"})`).join(", ") || "none"}`,
+      );
+      break;
+    }
+    case "worktrees": {
+      const { flags, positionals } = parseArgs(rest);
+      const sub = positionals[0] ?? "list";
+      if (sub === "clean") {
+        const hoursRaw = stringFlag(flags, "older-than");
+        const maxAgeMs = hoursRaw ? Number(hoursRaw) * 3600_000 : undefined;
+        const res = await pruneManagedWorktrees({
+          deleteBranches: boolFlag(flags, "branches"),
+          ...(maxAgeMs !== undefined && Number.isFinite(maxAgeMs) ? { maxAgeMs } : {}),
+        });
+        console.log(
+          `Removed ${res.removedCount} worktree(s), freed ${(res.freedBytes / 1024).toFixed(1)} KB.`,
+        );
+        if (res.errors.length > 0) {
+          for (const err of res.errors) console.error(`  - ${err.path}: ${err.error}`);
+        }
+      } else {
+        const list = listManagedWorktrees();
+        if (list.length === 0) {
+          console.log("No managed worktrees present.");
+        } else {
+          for (const w of list) {
+            const kb = (w.sizeBytes / 1024).toFixed(1);
+            const mins = Math.round(w.ageMs / 60_000);
+            console.log(
+              `- ${w.name} (${kb} KB, ${mins}m old${w.orphaned ? ", orphaned" : ""}) branch=${w.branch ?? "?"} path=${w.worktreePath}`,
+            );
+          }
+        }
+      }
       break;
     }
     case "research":

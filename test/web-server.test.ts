@@ -68,11 +68,22 @@ describe("web UI server", () => {
     const stateRes = await fetch(`${handle.url}/api/state`);
     expect(stateRes.status).toBe(200);
     const stateJson = (await stateRes.json()) as {
-      config: { router?: { enabled: boolean } };
+      config: {
+        router?: { enabled: boolean; uiRoute?: { enabled: boolean } };
+        inheritance?: { enabled: boolean };
+        worktree?: { alwaysCleanupDirectory: boolean };
+      };
       providers: Array<{ runner: string }>;
       quotaState: Record<string, { authError?: boolean }>;
+      context: { skills: unknown[]; mcpServers: unknown[] };
+      worktrees: unknown[];
     };
     expect(stateJson.config.router?.enabled).toBe(true);
+    expect(stateJson.config.router?.uiRoute?.enabled).toBe(true);
+    expect(stateJson.config.inheritance?.enabled).toBe(true);
+    expect(stateJson.config.worktree?.alwaysCleanupDirectory).toBe(true);
+    expect(Array.isArray(stateJson.context.skills)).toBe(true);
+    expect(Array.isArray(stateJson.worktrees)).toBe(true);
     expect(stateJson.providers.map((p) => p.runner)).toEqual([
       "opencode",
       "codex",
@@ -118,5 +129,21 @@ describe("web UI server", () => {
     };
     expect(routeJson.judge.effectiveScore).toBe(3);
     expect(routeJson.selectedTarget.runner).toBe("opencode");
+
+    // Sync context endpoint
+    const syncRes = await fetch(`${handle.url}/api/context/sync`, { method: "POST" });
+    expect(syncRes.status).toBe(200);
+    const syncJson = (await syncRes.json()) as { ok: boolean; synced: unknown[] };
+    expect(syncJson.ok).toBe(true);
+
+    // Clean worktrees endpoint
+    const cleanRes = await fetch(`${handle.url}/api/worktrees/clean`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({}),
+    });
+    expect(cleanRes.status).toBe(200);
+    const cleanJson = (await cleanRes.json()) as { ok: boolean; worktrees: unknown[] };
+    expect(cleanJson.ok).toBe(true);
   });
 });

@@ -207,8 +207,60 @@ export async function runOpenCode(req: RunRequest): Promise<RunResult> {
   args.push("--dir", req.cwd);
   args.push("--", req.prompt);
 
+  const bridgeServers = (req.mcpServers ?? []).filter(
+    (s) => s.portable && !s.excluded && s.name !== "agent-mesh" && s.source !== "opencode",
+  );
+  let envOverlay: Record<string, string | undefined> | undefined;
+  if (bridgeServers.length > 0) {
+    const mcpMap: Record<string, unknown> = {};
+    for (const s of bridgeServers) {
+      if (s.transport === "stdio" && s.command) {
+        mcpMap[s.name] = {
+          type: "local",
+          command: [s.command, ...(s.args ?? [])],
+          enabled: true,
+          ...(s.env ? { environment: s.env } : {}),
+        };
+      } else if (s.transport === "remote" && s.url) {
+        mcpMap[s.name] = {
+          type: "remote",
+          url: s.url,
+          enabled: true,
+          ...(s.headers ? { headers: s.headers } : {}),
+        };
+      }
+    }
+    if (Object.keys(mcpMap).length > 0) {
+      let existingOverlay: Record<string, unknown> = {};
+      if (process.env.OPENCODE_CONFIG_CONTENT) {
+        try {
+          existingOverlay = JSON.parse(process.env.OPENCODE_CONFIG_CONTENT) as Record<
+            string,
+            unknown
+          >;
+        } catch {
+          existingOverlay = {};
+        }
+      }
+      const prevMcp =
+        existingOverlay.mcp && typeof existingOverlay.mcp === "object"
+          ? (existingOverlay.mcp as Record<string, unknown>)
+          : {};
+      envOverlay = {
+        OPENCODE_CONFIG_CONTENT: JSON.stringify({
+          ...existingOverlay,
+          mcp: { ...mcpMap, ...prevMcp },
+        }),
+      };
+    }
+  }
+
   try {
-    const res = await runSubprocess(args, { cwd: req.cwd, timeoutMs });
+    const res = await runSubprocess(args, {
+      cwd: req.cwd,
+      timeoutMs,
+      ...(envOverlay ? { env: envOverlay } : {}),
+    });
     const parsed = parseOpenCodeJsonEvents(res.stdout);
     const combinedErrors = [res.stderr.trim(), parsed.errorText ?? ""].filter(Boolean).join("\n");
     const classified = classifyRunResult({

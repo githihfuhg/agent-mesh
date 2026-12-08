@@ -29,6 +29,85 @@ export interface ScoreTierConfig {
   fallback?: RunnerTarget[];
 }
 
+export type TaskCategory = 'general' | 'ui';
+
+export type SkillSource =
+  | 'workspace'
+  | 'agents'
+  | 'antigravity'
+  | 'codex'
+  | 'claude'
+  | 'opencode'
+  | 'custom';
+
+export interface DiscoveredSkill {
+  name: string;
+  description: string;
+  path: string;
+  source: SkillSource;
+}
+
+export interface RedactedMcpServer {
+  name: string;
+  source: SkillSource;
+  sourcePath: string;
+  transport: 'stdio' | 'remote';
+  portable: boolean;
+  excluded: boolean;
+  hasEnv: boolean;
+  hasHeaders: boolean;
+  endpointLabel: string;
+  note?: string;
+}
+
+export interface ProjectRuleExcerpt {
+  path: string;
+  label: string;
+  excerpt: string;
+}
+
+export interface ContextSnapshot {
+  skills: DiscoveredSkill[];
+  mcpServers: RedactedMcpServer[];
+  projectRules: ProjectRuleExcerpt[];
+}
+
+export interface InheritanceConfig {
+  enabled: boolean;
+  includeSkillsIndex: boolean;
+  inlineMatchedSkills: boolean;
+  includeProjectRules: boolean;
+  bridgeMcpToRunners: boolean;
+  excludeMcpServers: string[];
+  extraSkillDirs: string[];
+}
+
+export interface WorktreePolicyConfig {
+  alwaysCleanupDirectory: boolean;
+  deleteEmptyBranch: boolean;
+  autoPruneStaleHours: number;
+}
+
+export interface ManagedWorktreeEntry {
+  worktreePath: string;
+  name: string;
+  repoRoot?: string;
+  branch?: string;
+  baseCommit?: string;
+  createdAt: string;
+  ageMs: number;
+  sizeBytes: number;
+  orphaned: boolean;
+}
+
+export interface SpecializedRouteConfig {
+  enabled: boolean;
+  label: string;
+  description: string;
+  target: RunnerTarget;
+  fallback?: RunnerTarget[];
+}
+
 export interface RouterConfig {
   enabled: boolean;
   judge: RunnerTarget;
@@ -37,6 +116,7 @@ export interface RouterConfig {
   minCheckerScore: 1 | 2 | 3 | 4 | 5;
   riskEscalationThreshold: number;
   scoreMap: Record<ScoreLevel, ScoreTierConfig>;
+  uiRoute?: SpecializedRouteConfig;
 }
 
 export interface ProfilesConfig {
@@ -44,6 +124,8 @@ export interface ProfilesConfig {
   defaultTimeoutMs: number;
   roles: Record<string, RoleConfig>;
   router: RouterConfig;
+  inheritance: InheritanceConfig;
+  worktree: WorktreePolicyConfig;
 }
 
 export interface QuotaEntry {
@@ -75,6 +157,8 @@ export interface JudgeSummary {
   reason: string;
   policyNote: string;
   judgeModel?: string;
+  category?: TaskCategory;
+  matchedRoute?: 'ui' | 'score';
 }
 
 export interface LedgerRow {
@@ -121,12 +205,32 @@ export interface StateResponse {
   quotaState: Record<string, QuotaEntry>;
   ledgerSummary: LedgerSummary;
   providers: ProviderStatus[];
+  context: ContextSnapshot;
+  worktrees: ManagedWorktreeEntry[];
 }
 
 export interface RouterTestResponse {
   judge: JudgeSummary & { enabled?: boolean; escalatedByPolicy?: boolean };
   selectedTarget: RunnerTarget | null;
   chain: RunnerTarget[];
+}
+
+export interface ContextSyncResponse {
+  ok: boolean;
+  synced: Array<{ skill: string; target: string; action: 'created' | 'updated' }>;
+  skipped: string[];
+  context: ContextSnapshot;
+}
+
+export interface WorktreesCleanResponse {
+  ok: boolean;
+  result: {
+    removedCount: number;
+    freedBytes: number;
+    removed: string[];
+    errors: Array<{ path: string; error: string }>;
+  };
+  worktrees: ManagedWorktreeEntry[];
 }
 
 export const RUNNERS: RunnerKind[] = ['opencode', 'codex', 'antigravity', 'claude', 'ollama'];

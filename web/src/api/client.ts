@@ -1,4 +1,12 @@
-import type { ProfilesConfig, ProviderStatus, QuotaEntry, RouterTestResponse, StateResponse } from './types';
+import type {
+  ContextSyncResponse,
+  ProfilesConfig,
+  ProviderStatus,
+  QuotaEntry,
+  RouterTestResponse,
+  StateResponse,
+  WorktreesCleanResponse,
+} from './types';
 
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, init);
@@ -47,5 +55,22 @@ export function testRouter(task: string, role: string): Promise<RouterTestRespon
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ task, role }),
+  });
+}
+
+export function syncContext(): Promise<ContextSyncResponse> {
+  return requestJson('/api/context/sync', {
+    method: 'POST',
+  });
+}
+
+export function cleanWorktrees(opts?: {
+  worktreePath?: string;
+  deleteBranches?: boolean;
+}): Promise<WorktreesCleanResponse> {
+  return requestJson('/api/worktrees/clean', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(opts ?? {}),
   });
 }

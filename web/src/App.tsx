@@ -1,9 +1,17 @@
 import React from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { clearQuota, fetchState, rescanProviders, saveConfig } from './api/client';
+import {
+  cleanWorktrees,
+  clearQuota,
+  fetchState,
+  rescanProviders,
+  saveConfig,
+  syncContext,
+} from './api/client';
 import type { ProfilesConfig } from './api/types';
 import { AppShell, type CommandItem, type NavTab } from './components/layout/AppShell';
 import { EmptyState, StateBand, Button } from './shared/ui/ui';
+import { ContextView } from './views/ContextView';
 import { OverviewView } from './views/OverviewView';
 import { QuotaLedgerView } from './views/QuotaLedgerView';
 import { RolesView } from './views/RolesView';
@@ -17,6 +25,9 @@ export function App() {
   const [draftConfig, setDraftConfig] = React.useState<ProfilesConfig | null>(null);
   const [rescanning, setRescanning] = React.useState(false);
   const [clearing, setClearing] = React.useState(false);
+  const [syncingContext, setSyncingContext] = React.useState(false);
+  const [syncNotice, setSyncNotice] = React.useState<string | null>(null);
+  const [cleaningWorktrees, setCleaningWorktrees] = React.useState(false);
   const [saving, setSaving] = React.useState(false);
   const [saveError, setSaveError] = React.useState<string | null>(null);
   const [notice, setNotice] = React.useState<string | null>(null);
@@ -73,6 +84,39 @@ export function App() {
     }
   };
 
+  const handleSyncContext = async () => {
+    setSyncingContext(true);
+    setSyncNotice(null);
+    try {
+      const res = await syncContext();
+      queryClient.setQueryData(['mesh-state'], (prev: typeof stateQuery.data) =>
+        prev ? { ...prev, context: res.context } : prev,
+      );
+      setSyncNotice(
+        `Synced ${res.synced.length} skill link(s) across OpenCode & Codex (${res.skipped.length} preserved).`,
+      );
+      setTimeout(() => setSyncNotice(null), 5000);
+    } finally {
+      setSyncingContext(false);
+    }
+  };
+
+  const handleCleanWorktrees = async (opts?: { worktreePath?: string; deleteBranches?: boolean }) => {
+    setCleaningWorktrees(true);
+    try {
+      const res = await cleanWorktrees(opts);
+      queryClient.setQueryData(['mesh-state'], (prev: typeof stateQuery.data) =>
+        prev ? { ...prev, worktrees: res.worktrees } : prev,
+      );
+      setNotice(
+        `Removed ${res.result.removedCount} worktree(s), freed ${(res.result.freedBytes / 1024).toFixed(1)} KB.`,
+      );
+      setTimeout(() => setNotice(null), 4000);
+    } finally {
+      setCleaningWorktrees(false);
+    }
+  };
+
   const handleSave = async () => {
     if (!draftConfig) return;
     setSaving(true);
@@ -102,6 +146,8 @@ export function App() {
   const effectiveConfig = draftConfig ?? stateQuery.data?.config;
   const providers = stateQuery.data?.providers ?? [];
   const quotaState = stateQuery.data?.quotaState ?? {};
+  const context = stateQuery.data?.context ?? { skills: [], mcpServers: [], projectRules: [] };
+  const worktrees = stateQuery.data?.worktrees ?? [];
   const ledgerSummary = stateQuery.data?.ledgerSummary ?? {
     totalRuns: 0,
     successCount: 0,
@@ -139,14 +185,21 @@ export function App() {
       {
         id: 'nav-router',
         title: 'Complexity Router',
-        detail: 'Judge model, guardrails, and 1–5 tier score map',
+        detail: 'Judge model, UI / Design route, guardrails, and 1–5 tier score map',
         route: 'Router',
         onSelect: () => setActiveTab('router'),
       },
       {
+        id: 'nav-context',
+        title: 'Context Inheritance',
+        detail: 'Inherited skills, workspace rules, and portable MCP bridging',
+        route: 'Context',
+        onSelect: () => setActiveTab('context'),
+      },
+      {
         id: 'nav-quota',
         title: 'Quota & Ledger',
-        detail: 'Active locks, cooldowns, and execution history',
+        detail: 'Active locks, cooldowns, worktree cleanup, and execution history',
         route: 'Quota',
         onSelect: () => setActiveTab('quota'),
       },
@@ -190,9 +243,17 @@ export function App() {
       providersCountLabel={`${readyCount}/${providers.length}`}
       rolesCount={effectiveConfig ? Object.keys(effectiveConfig.roles).length : 0}
       routerEnabled={Boolean(effectiveConfig?.router.enabled)}
-      blocksCount={activeBlocksCount}
+      contextCount={context.skills.length}
+      blocksCount={activeBlocksCount + worktrees.length}
       commandItems={commandItems}
-      busy={stateQuery.isFetching || rescanning || saving || clearing}
+      busy={
+        stateQuery.isFetching ||
+        rescanning ||
+        saving ||
+        clearing ||
+        syncingContext ||
+        cleaningWorktrees
+      }
       dirty={dirty}
       saving={saving}
       saveError={saveError}
@@ -257,12 +318,30 @@ export function App() {
             setDraftConfig((prev) => updater(prev ?? structuredClone(effectiveConfig)))
           }
         />
+      ) : activeTab === 'context' ? (
+        <ContextView
+          config={effectiveConfig}
+          context={context}
+          syncing={syncingContext}
+          syncNotice={syncNotice}
+          onSync={handleSyncContext}
+          onUpdateConfig={(updater) =>
+            setDraftConfig((prev) => updater(prev ?? structuredClone(effectiveConfig)))
+          }
+        />
       ) : (
         <QuotaLedgerView
+          config={effectiveConfig}
           quotaState={quotaState}
           ledgerSummary={ledgerSummary}
+          worktrees={worktrees}
           clearing={clearing}
+          cleaningWorktrees={cleaningWorktrees}
           onClearQuota={handleClearQuota}
+          onCleanWorktrees={handleCleanWorktrees}
+          onUpdateConfig={(updater) =>
+            setDraftConfig((prev) => updater(prev ?? structuredClone(effectiveConfig)))
+          }
         />
       )}
     </AppShell>

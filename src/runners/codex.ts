@@ -37,6 +37,28 @@ export async function runCodex(req: RunRequest): Promise<RunResult> {
   if (req.readOnly) {
     args.push("-s", "read-only");
   }
+
+  const bridgeServers = (req.mcpServers ?? []).filter(
+    (s) => s.portable && !s.excluded && s.name !== "agent-mesh" && s.source !== "codex",
+  );
+  for (const s of bridgeServers) {
+    const safeName = s.name.replace(/[^a-zA-Z0-9_-]/g, "_");
+    if (!safeName) continue;
+    if (s.transport === "stdio" && s.command) {
+      args.push("-c", `mcp_servers.${safeName}.command=${JSON.stringify(s.command)}`);
+      args.push("-c", `mcp_servers.${safeName}.args=${JSON.stringify(s.args ?? [])}`);
+      if (s.env) {
+        for (const [k, v] of Object.entries(s.env)) {
+          if (/^[A-Za-z0-9_]+$/.test(k)) {
+            args.push("-c", `mcp_servers.${safeName}.env.${k}=${JSON.stringify(v)}`);
+          }
+        }
+      }
+    } else if (s.transport === "remote" && s.url && !s.headers) {
+      args.push("-c", `mcp_servers.${safeName}.url=${JSON.stringify(s.url)}`);
+    }
+  }
+
   args.push(req.prompt);
 
   try {

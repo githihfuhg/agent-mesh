@@ -3,12 +3,15 @@ import { dirname } from "node:path";
 import { z } from "zod";
 import { exampleProfilesPath, profilesPath } from "./paths.ts";
 import type {
+  InheritanceConfig,
   ProfilesConfig,
   RoleConfig,
   RouterConfig,
   RunnerKind,
   RunnerTarget,
+  SpecializedRouteConfig,
   VariantLevel,
+  WorktreePolicyConfig,
 } from "./types.ts";
 
 export const RunnerKindSchema = z.enum(["opencode", "codex", "antigravity", "claude", "ollama"]);
@@ -45,6 +48,30 @@ const ScoreNumberSchema = z.union([
   z.literal(5),
 ]);
 
+export const SpecializedRouteConfigSchema = z.object({
+  enabled: z.boolean(),
+  label: z.string().min(1),
+  description: z.string().min(1),
+  target: RunnerTargetSchema,
+  fallback: z.array(RunnerTargetSchema).optional(),
+});
+
+export const InheritanceConfigSchema = z.object({
+  enabled: z.boolean(),
+  includeSkillsIndex: z.boolean(),
+  inlineMatchedSkills: z.boolean(),
+  includeProjectRules: z.boolean(),
+  bridgeMcpToRunners: z.boolean(),
+  excludeMcpServers: z.array(z.string().min(1)),
+  extraSkillDirs: z.array(z.string().min(1)),
+});
+
+export const WorktreePolicyConfigSchema = z.object({
+  alwaysCleanupDirectory: z.boolean(),
+  deleteEmptyBranch: z.boolean(),
+  autoPruneStaleHours: z.number().min(0),
+});
+
 export const RouterConfigSchema = z.object({
   enabled: z.boolean(),
   judge: RunnerTargetSchema,
@@ -59,6 +86,7 @@ export const RouterConfigSchema = z.object({
     "4": ScoreTierConfigSchema,
     "5": ScoreTierConfigSchema,
   }),
+  uiRoute: SpecializedRouteConfigSchema.optional(),
 });
 
 export const ProfilesConfigSchema = z.object({
@@ -66,7 +94,51 @@ export const ProfilesConfigSchema = z.object({
   defaultTimeoutMs: z.number().int().positive(),
   roles: z.record(z.string().min(1), RoleConfigSchema),
   router: RouterConfigSchema.optional(),
+  inheritance: InheritanceConfigSchema.optional(),
+  worktree: WorktreePolicyConfigSchema.optional(),
 });
+
+export function defaultUiRouteConfig(): SpecializedRouteConfig {
+  return {
+    enabled: true,
+    label: "UI / Design",
+    description:
+      "Visual design, frontend layout, CSS/Tailwind styling, typography, animations, design systems, and UI components.",
+    target: {
+      runner: "opencode",
+      agent: "coder",
+      model: "opencode-go/qwen3.8-max",
+      variant: "high",
+    },
+    fallback: [
+      {
+        runner: "codex",
+        model: "gpt-6.1-sol",
+        variant: "high",
+      },
+    ],
+  };
+}
+
+export function defaultInheritanceConfig(): InheritanceConfig {
+  return {
+    enabled: true,
+    includeSkillsIndex: true,
+    inlineMatchedSkills: true,
+    includeProjectRules: true,
+    bridgeMcpToRunners: true,
+    excludeMcpServers: ["agent-mesh"],
+    extraSkillDirs: [],
+  };
+}
+
+export function defaultWorktreeConfig(): WorktreePolicyConfig {
+  return {
+    alwaysCleanupDirectory: true,
+    deleteEmptyBranch: true,
+    autoPruneStaleHours: 24,
+  };
+}
 
 export function defaultRouterConfig(): RouterConfig {
   return {
@@ -148,11 +220,38 @@ export function defaultRouterConfig(): RouterConfig {
         ],
       },
     },
+    uiRoute: defaultUiRouteConfig(),
   };
 }
 
 export function resolveRouterConfig(config: ProfilesConfig): RouterConfig {
-  return config.router ?? defaultRouterConfig();
+  const base = config.router ?? defaultRouterConfig();
+  return {
+    ...base,
+    uiRoute: base.uiRoute ?? defaultUiRouteConfig(),
+  };
+}
+
+export function resolveInheritanceConfig(config: ProfilesConfig): InheritanceConfig {
+  const defaults = defaultInheritanceConfig();
+  if (!config.inheritance) return defaults;
+  const mergedExcludes = Array.from(
+    new Set(["agent-mesh", ...config.inheritance.excludeMcpServers]),
+  );
+  return {
+    ...defaults,
+    ...config.inheritance,
+    excludeMcpServers: mergedExcludes,
+  };
+}
+
+export function resolveWorktreeConfig(config: ProfilesConfig): WorktreePolicyConfig {
+  const defaults = defaultWorktreeConfig();
+  if (!config.worktree) return defaults;
+  return {
+    ...defaults,
+    ...config.worktree,
+  };
 }
 
 export interface LoadedProfiles {

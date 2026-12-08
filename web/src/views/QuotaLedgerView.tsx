@@ -1,7 +1,37 @@
 import React from 'react';
-import { Activity, Check, CheckCircle2, Copy, RotateCcw } from 'lucide-react';
-import type { LedgerSummary, QuotaEntry } from '../api/types';
-import { Button, EmptyState, IconButton, Metric, Panel, StatusText, ViewHeader } from '../shared/ui/ui';
+import { Activity, Check, CheckCircle2, Copy, FolderGit2, RotateCcw, Trash2 } from 'lucide-react';
+import type {
+  LedgerSummary,
+  ManagedWorktreeEntry,
+  ProfilesConfig,
+  QuotaEntry,
+  WorktreePolicyConfig,
+} from '../api/types';
+import {
+  Button,
+  Checkbox,
+  EmptyState,
+  FormField,
+  IconButton,
+  Metric,
+  Panel,
+  StatusText,
+  ViewHeader,
+} from '../shared/ui/ui';
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function formatAge(ms: number): string {
+  const mins = Math.floor(ms / 60_000);
+  if (mins < 60) return `${mins}m`;
+  const hours = Math.floor(mins / 60);
+  if (hours < 24) return `${hours}h`;
+  return `${Math.floor(hours / 24)}d`;
+}
 
 function formatRemaining(until: number, now: number): string {
   const diff = Math.max(0, until - now);
@@ -19,16 +49,33 @@ function formatDuration(ms: number): string {
 }
 
 export function QuotaLedgerView({
+  config,
   quotaState,
   ledgerSummary,
+  worktrees,
   clearing,
+  cleaningWorktrees,
   onClearQuota,
+  onCleanWorktrees,
+  onUpdateConfig,
 }: {
+  config: ProfilesConfig;
   quotaState: Record<string, QuotaEntry>;
   ledgerSummary: LedgerSummary;
+  worktrees: ManagedWorktreeEntry[];
   clearing: boolean;
+  cleaningWorktrees: boolean;
   onClearQuota: (key?: string) => void;
+  onCleanWorktrees: (opts?: { worktreePath?: string; deleteBranches?: boolean }) => void;
+  onUpdateConfig: (updater: (prev: ProfilesConfig) => ProfilesConfig) => void;
 }) {
+  const worktreePolicy = config.worktree;
+  const updateWorktreePolicy = (updater: (prev: WorktreePolicyConfig) => WorktreePolicyConfig) => {
+    onUpdateConfig((prev) => ({
+      ...prev,
+      worktree: updater(prev.worktree),
+    }));
+  };
   const [copiedKey, setCopiedKey] = React.useState<string | null>(null);
   const now = Date.now();
   const quotaEntries = Object.values(quotaState).filter((e) => e.authError || e.cooldownUntil > now || e.failures > 0);
@@ -144,6 +191,130 @@ export function QuotaLedgerView({
                     </tr>
                   );
                 })}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </Panel>
+
+      <Panel
+        title={`Isolated worktrees (${worktrees.length})`}
+        subtitle="Temporary git checkouts are cleaned automatically on finish after committing changes to their branch."
+        actions={
+          <div className="action-row">
+            <Button
+              icon={Trash2}
+              loading={cleaningWorktrees}
+              disabled={worktrees.length === 0}
+              onClick={() => onCleanWorktrees({ deleteBranches: false })}
+            >
+              Clean all
+            </Button>
+            <Button
+              danger
+              icon={Trash2}
+              loading={cleaningWorktrees}
+              disabled={worktrees.length === 0}
+              onClick={() => onCleanWorktrees({ deleteBranches: true })}
+            >
+              Clean all + branches
+            </Button>
+          </div>
+        }
+      >
+        <div className="flex flex-wrap items-center gap-x-6 gap-y-2">
+          <Checkbox
+            checked={worktreePolicy.alwaysCleanupDirectory}
+            onCheckedChange={(checked) =>
+              updateWorktreePolicy((w) => ({ ...w, alwaysCleanupDirectory: checked }))
+            }
+          >
+            Always delete worktree directory after run (commits edits to branch)
+          </Checkbox>
+
+          <Checkbox
+            checked={worktreePolicy.deleteEmptyBranch}
+            onCheckedChange={(checked) =>
+              updateWorktreePolicy((w) => ({ ...w, deleteEmptyBranch: checked }))
+            }
+          >
+            Delete empty branch when no files changed
+          </Checkbox>
+
+          <div style={{ width: '180px' }}>
+            <FormField id="wt-stale-hours" label="Auto-prune stale (hours)">
+              <input
+                id="wt-stale-hours"
+                type="number"
+                min={0}
+                value={worktreePolicy.autoPruneStaleHours}
+                onChange={(e) => {
+                  const val = Number(e.target.value);
+                  if (Number.isFinite(val)) {
+                    updateWorktreePolicy((w) => ({
+                      ...w,
+                      autoPruneStaleHours: Math.max(0, val),
+                    }));
+                  }
+                }}
+              />
+            </FormField>
+          </div>
+        </div>
+
+        {worktrees.length === 0 ? (
+          <EmptyState icon={FolderGit2} title="No lingering worktrees">
+            No checked-out directories remain under ~/.agent-mesh/worktrees.
+          </EmptyState>
+        ) : (
+          <div className="table-wrap">
+            <table className="data-table">
+              <thead>
+                <tr>
+                  <th>Name</th>
+                  <th>Branch</th>
+                  <th>Status</th>
+                  <th>Size</th>
+                  <th>Age</th>
+                  <th className="table-actions-head">Actions</th>
+                </tr>
+              </thead>
+              <tbody>
+                {worktrees.map((wt) => (
+                  <tr key={wt.worktreePath}>
+                    <td data-label="Name" className="mono">
+                      {wt.name}
+                    </td>
+                    <td data-label="Branch" className="mono wrap">
+                      {wt.branch ?? '—'}
+                    </td>
+                    <td data-label="Status">
+                      {wt.orphaned ? (
+                        <StatusText tone="warn">Orphaned</StatusText>
+                      ) : (
+                        <StatusText tone="info">Active</StatusText>
+                      )}
+                    </td>
+                    <td data-label="Size" className="mono">
+                      {formatBytes(wt.sizeBytes)}
+                    </td>
+                    <td data-label="Age" className="mono">
+                      {formatAge(wt.ageMs)}
+                    </td>
+                    <td data-label="Actions">
+                      <div className="table-actions">
+                        <IconButton
+                          icon={Trash2}
+                          danger
+                          aria-label={`Remove ${wt.name}`}
+                          title="Remove worktree directory"
+                          disabled={cleaningWorktrees}
+                          onClick={() => onCleanWorktrees({ worktreePath: wt.worktreePath })}
+                        />
+                      </div>
+                    </td>
+                  </tr>
+                ))}
               </tbody>
             </table>
           </div>

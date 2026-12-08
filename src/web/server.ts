@@ -1,6 +1,13 @@
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { dirname, extname, join, resolve, sep } from "node:path";
-import { loadProfiles, resolveRouterConfig, saveProfiles } from "../config.ts";
+import {
+  loadProfiles,
+  resolveInheritanceConfig,
+  resolveRouterConfig,
+  resolveWorktreeConfig,
+  saveProfiles,
+} from "../config.ts";
+import { captureContextSnapshot, syncSkillsAcrossClients } from "../context.ts";
 import { readLedger, summarizeLedger } from "../ledger.ts";
 import { ledgerPath, profilesPath, quotaStatePath } from "../paths.ts";
 import { discoverProviders } from "../providers.ts";
@@ -8,6 +15,7 @@ import { clearAllCooldowns, clearCooldown, loadQuotaState } from "../quota.ts";
 import { classifyTask } from "../router.ts";
 import { defaultRunTarget, type RunTargetFn } from "../runners/index.ts";
 import type { ProfilesConfig } from "../types.ts";
+import { listManagedWorktrees, pruneManagedWorktrees } from "../worktree.ts";
 
 export interface WebUiServerOptions {
   port?: number;
@@ -98,9 +106,13 @@ export async function startWebUiServer(opts?: WebUiServerOptions): Promise<WebUi
       if (req.method === "GET" && url.pathname === "/api/state") {
         try {
           const { config, source } = loadProfiles(customProfilesPath);
+          const inheritance = resolveInheritanceConfig(config);
+          const worktreePolicy = resolveWorktreeConfig(config);
           const hydrated: ProfilesConfig = {
             ...config,
             router: resolveRouterConfig(config),
+            inheritance,
+            worktree: worktreePolicy,
           };
           const quotaState = loadQuotaState(customQuotaPath);
           const ledgerSummary = summarizeLedger(readLedger(customLedgerPath));
@@ -108,6 +120,12 @@ export async function startWebUiServer(opts?: WebUiServerOptions): Promise<WebUi
             ...(opts?.homeDir ? { homeDir: opts.homeDir } : {}),
             quotaPath: customQuotaPath,
           });
+          const context = captureContextSnapshot({
+            cwd: process.cwd(),
+            ...(opts?.homeDir ? { homeDir: opts.homeDir } : {}),
+            inheritance,
+          });
+          const worktrees = listManagedWorktrees();
 
           return jsonResponse({
             profilesSource: source,
@@ -116,6 +134,8 @@ export async function startWebUiServer(opts?: WebUiServerOptions): Promise<WebUi
             quotaState,
             ledgerSummary,
             providers,
+            context,
+            worktrees,
           });
         } catch (error) {
           return jsonResponse(
@@ -151,6 +171,8 @@ export async function startWebUiServer(opts?: WebUiServerOptions): Promise<WebUi
             config: {
               ...config,
               router: resolveRouterConfig(config),
+              inheritance: resolveInheritanceConfig(config),
+              worktree: resolveWorktreeConfig(config),
             },
           });
         } catch (error) {
@@ -197,6 +219,48 @@ export async function startWebUiServer(opts?: WebUiServerOptions): Promise<WebUi
             selectedTarget: routed.chain[0] ?? null,
             chain: routed.chain,
           });
+        } catch (error) {
+          return jsonResponse(
+            { error: error instanceof Error ? error.message : String(error) },
+            500,
+          );
+        }
+      }
+
+      if (req.method === "POST" && url.pathname === "/api/context/sync") {
+        try {
+          const { config } = loadProfiles(customProfilesPath);
+          const inheritance = resolveInheritanceConfig(config);
+          const syncRes = syncSkillsAcrossClients({
+            ...(opts?.homeDir ? { homeDir: opts.homeDir } : {}),
+            extraDirs: inheritance.extraSkillDirs,
+          });
+          const context = captureContextSnapshot({
+            cwd: process.cwd(),
+            ...(opts?.homeDir ? { homeDir: opts.homeDir } : {}),
+            inheritance,
+          });
+          return jsonResponse({ ok: true, ...syncRes, context });
+        } catch (error) {
+          return jsonResponse(
+            { error: error instanceof Error ? error.message : String(error) },
+            500,
+          );
+        }
+      }
+
+      if (req.method === "POST" && url.pathname === "/api/worktrees/clean") {
+        try {
+          const body = (await req.json().catch(() => ({}))) as {
+            worktreePath?: string;
+            deleteBranches?: boolean;
+          };
+          const result = await pruneManagedWorktrees({
+            ...(body.worktreePath ? { targetPath: body.worktreePath } : {}),
+            deleteBranches: Boolean(body.deleteBranches),
+          });
+          const worktrees = listManagedWorktrees();
+          return jsonResponse({ ok: true, result, worktrees });
         } catch (error) {
           return jsonResponse(
             { error: error instanceof Error ? error.message : String(error) },

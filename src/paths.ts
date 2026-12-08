@@ -22,6 +22,10 @@ export function worktreesDir(): string {
   return join(meshHome(), "worktrees");
 }
 
+export function worktreesMetaPath(): string {
+  return join(meshHome(), "worktrees-meta.json");
+}
+
 export function repoRoot(): string {
   return resolve(import.meta.dir, "..");
 }

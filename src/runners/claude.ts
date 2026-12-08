@@ -1,5 +1,8 @@
+import { chmodSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { resolveBinary } from "../providers.ts";
-import type { RunRequest, RunResult, RunUsage } from "../types.ts";
+import type { DiscoveredMcpServer, RunRequest, RunResult, RunUsage } from "../types.ts";
 import { classifyRunResult, runSubprocess } from "./shared.ts";
 
 function parseClaudeJson(stdout: string): {
@@ -73,6 +76,41 @@ export async function runClaude(req: RunRequest): Promise<RunResult> {
     args.push("--permission-mode", "plan", "--allowedTools", "Read,Glob,Grep");
   }
 
+  const bridgeServers = (req.mcpServers ?? []).filter(
+    (s) => s.portable && !s.excluded && s.name !== "agent-mesh" && s.source !== "claude",
+  );
+  let tempMcpPath: string | null = null;
+  if (bridgeServers.length > 0) {
+    const mcpServers: Record<string, unknown> = {};
+    for (const s of bridgeServers) {
+      if (s.transport === "stdio" && s.command) {
+        mcpServers[s.name] = {
+          command: s.command,
+          args: s.args ?? [],
+          ...(s.env ? { env: s.env } : {}),
+        };
+      } else if (s.transport === "remote" && s.url) {
+        mcpServers[s.name] = {
+          type: "http",
+          url: s.url,
+          ...(s.headers ? { headers: s.headers } : {}),
+        };
+      }
+    }
+    if (Object.keys(mcpServers).length > 0) {
+      tempMcpPath = join(
+        tmpdir(),
+        `agent-mesh-claude-mcp-${process.pid}-${Date.now().toString(36)}.json`,
+      );
+      writeFileSync(tempMcpPath, JSON.stringify({ mcpServers }, null, 2), {
+        encoding: "utf8",
+        mode: 0o600,
+      });
+      chmodSync(tempMcpPath, 0o600);
+      args.push("--mcp-config", tempMcpPath);
+    }
+  }
+
   try {
     const res = await runSubprocess(args, { cwd: req.cwd, timeoutMs });
     const parsed = parseClaudeJson(res.stdout);
@@ -127,5 +165,13 @@ export async function runClaude(req: RunRequest): Promise<RunResult> {
       ...(classified.authFixCommand ? { authFixCommand: classified.authFixCommand } : {}),
       error: message,
     };
+  } finally {
+    if (tempMcpPath) {
+      try {
+        rmSync(tempMcpPath, { force: true });
+      } catch {
+        // Ignore cleanup failure.
+      }
+    }
   }
 }

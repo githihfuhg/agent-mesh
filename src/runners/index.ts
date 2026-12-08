@@ -1,4 +1,5 @@
-import { resolveRoleChain, type RoleOverride } from "../config.ts";
+import { resolveInheritanceConfig, resolveRoleChain, type RoleOverride } from "../config.ts";
+import { buildInheritedContext } from "../context.ts";
 import { appendLedger } from "../ledger.ts";
 import {
   loadQuotaState,
@@ -60,6 +61,9 @@ export async function executeWithFallback(opts: {
   cwd: string;
   readOnly?: boolean;
   autoRoute?: boolean;
+  skills?: string[];
+  inheritContext?: boolean;
+  homeDir?: string;
   override?: RoleOverride;
   config: ProfilesConfig;
   quotaPath?: string;
@@ -124,16 +128,33 @@ export async function executeWithFallback(opts: {
 
   const attempts: AttemptSummary[] = [];
   let lastResult: RunResult | null = null;
+  const inheritance = resolveInheritanceConfig(opts.config);
+  const category =
+    judgeSummary?.category ?? (effectiveRole === "ui_design" ? "ui" : "general");
 
   for (let i = 0; i < ordered.length; i++) {
     const target = ordered[i]!;
     const timeoutMs = target.timeoutMs ?? opts.config.defaultTimeoutMs;
+    const inherited =
+      opts.inheritContext === false
+        ? { augmentedPrompt: opts.prompt, portableMcp: [], inlinedSkills: [] }
+        : buildInheritedContext({
+            prompt: opts.prompt,
+            cwd: opts.cwd,
+            runner: target.runner,
+            category,
+            requestedSkills: opts.skills,
+            inheritance,
+            homeDir: opts.homeDir,
+          });
+
     const result = await runTarget({
-      prompt: opts.prompt,
+      prompt: inherited.augmentedPrompt,
       cwd: opts.cwd,
       target,
       readOnly: opts.readOnly ?? roleConfig.readOnly,
       timeoutMs,
+      ...(inherited.portableMcp.length > 0 ? { mcpServers: inherited.portableMcp } : {}),
     });
 
     lastResult = result;

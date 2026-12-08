@@ -107,6 +107,36 @@ describe("providers, auth errors & complexity router", () => {
     const failOpen = applyRouterPolicy(bad, coderRole, "coder_routine", router);
     expect(failOpen.judge.effectiveScore).toBe(0);
     expect(failOpen.chain[0]?.model).toBe(coderRole.chain[0]?.model);
+
+    // UI category -> routes to uiRoute.target unless high-risk or checker
+    const uiParsed = parseJudgeOutput(
+      '{"score": 3, "category": "ui", "confidence": 0.92, "risky": 0.1, "reason": "dashboard styling"}',
+    );
+    expect(uiParsed?.category).toBe("ui");
+    const customUiRouter = {
+      ...router,
+      uiRoute: {
+        ...router.uiRoute!,
+        target: { runner: "antigravity" as const, model: "gemini-pro-ui", variant: "high" as const },
+      },
+    };
+    const uiRouted = applyRouterPolicy(uiParsed, coderRole, "coder_routine", customUiRouter);
+    expect(uiRouted.judge.category).toBe("ui");
+    expect(uiRouted.judge.matchedRoute).toBe("ui");
+    expect(uiRouted.chain[0]?.model).toBe("gemini-pro-ui");
+
+    // Checker neverDowngrade keeps checker chain over uiRoute
+    const checkerUi = applyRouterPolicy(uiParsed, checkerRole, "checker", customUiRouter);
+    expect(checkerUi.judge.matchedRoute).toBe("score");
+    expect(checkerUi.judge.effectiveScore).toBeGreaterThanOrEqual(router.minCheckerScore);
+
+    // High-risk UI edit escalates to score 5 instead of downgrading
+    const riskyUi = parseJudgeOutput(
+      '{"score": 2, "category": "ui", "confidence": 0.9, "risky": 0.9, "reason": "payment form auth"}',
+    );
+    const escalatedUi = applyRouterPolicy(riskyUi, coderRole, "coder_routine", customUiRouter);
+    expect(escalatedUi.judge.effectiveScore).toBe(5);
+    expect(escalatedUi.judge.matchedRoute).toBe("score");
   });
 
   it("auto-routes via judge, skips auth_error target, and records judge + errorKind in ledger", async () => {
