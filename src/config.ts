@@ -11,7 +11,7 @@ import type {
   VariantLevel,
 } from "./types.ts";
 
-export const RunnerKindSchema = z.enum(["opencode", "codex", "claude", "ollama"]);
+export const RunnerKindSchema = z.enum(["opencode", "codex", "antigravity", "claude", "ollama"]);
 export const VariantLevelSchema = z.enum(["low", "medium", "high", "max"]);
 
 export const RunnerTargetSchema = z.object({

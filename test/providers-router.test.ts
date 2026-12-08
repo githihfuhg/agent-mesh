@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { loadProfiles, resolveRouterConfig } from "../src/config.ts";
 import { parseCodexModelsCache } from "../src/providers.ts";
 import {
+  authFixCommandFor,
   isAuthError,
   isNotInstalledError,
   loadQuotaState,
@@ -13,6 +14,7 @@ import {
   recordAuthError,
 } from "../src/quota.ts";
 import { applyRouterPolicy, parseJudgeOutput } from "../src/router.ts";
+import { parseAgyJsonOutput, parseAgyModelsOutput } from "../src/runners/antigravity.ts";
 import { executeWithFallback } from "../src/runners/index.ts";
 import type { RunnerTarget } from "../src/types.ts";
 
@@ -175,5 +177,34 @@ describe("providers, auth errors & complexity router", () => {
     expect(ledgerLines).toHaveLength(2);
     expect(JSON.parse(ledgerLines[0]!).errorKind).toBe("auth_error");
     expect(JSON.parse(ledgerLines[1]!).judge.effectiveScore).toBe(4);
+  });
+
+  it("parses agy CLI models/json outputs and keys antigravity provider", () => {
+    expect(providerKey({ runner: "antigravity", model: "flash" })).toBe("provider:antigravity");
+    expect(authFixCommandFor("antigravity")).toBe("agy");
+
+    const parsedModels = parseAgyModelsOutput(`
+Available models:
+- gemini-3.8-flash
+- gemini-4-pro (default)
+| flash_lite | fast tier |
+`);
+    expect(parsedModels).toEqual(["gemini-3.8-flash", "gemini-4-pro", "flash_lite"]);
+
+    const parsedJson = parseAgyJsonOutput(
+      JSON.stringify({
+        result: "Checked src/app.ts:12",
+        is_error: false,
+        usage: { input_tokens: 150, output_tokens: 30 },
+        total_cost_usd: 0,
+      }),
+    );
+    expect(parsedJson.text).toBe("Checked src/app.ts:12");
+    expect(parsedJson.isError).toBe(false);
+    expect(parsedJson.usage).toEqual({
+      inputTokens: 150,
+      outputTokens: 30,
+      costUsd: 0,
+    });
   });
 });

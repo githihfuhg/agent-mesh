@@ -65,7 +65,7 @@ export function createAgentMeshServer(): McpServer {
     "mesh_list_models",
     {
       description:
-        "List configured agent-mesh roles, complexity router config, active rate-limit cooldowns, auth errors, and auto-discovered providers/models (opencode, codex, claude, ollama).",
+        "List configured agent-mesh roles, complexity router config, active rate-limit cooldowns, auth errors, and auto-discovered providers/models (opencode, codex, antigravity, claude, ollama).",
       inputSchema: {
         refresh: z.boolean().optional().describe("Bypass 60s provider discovery cache."),
       },
@@ -112,13 +112,13 @@ export function createAgentMeshServer(): McpServer {
     "mesh_research",
     {
       description:
-        "Run read-only codebase research using the configured research role (or an explicit OpenCode/Codex/Claude/Ollama model and variant) and return concise findings with file:line citations.",
+        "Run read-only codebase research using the configured research role (or an explicit OpenCode/Codex/Antigravity/Claude/Ollama model and variant) and return concise findings with file:line citations.",
       inputSchema: {
         query: z.string().min(1).describe("What to find or analyze in the repository."),
         cwd: z.string().min(1).describe("Absolute path to the working directory/repository."),
         paths: z.array(z.string()).optional().describe("Optional relative paths or files to prioritize."),
         role: z.string().optional().describe('Role name from profiles.json (default: "research").'),
-        runner: RunnerKindSchema.optional().describe("Optional runner override (opencode | codex | claude | ollama)."),
+        runner: RunnerKindSchema.optional().describe("Optional runner override (opencode | codex | antigravity | claude | ollama)."),
         model: z.string().optional().describe("Optional model id override (e.g. opencode/deepseek-v4.1-flash-free)."),
         variant: VariantLevelSchema.optional().describe("Optional reasoning variant (low | medium | high | max)."),
       },
@@ -190,7 +190,7 @@ export function createAgentMeshServer(): McpServer {
           .boolean()
           .optional()
           .describe("Use the configured 1..5 complexity judge to select model and variant automatically when no explicit model override is given."),
-        runner: RunnerKindSchema.optional().describe("Optional runner override (opencode | codex | claude | ollama)."),
+        runner: RunnerKindSchema.optional().describe("Optional runner override (opencode | codex | antigravity | claude | ollama)."),
         model: z.string().optional().describe("Optional model id override."),
         variant: VariantLevelSchema.optional().describe("Optional reasoning variant (low | medium | high | max)."),
         worktree: z

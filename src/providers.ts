@@ -1,7 +1,8 @@
 import { accessSync, constants, existsSync, readdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { authFixCommandFor, loadQuotaState } from "./quota.ts";
+import { authFixCommandFor, isAuthError, loadQuotaState } from "./quota.ts";
+import { parseAgyModelsOutput } from "./runners/antigravity.ts";
 import { runSubprocess } from "./runners/shared.ts";
 import type { ProviderStatus, QuotaEntry, RunnerKind } from "./types.ts";
 
@@ -23,6 +24,7 @@ export function resolveBinary(name: string, homeDir: string = homedir()): string
     join("/usr/local/bin", name),
     join(homeDir, ".local", "bin", name),
     join(homeDir, ".bun", "bin", name),
+    join(homeDir, ".antigravity", "bin", name),
   ];
 
   for (const candidate of staticCandidates) {
@@ -75,6 +77,7 @@ export function parseCodexModelsCache(rawJson: unknown): string[] {
 }
 
 const DEFAULT_CODEX_MODELS = ["gpt-6.2-sol", "gpt-6.1-sol", "gpt-6-sol", "gpt-5.4"];
+const DEFAULT_AGY_TIER_ALIASES = ["pro", "flash", "flash_lite"];
 const DEFAULT_CLAUDE_MODELS = [
   "claude-opus-5-5",
   "claude-sonnet-5-5",
@@ -222,6 +225,77 @@ async function probeCodex(
   };
 }
 
+async function probeAntigravity(
+  homeDir: string,
+  quotaState: Record<string, QuotaEntry>,
+  timeoutMs: number,
+): Promise<ProviderStatus> {
+  const binary = resolveBinary("agy", homeDir);
+  if (!binary) {
+    return {
+      runner: "antigravity",
+      installed: false,
+      authenticated: false,
+      authStatus: "not_installed",
+      authDetail: "agy CLI not found in PATH (desktop app does not expose headless runner)",
+      fixCommand: "brew install --cask antigravity-cli",
+      models: [],
+    };
+  }
+
+  const recorded = recordedAuthErrorFor("antigravity", quotaState);
+  if (recorded) {
+    return {
+      runner: "antigravity",
+      installed: true,
+      binaryPath: binary,
+      authenticated: false,
+      authStatus: "auth_error",
+      authDetail: recorded.lastError ?? "Authentication error recorded",
+      fixCommand: recorded.authFixCommand ?? authFixCommandFor("antigravity"),
+      models: [...DEFAULT_AGY_TIER_ALIASES],
+    };
+  }
+
+  const res = await runSubprocess([binary, "models"], {
+    cwd: homeDir,
+    timeoutMs: Math.min(timeoutMs, 8000),
+  });
+  const combined = `${res.stdout}\n${res.stderr}`.trim();
+
+  if (res.exitCode !== 0 && (isAuthError(combined) || /sign in|log ?in|oauth/i.test(combined))) {
+    return {
+      runner: "antigravity",
+      installed: true,
+      binaryPath: binary,
+      authenticated: false,
+      authStatus: "auth_error",
+      authDetail: combined || "Authentication required",
+      fixCommand: authFixCommandFor("antigravity"),
+      models: [...DEFAULT_AGY_TIER_ALIASES],
+    };
+  }
+
+  const parsed = res.exitCode === 0 ? parseAgyModelsOutput(res.stdout) : [];
+  const models = [...parsed];
+  for (const alias of DEFAULT_AGY_TIER_ALIASES) {
+    if (!models.includes(alias)) models.push(alias);
+  }
+
+  return {
+    runner: "antigravity",
+    installed: true,
+    binaryPath: binary,
+    authenticated: res.exitCode === 0,
+    authStatus: res.exitCode === 0 ? "ok" : "unknown",
+    authDetail:
+      res.exitCode === 0
+        ? `Ready (${models.length} models/aliases)`
+        : combined || `agy models exited with ${res.exitCode}`,
+    models,
+  };
+}
+
 async function probeClaude(
   homeDir: string,
   quotaState: Record<string, QuotaEntry>,
@@ -364,6 +438,7 @@ export async function discoverProviders(opts?: {
   return Promise.all([
     probeOpenCode(homeDir, quotaState, timeoutMs),
     probeCodex(homeDir, quotaState, timeoutMs),
+    probeAntigravity(homeDir, quotaState, timeoutMs),
     probeClaude(homeDir, quotaState, timeoutMs),
     probeOllama(homeDir, quotaState),
   ]);

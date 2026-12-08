@@ -2,7 +2,7 @@
 
 Переносимое TypeScript/Bun-ядро, stdio MCP-сервер и пакет инженерных скиллов для мультиагентного делегирования, не привязанный к одному главному агенту.
 
-Сейчас можно использовать **Antigravity** (по подписке Google) как главный мозг, делегируя ресёрч, кодинг и ревью в **любые установленные провайдеры** (`opencode`, `codex`, `claude`, `ollama`) с раздельной обработкой `429`/ошибок авторизации, настраиваемым роутером сложности (`1..5`), изолированными `git worktree` и локальным Web UI.
+Сейчас можно использовать **Antigravity** (по подписке Google) как главный мозг, делегируя ресёрч, кодинг и ревью в **любые установленные провайдеры** (`opencode`, `codex`, `antigravity` через `agy` CLI, `claude`, `ollama`) с раздельной обработкой `429`/ошибок авторизации, настраиваемым роутером сложности (`1..5`), изолированными `git worktree` и локальным Web UI.
 
 ## Установка 1 командой (и глобальная команда `agent-mesh` в `PATH`)
 
@@ -15,7 +15,7 @@ bun src/cli.ts setup
 1. Создаёт `~/.agent-mesh/profiles.json` (если ещё нет).
 2. Ставит глобальный шим `/opt/homebrew/bin/agent-mesh` (или `~/.local/bin/agent-mesh`), чтобы из любой папки работали команды:
    - `agent-mesh ui` — локальный Web UI с мышкой (`http://127.0.0.1:4173`)
-   - `agent-mesh status` — роли, автоопределённые провайдеры (`opencode`, `codex`, `claude`, `ollama`), статус авторизации, cooldowns и скиллы
+   - `agent-mesh status` — роли, автоопределённые провайдеры (`opencode`, `codex`, `antigravity`, `claude`, `ollama`), статус авторизации, cooldowns и скиллы
    - `agent-mesh models` — все доступные модели по каждому провайдеру
    - `agent-mesh route "описание задачи"` — тест судьи сложности на шкале `1..5`
    - `agent-mesh tui` — опциональный клавиатурный терминальный дашборд
@@ -24,7 +24,7 @@ bun src/cli.ts setup
 ## Ключевые возможности
 
 - **Автоопределение провайдеров и auth-ошибок** (`src/providers.ts`, `src/quota.ts`):
-  - Сканирует `opencode` (`opencode models`), `codex` (`codex login status` + `~/.codex/models_cache.json`), `claude` и локальный `ollama`.
+  - Сканирует `opencode` (`opencode models`), `codex` (`codex login status` + `~/.codex/models_cache.json`), `antigravity` (`agy models`), `claude` и локальный `ollama`.
   - Отделяет `not_installed`, `auth_error` (`401`/`403`/expired login → мгновенный фолбэк + команда починки вроде `codex login`), `rate_limited` (`429` → экспоненциальный cooldown `5 → 15 → 30 → 60` мин) и `execution_error`.
   - Для `opencode` auth-ошибки изолируются по суб-провайдеру (`opencode-provider:openai`), не блокируя бесплатные/альтернативные модели в OpenCode.
 - **Настраиваемый роутер сложности `1..5`** (`src/router.ts`, `profiles.json -> router`):

@@ -1,4 +1,4 @@
-export type RunnerKind = "opencode" | "codex" | "claude" | "ollama";
+export type RunnerKind = "opencode" | "codex" | "antigravity" | "claude" | "ollama";
 
 export type VariantLevel = "low" | "medium" | "high" | "max";
 

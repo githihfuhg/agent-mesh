@@ -65,6 +65,7 @@ describe("web UI server", () => {
     expect(stateJson.providers.map((p) => p.runner)).toEqual([
       "opencode",
       "codex",
+      "antigravity",
       "claude",
       "ollama",
     ]);

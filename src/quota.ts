@@ -32,6 +32,8 @@ export function authFixCommandFor(runner: RunnerKind): string {
       return "opencode auth login";
     case "codex":
       return "codex login";
+    case "antigravity":
+      return "agy";
     case "claude":
       return "claude auth login";
     case "ollama":

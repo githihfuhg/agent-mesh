@@ -15,6 +15,7 @@ import type {
   RunResult,
   RunnerTarget,
 } from "../types.ts";
+import { runAntigravity } from "./antigravity.ts";
 import { runClaude } from "./claude.ts";
 import { runCodex } from "./codex.ts";
 import { runOllama } from "./ollama.ts";
@@ -43,6 +44,8 @@ export async function defaultRunTarget(req: RunRequest): Promise<RunResult> {
       return runOpenCode(req);
     case "codex":
       return runCodex(req);
+    case "antigravity":
+      return runAntigravity(req);
     case "claude":
       return runClaude(req);
     case "ollama":
