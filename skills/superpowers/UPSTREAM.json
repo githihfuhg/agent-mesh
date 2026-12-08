@@ -1,0 +1,18 @@
+{
+  "repo": "obra/superpowers",
+  "url": "https://github.com/obra/superpowers",
+  "ref": "main",
+  "commit": "22f0b463e7a5e579904dd6211a520321035526f7",
+  "syncedAt": "2026-12-08T13:48:45.470Z",
+  "skills": [
+    "brainstorming",
+    "writing-plans",
+    "subagent-driven-development",
+    "test-driven-development",
+    "systematic-debugging",
+    "requesting-code-review",
+    "receiving-code-review",
+    "verification-before-completion",
+    "finishing-a-development-branch"
+  ]
+}

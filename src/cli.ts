@@ -1,21 +1,11 @@
 #!/usr/bin/env bun
-import {
-  copyFileSync,
-  existsSync,
-  lstatSync,
-  mkdirSync,
-  readdirSync,
-  rmSync,
-  symlinkSync,
-} from "node:fs";
-import { homedir } from "node:os";
-import { join } from "node:path";
 import { loadProfiles, RunnerKindSchema, VariantLevelSchema } from "./config.ts";
+import { initConfig, installAdapters, runSetup } from "./installer.ts";
 import { buildResearchPrompt } from "./mcp/server.ts";
-import { exampleProfilesPath, profilesPath, repoRoot } from "./paths.ts";
 import { isCoolingDown, loadQuotaState } from "./quota.ts";
 import { executeWithFallback } from "./runners/index.ts";
 import { listOpenCodeModels } from "./runners/opencode.ts";
+import { listVendoredSuperpowers, syncSuperpowers } from "./superpowers.ts";
 import type { RunnerKind, VariantLevel } from "./types.ts";
 import {
   createIsolatedWorktree,
@@ -69,10 +59,12 @@ function printUsage() {
   console.log(`agent-mesh CLI
 
 Usage:
+  agent-mesh setup [--antigravity] [--opencode] [--force]
   agent-mesh status
   agent-mesh models
   agent-mesh init-config [--force]
   agent-mesh install-adapters [--antigravity] [--opencode] [--force]
+  agent-mesh sync-superpowers [--ref <branch-or-tag>]
   agent-mesh research --cwd <dir> [--role <r>] [--runner <runner>] [--model <p/m>] [--variant <v>] "<query>"
   agent-mesh delegate --cwd <dir> [--role <r>] [--runner <runner>] [--model <p/m>] [--variant <v>] [--worktree] [--keep-worktree] "<task>"
 `);
@@ -84,6 +76,7 @@ async function cmdStatus() {
   const now = Date.now();
   const cooling = Object.values(quota).filter((entry) => isCoolingDown(entry, now));
   const models = await listOpenCodeModels();
+  const superpowers = listVendoredSuperpowers();
 
   console.log(`Profiles source: ${source}`);
   console.log(`Default timeout: ${config.defaultTimeoutMs}ms`);
@@ -105,6 +98,9 @@ async function cmdStatus() {
     const mins = Math.max(1, Math.ceil((c.cooldownUntil - now) / 60_000));
     console.log(`  - ${c.key}: ${c.failures} failure(s), ~${mins}m left`);
   }
+  console.log(
+    `Vendored Superpowers skills: ${superpowers.length}${superpowers.length > 0 ? ` (${superpowers.join(", ")})` : ""}`,
+  );
   console.log(
     models.ok
       ? `OpenCode models detected: ${models.models.length}`
@@ -132,70 +128,40 @@ async function cmdModels() {
 }
 
 function cmdInitConfig(force: boolean) {
-  const target = profilesPath();
-  const src = exampleProfilesPath();
-  if (existsSync(target) && !force) {
-    console.log(`Config already exists at ${target} (pass --force to overwrite).`);
-    return;
-  }
-  mkdirSync(join(target, ".."), { recursive: true });
-  copyFileSync(src, target);
-  console.log(`Created ${target} from ${src}`);
+  const res = initConfig({ force });
+  console.log(
+    res.status === "created"
+      ? `Created ${res.path}`
+      : `Config already exists at ${res.path} (pass --force to overwrite).`,
+  );
 }
 
 function cmdInstallAdapters(opts: { antigravity: boolean; opencode: boolean; force: boolean }) {
-  const installAll = !opts.antigravity && !opts.opencode;
-  const root = repoRoot();
-  const home = homedir();
-
-  if (installAll || opts.antigravity) {
-    const pluginsDir = join(home, ".gemini", "config", "plugins");
-    const targetLink = join(pluginsDir, "agent-mesh");
-    const sourceDir = join(root, "adapters", "antigravity");
-    mkdirSync(pluginsDir, { recursive: true });
-
-    let existing = false;
-    try {
-      lstatSync(targetLink);
-      existing = true;
-    } catch {
-      existing = false;
-    }
-
-    if (existing) {
-      if (!opts.force) {
-        console.log(`Antigravity plugin already exists at ${targetLink} (pass --force to replace).`);
-      } else {
-        rmSync(targetLink, { recursive: true, force: true });
-        symlinkSync(sourceDir, targetLink, "dir");
-        console.log(`Replaced Antigravity plugin symlink: ${targetLink} -> ${sourceDir}`);
-      }
-    } else {
-      symlinkSync(sourceDir, targetLink, "dir");
-      console.log(`Installed Antigravity plugin symlink: ${targetLink} -> ${sourceDir}`);
-    }
+  const res = installAdapters(opts);
+  for (const line of res.actions) {
+    console.log(line);
   }
+}
 
-  if (installAll || opts.opencode) {
-    const agentsSrcDir = join(root, "adapters", "opencode", "agents");
-    const agentsDstDir = join(home, ".config", "opencode", "agents");
-    mkdirSync(agentsDstDir, { recursive: true });
-
-    for (const file of readdirSync(agentsSrcDir)) {
-      if (!file.endsWith(".md")) continue;
-      const src = join(agentsSrcDir, file);
-      const dst = join(agentsDstDir, file);
-      if (existsSync(dst) && !opts.force) {
-        console.log(`OpenCode agent skipped (exists): ${dst}`);
-      } else {
-        copyFileSync(src, dst);
-        console.log(`Installed OpenCode agent: ${dst}`);
-      }
-    }
-    console.log(
-      `OpenCode MCP snippet is available at: ${join(root, "adapters", "opencode", "opencode.mcp.example.json")}`,
-    );
+function cmdSetup(opts: { antigravity: boolean; opencode: boolean; force: boolean }) {
+  const res = runSetup(opts);
+  console.log(
+    res.config.status === "created"
+      ? `Created config: ${res.config.path}`
+      : `Config preserved: ${res.config.path}`,
+  );
+  for (const line of res.adapters.actions) {
+    console.log(line);
   }
+}
+
+async function cmdSyncSuperpowers(ref?: string) {
+  const res = await syncSuperpowers({ ...(ref ? { ref } : {}) });
+  console.log(
+    `Synced ${res.skills.length} Superpowers skill(s) into ${res.targetDir} (commit ${res.commit}).`,
+  );
+  console.log(`Skills: ${res.skills.join(", ")}`);
+  console.log("Review changes with `git diff skills/superpowers` before committing.");
 }
 
 async function cmdRun(op: "research" | "delegate", argv: string[]) {
@@ -281,6 +247,15 @@ async function main() {
   }
 
   switch (cmd) {
+    case "setup": {
+      const { flags } = parseArgs(rest);
+      cmdSetup({
+        antigravity: boolFlag(flags, "antigravity"),
+        opencode: boolFlag(flags, "opencode"),
+        force: boolFlag(flags, "force"),
+      });
+      break;
+    }
     case "status":
       await cmdStatus();
       break;
@@ -299,6 +274,11 @@ async function main() {
         opencode: boolFlag(flags, "opencode"),
         force: boolFlag(flags, "force"),
       });
+      break;
+    }
+    case "sync-superpowers": {
+      const { flags } = parseArgs(rest);
+      await cmdSyncSuperpowers(stringFlag(flags, "ref"));
       break;
     }
     case "research":

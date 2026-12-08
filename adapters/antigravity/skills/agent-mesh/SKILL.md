@@ -19,3 +19,7 @@ Use the `agent-mesh` MCP tools whenever offloading work to external/cheaper mode
 2. Prefer `mesh_research` for broad repository searches or multi-file tracing so raw file noise stays out of the main context.
 3. For parallel code changes, pass `worktree: true` to `mesh_delegate` so each worker edits an isolated branch under `~/.agent-mesh/worktrees`.
 4. Never downgrade `role: "checker"` to a fast/cheap tier; keep verification on strong models.
+
+## Pairing with Superpowers Skills
+
+This bundle ships with curated Superpowers workflow skills (`brainstorming` -> `writing-plans` -> `subagent-driven-development` -> `requesting-code-review`). Use `mesh_research` during discovery/planning, `mesh_delegate` (`role: "coder_routine"`, `worktree: true`) for scoped subagent tasks, and `mesh_delegate` (`role: "checker"`) for independent spec and code quality reviews.
