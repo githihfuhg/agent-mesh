@@ -5,6 +5,8 @@ import { join } from "node:path";
 import {
   buildHookJudgePrompt,
   evaluateHookPayloadAsync,
+  evaluatePreToolUseHook,
+  extractChatIdFromPayload,
   isDeterministicSkip,
   parseHookJudgeOutput,
   selectHookJudgeTarget,
@@ -392,5 +394,495 @@ describe("LLM-judge hooks across 4 harnesses (antigravity, codex, claude, openco
     expect(ocSrc).toContain("AGENT_MESH_SUBAGENT");
     expect(ocSrc).toContain("experimental.chat.system.transform");
     expect(ocSrc).toContain("14000");
+  });
+
+  it("extracts trimmed host chat IDs per harness", () => {
+    expect(extractChatIdFromPayload("antigravity", { conversationId: " conv-1 " })).toBe("conv-1");
+    expect(extractChatIdFromPayload("antigravity", { conversationId: "   " })).toBeUndefined();
+    expect(extractChatIdFromPayload("claude", { session_id: "sess-42" })).toBe("sess-42");
+    expect(extractChatIdFromPayload("codex", { session_id: "thr_99" })).toBe("thr_99");
+    expect(extractChatIdFromPayload("opencode", { sessionID: "ses_abc" })).toBe("ses_abc");
+    expect(extractChatIdFromPayload("claude", {})).toBeUndefined();
+  });
+
+  it("enforces Antigravity PreToolUse protojson contract for call_mcp_tool, eager calls, non-mesh servers, and blocked tools", () => {
+    const cleanEnv = { AGENT_MESH_SUBAGENT: undefined, AGENT_MESH_DISABLE_HOOKS: undefined };
+
+    // 1. call_mcp_tool missing chatId -> injects chatId via overwrite.Arguments
+    const missingChatId = evaluatePreToolUseHook(
+      "antigravity",
+      {
+        conversationId: "conv-1",
+        hookEventName: "PreToolUse",
+        stepIdx: 2,
+        cwd: "/repo",
+        toolCall: {
+          id: "tc-1",
+          name: "call_mcp_tool",
+          args: {
+            ServerName: "agent-mesh_agent-mesh",
+            ToolName: "mesh_research",
+            Arguments: { cwd: "/repo", query: "x" },
+          },
+        },
+      },
+      { env: cleanEnv },
+    );
+    expect(missingChatId).toEqual({
+      decision: "allow",
+      overwrite: {
+        Arguments: { cwd: "/repo", query: "x", chatId: "conv-1" },
+      },
+    });
+    expect(Object.keys(missingChatId).sort()).toEqual(["decision", "overwrite"]);
+
+    // 2. call_mcp_tool spoofed chatId -> clamps Arguments.chatId to conv-1
+    const spoofed = evaluatePreToolUseHook(
+      "antigravity",
+      {
+        conversationId: "conv-1",
+        hookEventName: "PreToolUse",
+        toolCall: {
+          id: "tc-2",
+          name: "call_mcp_tool",
+          args: {
+            ServerName: "agent-mesh_agent-mesh",
+            ToolName: "mesh_delegate",
+            Arguments: { cwd: "/repo", task: "fix bug", chatId: "conv-other" },
+          },
+        },
+      },
+      { env: cleanEnv },
+    );
+    expect(spoofed).toEqual({
+      decision: "allow",
+      overwrite: {
+        Arguments: { cwd: "/repo", task: "fix bug", chatId: "conv-1" },
+      },
+    });
+
+    // 3. call_mcp_tool matching chatId -> { decision: "allow" } with NO overwrite key
+    const matching = evaluatePreToolUseHook(
+      "antigravity",
+      {
+        conversationId: "conv-1",
+        hookEventName: "PreToolUse",
+        toolCall: {
+          id: "tc-3",
+          name: "call_mcp_tool",
+          args: {
+            ServerName: "agent-mesh",
+            ToolName: "mesh_research",
+            Arguments: { cwd: "/repo", query: "x", chatId: "conv-1" },
+          },
+        },
+      },
+      { env: cleanEnv },
+    );
+    expect(matching).toEqual({ decision: "allow" });
+    expect("overwrite" in matching).toBe(false);
+
+    // 4. call_mcp_tool with JSON-stringified Arguments or missing Arguments
+    const stringifiedArgs = evaluatePreToolUseHook(
+      "antigravity",
+      {
+        conversationId: "conv-1",
+        hookEventName: "PreToolUse",
+        toolCall: {
+          id: "tc-4",
+          name: "call_mcp_tool",
+          args: {
+            ServerName: "agent-mesh_agent-mesh",
+            ToolName: "mesh_research",
+            Arguments: JSON.stringify({ cwd: "/repo", query: "x" }),
+          },
+        },
+      },
+      { env: cleanEnv },
+    );
+    expect(stringifiedArgs).toEqual({
+      decision: "allow",
+      overwrite: {
+        Arguments: { cwd: "/repo", query: "x", chatId: "conv-1" },
+      },
+    });
+
+    const missingArgs = evaluatePreToolUseHook(
+      "antigravity",
+      {
+        conversationId: "conv-1",
+        hookEventName: "PreToolUse",
+        toolCall: {
+          id: "tc-5",
+          name: "call_mcp_tool",
+          args: {
+            ServerName: "agent-mesh_agent-mesh",
+            ToolName: "mesh_monitor",
+          },
+        },
+      },
+      { env: cleanEnv },
+    );
+    expect(missingArgs).toEqual({
+      decision: "allow",
+      overwrite: {
+        Arguments: { chatId: "conv-1" },
+      },
+    });
+
+    // Malformed JSON string Arguments fails open cleanly without throwing
+    const malformedArgs = evaluatePreToolUseHook(
+      "antigravity",
+      {
+        conversationId: "conv-1",
+        hookEventName: "PreToolUse",
+        toolCall: {
+          id: "tc-5b",
+          name: "call_mcp_tool",
+          args: {
+            ServerName: "agent-mesh_agent-mesh",
+            ToolName: "mesh_research",
+            Arguments: "{not-valid-json",
+          },
+        },
+      },
+      { env: cleanEnv },
+    );
+    expect(malformedArgs).toEqual({ decision: "allow" });
+
+    // 5. call_mcp_tool to another MCP server (github) -> { decision: "allow" } (NO overwrite)
+    const otherServer = evaluatePreToolUseHook(
+      "antigravity",
+      {
+        conversationId: "conv-1",
+        hookEventName: "PreToolUse",
+        toolCall: {
+          id: "tc-6",
+          name: "call_mcp_tool",
+          args: {
+            ServerName: "github",
+            ToolName: "search_repositories",
+            Arguments: { query: "agent-mesh" },
+          },
+        },
+      },
+      { env: cleanEnv },
+    );
+    expect(otherServer).toEqual({ decision: "allow" });
+    expect("overwrite" in otherServer).toBe(false);
+
+    // 6. Eager tool call -> { decision: "allow", overwrite: { chatId: "conv-1" } }
+    const eagerMissing = evaluatePreToolUseHook(
+      "antigravity",
+      {
+        conversationId: "conv-1",
+        hookEventName: "PreToolUse",
+        toolCall: {
+          id: "tc-7",
+          name: "mesh_monitor",
+          args: {},
+        },
+      },
+      { env: cleanEnv },
+    );
+    expect(eagerMissing).toEqual({
+      decision: "allow",
+      overwrite: { chatId: "conv-1" },
+    });
+
+    const eagerMatching = evaluatePreToolUseHook(
+      "antigravity",
+      {
+        conversationId: "conv-1",
+        hookEventName: "PreToolUse",
+        toolCall: {
+          id: "tc-7b",
+          name: "mesh_monitor",
+          args: { chatId: "conv-1" },
+        },
+      },
+      { env: cleanEnv },
+    );
+    expect(eagerMatching).toEqual({ decision: "allow" });
+    expect("overwrite" in eagerMatching).toBe(false);
+
+    // 7. Blocked tools via call_mcp_tool and eager call -> deny with per-chat isolation reason
+    const blockedViaMcp = evaluatePreToolUseHook(
+      "antigravity",
+      {
+        conversationId: "conv-1",
+        hookEventName: "PreToolUse",
+        toolCall: {
+          id: "tc-8",
+          name: "call_mcp_tool",
+          args: {
+            ServerName: "agent-mesh_agent-mesh",
+            ToolName: "mesh_global_monitor",
+            Arguments: {},
+          },
+        },
+      },
+      { env: cleanEnv },
+    );
+    expect(blockedViaMcp).toEqual({
+      decision: "deny",
+      reason: expect.stringContaining("per-chat isolation"),
+    });
+    expect(Object.keys(blockedViaMcp).sort()).toEqual(["decision", "reason"]);
+
+    const blockedViaEager = evaluatePreToolUseHook(
+      "antigravity",
+      {
+        conversationId: "conv-1",
+        hookEventName: "PreToolUse",
+        toolCall: {
+          id: "tc-9",
+          name: "mesh_app_snapshot",
+          args: { scope: "global" },
+        },
+      },
+      { env: cleanEnv },
+    );
+    expect(blockedViaEager).toEqual({
+      decision: "deny",
+      reason: expect.stringContaining("per-chat isolation"),
+    });
+  });
+
+  it("enforces Claude Code and Codex CLI PreToolUse hookSpecificOutput contracts", () => {
+    const cleanEnv = { AGENT_MESH_SUBAGENT: undefined, AGENT_MESH_DISABLE_HOOKS: undefined };
+
+    for (const harness of ["claude", "codex"] as const) {
+      // Missing chatId -> updatedInput with session_id
+      const injected = evaluatePreToolUseHook(
+        harness,
+        {
+          session_id: "sess-42",
+          hook_event_name: "PreToolUse",
+          tool_name: "mcp__agent-mesh__mesh_delegate",
+          tool_input: { cwd: "/repo", task: "x" },
+        },
+        { env: cleanEnv },
+      );
+      expect(injected).toEqual({
+        hookSpecificOutput: {
+          hookEventName: "PreToolUse",
+          permissionDecision: "allow",
+          updatedInput: { cwd: "/repo", task: "x", chatId: "sess-42" },
+        },
+      });
+
+      // Spoofed chatId -> clamped to sess-42
+      const clamped = evaluatePreToolUseHook(
+        harness,
+        {
+          session_id: "sess-42",
+          hook_event_name: "PreToolUse",
+          tool_name: "mcp__agent-mesh__mesh_research",
+          tool_input: { cwd: "/repo", query: "y", chatId: "sess-other" },
+        },
+        { env: cleanEnv },
+      );
+      expect(clamped).toEqual({
+        hookSpecificOutput: {
+          hookEventName: "PreToolUse",
+          permissionDecision: "allow",
+          updatedInput: { cwd: "/repo", query: "y", chatId: "sess-42" },
+        },
+      });
+
+      // Matching chatId -> {} pass-through
+      const matching = evaluatePreToolUseHook(
+        harness,
+        {
+          session_id: "sess-42",
+          hook_event_name: "PreToolUse",
+          tool_name: "mcp__agent-mesh__mesh_monitor",
+          tool_input: { chatId: "sess-42" },
+        },
+        { env: cleanEnv },
+      );
+      expect(matching).toEqual({});
+
+      // Blocked app/global tools -> deny
+      for (const blockedTool of [
+        "mcp__agent-mesh__mesh_app_run_log",
+        "mcp__agent-mesh__mesh_global_monitor",
+        "mcp__agent-mesh__mesh_app_apply_preset",
+      ]) {
+        const denied = evaluatePreToolUseHook(
+          harness,
+          {
+            session_id: "sess-42",
+            hook_event_name: "PreToolUse",
+            tool_name: blockedTool,
+            tool_input: {},
+          },
+          { env: cleanEnv },
+        );
+        expect(denied).toEqual({
+          hookSpecificOutput: {
+            hookEventName: "PreToolUse",
+            permissionDecision: "deny",
+            permissionDecisionReason: expect.stringContaining("per-chat isolation"),
+          },
+        });
+      }
+
+      // Non-scoped mesh tools or unrelated tools pass through cleanly
+      expect(
+        evaluatePreToolUseHook(
+          harness,
+          {
+            session_id: "sess-42",
+            hook_event_name: "PreToolUse",
+            tool_name: "mcp__agent-mesh__mesh_list_models",
+            tool_input: {},
+          },
+          { env: cleanEnv },
+        ),
+      ).toEqual({});
+    }
+  });
+
+  it("bails out cleanly with {} when AGENT_MESH_SUBAGENT=1 or AGENT_MESH_DISABLE_HOOKS=1", () => {
+    const agyPayload = {
+      conversationId: "conv-1",
+      hookEventName: "PreToolUse",
+      toolCall: {
+        id: "tc-1",
+        name: "mesh_global_monitor",
+        args: {},
+      },
+    };
+    const claudePayload = {
+      session_id: "sess-42",
+      hook_event_name: "PreToolUse",
+      tool_name: "mcp__agent-mesh__mesh_delegate",
+      tool_input: { cwd: "/repo", task: "x" },
+    };
+
+    for (const env of [
+      { AGENT_MESH_SUBAGENT: "1" },
+      { AGENT_MESH_DISABLE_HOOKS: "1" },
+    ]) {
+      expect(evaluatePreToolUseHook("antigravity", agyPayload, { env })).toEqual({});
+      expect(evaluatePreToolUseHook("claude", claudePayload, { env })).toEqual({});
+      expect(evaluatePreToolUseHook("codex", claudePayload, { env })).toEqual({});
+      expect(evaluatePreToolUseHook("opencode", claudePayload, { env })).toEqual({});
+    }
+  });
+
+  it("appends chatId hint to non-skip prompt-time directives while keeping skip turns silent", async () => {
+    const cleanEnv = { AGENT_MESH_SUBAGENT: undefined, AGENT_MESH_DISABLE_HOOKS: undefined };
+    const baseOpts = {
+      env: cleanEnv,
+      profilesPath: profilesFile,
+      quotaPath: quotaFile,
+      cachePath: cacheFile,
+    };
+    const codingJudge = makeMockJudge({
+      delegate: true,
+      intent: "coding",
+      score: 3,
+      category: "general",
+      confidence: 0.9,
+      risky: 0.1,
+      reason: "Refactor auth module",
+    });
+
+    // Antigravity non-skip includes conv-9 in injected system message
+    const agyOut = await evaluateHookPayloadAsync(
+      "antigravity",
+      {
+        conversationId: "conv-9",
+        lastUserInput: "Refactor auth module across token and session handlers",
+        invocationNum: 0,
+      },
+      { ...baseOpts, runJudgeFn: codingJudge.fn },
+    );
+    const agySteps = agyOut.injectSteps as Array<{ systemMessage: { systemMessage: string } }>;
+    expect(agySteps).toHaveLength(1);
+    expect(agySteps[0]!.systemMessage.systemMessage).toContain("conv-9");
+
+    // Claude Code non-skip includes sess-9 in additionalContext (even when judge verdict hits cache!)
+    const claudeOut = await evaluateHookPayloadAsync(
+      "claude",
+      {
+        session_id: "sess-9",
+        prompt: "Refactor auth module across token and session handlers",
+      },
+      { ...baseOpts, runJudgeFn: codingJudge.fn },
+    );
+    expect(claudeOut).toEqual({
+      hookSpecificOutput: {
+        hookEventName: "UserPromptSubmit",
+        additionalContext: expect.stringContaining("sess-9"),
+      },
+    });
+
+    // Skip turns STILL return {} even when chatId is present
+    expect(
+      await evaluateHookPayloadAsync(
+        "antigravity",
+        { conversationId: "conv-9", lastUserInput: "ok", invocationNum: 0 },
+        { ...baseOpts, runJudgeFn: codingJudge.fn },
+      ),
+    ).toEqual({});
+    expect(
+      await evaluateHookPayloadAsync(
+        "claude",
+        { session_id: "sess-9", prompt: "Refactor auth module but no mesh please" },
+        { ...baseOpts, runJudgeFn: codingJudge.fn },
+      ),
+    ).toEqual({});
+  });
+
+  it("routes CLI `hook <harness> pre-tool` and auto-detects PreToolUse payloads without running judge", () => {
+    const cliPath = join(import.meta.dir, "..", "src", "cli.ts");
+    const agyStdin = JSON.stringify({
+      conversationId: "conv-cli-1",
+      hookEventName: "PreToolUse",
+      toolCall: {
+        id: "tc-cli",
+        name: "call_mcp_tool",
+        args: {
+          ServerName: "agent-mesh_agent-mesh",
+          ToolName: "mesh_monitor",
+          Arguments: {},
+        },
+      },
+    });
+    const resExplicit = Bun.spawnSync({
+      cmd: ["bun", cliPath, "hook", "antigravity", "pre-tool"],
+      stdin: Buffer.from(agyStdin),
+      env: { ...process.env, AGENT_MESH_SUBAGENT: "", AGENT_MESH_DISABLE_HOOKS: "" },
+    });
+    expect(resExplicit.exitCode).toBe(0);
+    expect(JSON.parse(resExplicit.stdout.toString())).toEqual({
+      decision: "allow",
+      overwrite: { Arguments: { chatId: "conv-cli-1" } },
+    });
+
+    // Auto-route when payload carries hook_event_name: "PreToolUse" even without `pre-tool` arg
+    const claudeStdin = JSON.stringify({
+      session_id: "sess-cli-2",
+      hook_event_name: "PreToolUse",
+      tool_name: "mcp__agent-mesh__mesh_global_monitor",
+      tool_input: {},
+    });
+    const resAuto = Bun.spawnSync({
+      cmd: ["bun", cliPath, "hook", "claude"],
+      stdin: Buffer.from(claudeStdin),
+      env: { ...process.env, AGENT_MESH_SUBAGENT: "", AGENT_MESH_DISABLE_HOOKS: "" },
+    });
+    expect(resAuto.exitCode).toBe(0);
+    expect(JSON.parse(resAuto.stdout.toString())).toEqual({
+      hookSpecificOutput: {
+        hookEventName: "PreToolUse",
+        permissionDecision: "deny",
+        permissionDecisionReason: expect.stringContaining("per-chat isolation"),
+      },
+    });
   });
 });

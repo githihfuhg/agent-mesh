@@ -81,6 +81,188 @@ export function extractCwdFromPayload(payload: Record<string, unknown>): string 
   return process.cwd();
 }
 
+export function extractChatIdFromPayload(
+  harness: HookHarness,
+  payload: Record<string, unknown>,
+): string | undefined {
+  const candidates =
+    harness === "antigravity"
+      ? [payload.conversationId, payload.conversation_id]
+      : harness === "opencode"
+        ? [payload.sessionID, payload.sessionId, payload.session_id]
+        : [payload.session_id, payload.sessionId];
+
+  for (const val of candidates) {
+    if (typeof val === "string") {
+      const trimmed = val.trim();
+      if (trimmed.length > 0) return trimmed;
+    }
+  }
+  return undefined;
+}
+
+const SCOPED_MESH_TOOLS = new Set(["mesh_research", "mesh_delegate", "mesh_monitor"]);
+const MESH_TOOL_NAME_RE =
+  /(?:^|[:_/.-])(mesh_(?:research|delegate|monitor|global_monitor|app_[a-zA-Z0-9_-]*))$/;
+const AGENT_MESH_SERVER_RE = /(?:^|[_:/.-])agent-mesh(?:$|[_:/.-])/i;
+const BLOCKED_PRE_TOOL_REASON =
+  "Direct model access to agent-mesh global/app tools is blocked to enforce per-chat isolation.";
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function classifyMeshTool(rawName: unknown): "scoped" | "blocked" | null {
+  if (typeof rawName !== "string") return null;
+  const trimmed = rawName.trim();
+  if (!trimmed) return null;
+  const match = trimmed.match(MESH_TOOL_NAME_RE);
+  if (!match) return null;
+  return SCOPED_MESH_TOOLS.has(match[1]!) ? "scoped" : "blocked";
+}
+
+function isAgentMeshServer(serverName: unknown): boolean {
+  if (typeof serverName !== "string") return false;
+  return AGENT_MESH_SERVER_RE.test(serverName.trim());
+}
+
+function parseArgumentsObject(
+  raw: unknown,
+): { ok: true; value: Record<string, unknown> } | { ok: false } {
+  if (raw === undefined || raw === null) {
+    return { ok: true, value: {} };
+  }
+  if (isPlainObject(raw)) {
+    return { ok: true, value: raw };
+  }
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (!trimmed) return { ok: true, value: {} };
+    try {
+      const parsed: unknown = JSON.parse(trimmed);
+      if (isPlainObject(parsed)) return { ok: true, value: parsed };
+    } catch {
+      return { ok: false };
+    }
+    return { ok: false };
+  }
+  return { ok: false };
+}
+
+export function evaluatePreToolUseHook(
+  harness: HookHarness,
+  rawPayload: unknown,
+  opts?: {
+    env?: Record<string, string | undefined>;
+  },
+): Record<string, unknown> {
+  const env = opts?.env ?? process.env;
+  if (env.AGENT_MESH_SUBAGENT === "1" || env.AGENT_MESH_DISABLE_HOOKS === "1") {
+    return {};
+  }
+
+  const payload = isPlainObject(rawPayload) ? rawPayload : {};
+  const chatId = extractChatIdFromPayload(harness, payload);
+
+  if (harness === "antigravity") {
+    const toolCall = isPlainObject(payload.toolCall) ? payload.toolCall : null;
+    const toolName = typeof toolCall?.name === "string" ? toolCall.name.trim() : "";
+    if (!toolCall || !toolName) {
+      return { decision: "allow" };
+    }
+
+    if (toolName === "call_mcp_tool") {
+      const callArgs = isPlainObject(toolCall.args) ? toolCall.args : null;
+      if (!callArgs) return { decision: "allow" };
+      const serverName = callArgs.ServerName ?? callArgs.serverName;
+      if (!isAgentMeshServer(serverName)) {
+        return { decision: "allow" };
+      }
+      const mcpToolName = callArgs.ToolName ?? callArgs.toolName;
+      const kind = classifyMeshTool(mcpToolName);
+      if (!kind) {
+        return { decision: "allow" };
+      }
+      if (kind === "blocked") {
+        return { decision: "deny", reason: BLOCKED_PRE_TOOL_REASON };
+      }
+      if (!chatId) {
+        return {};
+      }
+      const parsedArgs = parseArgumentsObject(callArgs.Arguments ?? callArgs.arguments);
+      if (!parsedArgs.ok) {
+        return { decision: "allow" };
+      }
+      if (parsedArgs.value.chatId === chatId) {
+        return { decision: "allow" };
+      }
+      return {
+        decision: "allow",
+        overwrite: {
+          Arguments: { ...parsedArgs.value, chatId },
+        },
+      };
+    }
+
+    const kind = classifyMeshTool(toolName);
+    if (!kind) {
+      return { decision: "allow" };
+    }
+    if (kind === "blocked") {
+      return { decision: "deny", reason: BLOCKED_PRE_TOOL_REASON };
+    }
+    if (!chatId) {
+      return {};
+    }
+    const parsedArgs = parseArgumentsObject(toolCall.args);
+    if (!parsedArgs.ok) {
+      return { decision: "allow" };
+    }
+    if (parsedArgs.value.chatId === chatId) {
+      return { decision: "allow" };
+    }
+    return {
+      decision: "allow",
+      overwrite: { chatId },
+    };
+  }
+
+  if (harness === "claude" || harness === "codex") {
+    const kind = classifyMeshTool(payload.tool_name);
+    if (!kind) {
+      return {};
+    }
+    if (kind === "blocked") {
+      return {
+        hookSpecificOutput: {
+          hookEventName: "PreToolUse",
+          permissionDecision: "deny",
+          permissionDecisionReason: BLOCKED_PRE_TOOL_REASON,
+        },
+      };
+    }
+    if (!chatId) {
+      return {};
+    }
+    const parsedInput = parseArgumentsObject(payload.tool_input);
+    if (!parsedInput.ok) {
+      return {};
+    }
+    if (parsedInput.value.chatId === chatId) {
+      return {};
+    }
+    return {
+      hookSpecificOutput: {
+        hookEventName: "PreToolUse",
+        permissionDecision: "allow",
+        updatedInput: { ...parsedInput.value, chatId },
+      },
+    };
+  }
+
+  return {};
+}
+
 export function isDeterministicSkip(prompt: string): boolean {
   const trimmed = prompt.trim();
   if (trimmed.length < 6) return true;
@@ -333,8 +515,13 @@ export function buildHookAdviceFromVerdict(
 function formatHarnessHookOutput(
   harness: HookHarness,
   advice: HookRoutingAdvice,
+  chatId?: string,
 ): Record<string, unknown> {
   if (!advice.directive) return {};
+
+  const directive = chatId
+    ? `${advice.directive} Pass \`chatId: "${chatId}"\` on mesh_* tool calls.`
+    : advice.directive;
 
   if (harness === "antigravity") {
     // Strict protojson PreInvocationHookResult schema (no unknown top-level keys).
@@ -342,7 +529,7 @@ function formatHarnessHookOutput(
       injectSteps: [
         {
           systemMessage: {
-            systemMessage: advice.directive,
+            systemMessage: directive,
           },
         },
       ],
@@ -351,7 +538,7 @@ function formatHarnessHookOutput(
 
   if (harness === "opencode") {
     return {
-      systemPrompt: advice.directive,
+      systemPrompt: directive,
       intent: advice.intent,
       ...(advice.verdict ? { score: advice.verdict.score } : {}),
     };
@@ -361,7 +548,7 @@ function formatHarnessHookOutput(
   return {
     hookSpecificOutput: {
       hookEventName: "UserPromptSubmit",
-      additionalContext: advice.directive,
+      additionalContext: directive,
     },
   };
 }
@@ -404,6 +591,8 @@ export async function evaluateHookPayloadAsync(
     return {};
   }
 
+  const chatId = extractChatIdFromPayload(harness, payload);
+
   let config: ProfilesConfig;
   try {
     config = loadProfiles(opts?.profilesPath).config;
@@ -433,7 +622,7 @@ export async function evaluateHookPayloadAsync(
       source: "cache",
     };
     const advice = buildHookAdviceFromVerdict(cachedVerdict, config, quota, now, harness);
-    return formatHarnessHookOutput(harness, advice);
+    return formatHarnessHookOutput(harness, advice, chatId);
   }
 
   // 2. Call the configured LLM judge with a strict fail-open timeout.
@@ -477,7 +666,7 @@ export async function evaluateHookPayloadAsync(
       { ...(opts?.cachePath ? { cachePath: opts.cachePath } : {}), now },
     );
     const advice = buildHookAdviceFromVerdict(verdict, config, quota, now, harness);
-    return formatHarnessHookOutput(harness, advice);
+    return formatHarnessHookOutput(harness, advice, chatId);
   }
 
   // 3. Fail-open fallback: if the judge timed out or errored on a substantive
@@ -494,7 +683,7 @@ export async function evaluateHookPayloadAsync(
       source: "fallback",
     };
     const advice = buildHookAdviceFromVerdict(fallbackVerdict, config, quota, now, harness);
-    return formatHarnessHookOutput(harness, advice);
+    return formatHarnessHookOutput(harness, advice, chatId);
   }
 
   return {};

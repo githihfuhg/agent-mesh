@@ -8,7 +8,11 @@ import {
   VariantLevelSchema,
 } from "./config.ts";
 import { captureContextSnapshot, syncSkillsAcrossClients } from "./context.ts";
-import { evaluateHookPayloadAsync, type HookHarness } from "./hooks.ts";
+import {
+  evaluateHookPayloadAsync,
+  evaluatePreToolUseHook,
+  type HookHarness,
+} from "./hooks.ts";
 import { initConfig, installAdapters, installHooks, runSetup } from "./installer.ts";
 import { buildResearchPrompt } from "./mcp/server.ts";
 import { applyPreset, deleteUserPreset, listPresets, saveUserPreset } from "./presets.ts";
@@ -106,7 +110,7 @@ Usage:
   agent-mesh status
   agent-mesh models
   agent-mesh presets [list|use <id>|save <id> [--name <n>] [--description <d>]|delete <id>]
-  agent-mesh hook <antigravity|claude|codex|opencode>
+  agent-mesh hook <antigravity|claude|codex|opencode> [pre-tool]
   agent-mesh install-hooks [--antigravity] [--opencode] [--codex] [--claude]
   agent-mesh route [--role <r>] "<task>"
   agent-mesh sync-context
@@ -280,8 +284,19 @@ async function cmdHook(argv: string[]) {
     }
   }
 
+  const isPreToolArg = argv[1] === "pre-tool";
+  const payloadRec =
+    payload && typeof payload === "object" && !Array.isArray(payload)
+      ? (payload as Record<string, unknown>)
+      : null;
+  const isPreToolEvent =
+    payloadRec?.hookEventName === "PreToolUse" || payloadRec?.hook_event_name === "PreToolUse";
+
   try {
-    const out = await evaluateHookPayloadAsync(harness, payload);
+    const out =
+      isPreToolArg || isPreToolEvent
+        ? evaluatePreToolUseHook(harness, payload)
+        : await evaluateHookPayloadAsync(harness, payload);
     console.log(JSON.stringify(out));
   } catch {
     // Hooks always fail open so host harnesses are never blocked.
