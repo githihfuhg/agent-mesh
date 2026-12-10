@@ -100,6 +100,7 @@ export interface MonitorUiState {
   selectedRunId: string | null;
   filter: "all" | "running" | "ok" | "failed";
   detailTab: "result" | "log";
+  detailOpen: boolean;
   fullLogs: Record<string, string>;
   loadingLog: boolean;
   loadingFilter: boolean;
@@ -133,6 +134,7 @@ export function createInitialUiState(
     selectedRunId: null,
     filter: "all",
     detailTab: "log",
+    detailOpen: true,
     fullLogs: {},
     loadingLog: false,
     loadingFilter: false,
@@ -342,13 +344,14 @@ export function applySnapshot(state: MonitorUiState, snap: Partial<SnapshotPaylo
   }
   if (typeof snap.focusedRunId === "string" && snap.focusedRunId) {
     state.selectedRunId = snap.focusedRunId;
+    state.detailOpen = true;
   }
 
-  // Ensure a valid selection.
+  // Ensure a valid selection when details are open (never auto-reopen if user hid details).
   if (state.selectedRunId && !state.runs.some((r) => r.id === state.selectedRunId)) {
     state.selectedRunId = null;
   }
-  if (!state.selectedRunId && state.runs.length > 0) {
+  if (state.detailOpen && !state.selectedRunId && state.runs.length > 0) {
     const running = state.runs.find((r) => r.status === "running");
     state.selectedRunId = (running ?? state.runs[0]!).id;
     state.detailTab = running ? "log" : "result";
@@ -485,6 +488,7 @@ export function applyToolResult(
 
   if (typeof data.runId === "string" && data.runId) {
     state.selectedRunId = data.runId;
+    state.detailOpen = true;
     state.detailTab = "result";
   }
 

@@ -396,53 +396,65 @@ export function QuotaLedgerView({
                       )}
                     </td>
                     <td className="col-expand">
-                      {h.buckets.length > 0 ? (
-                        <div className="quota-meter-list">
-                          {h.buckets.map((b) => {
-                            const fillTone =
-                              b.remainingPct <= 10
-                                ? 'is-danger'
-                                : b.remainingPct <= 25
-                                  ? 'is-warn'
-                                  : undefined;
-                            const resetLabel = formatResetShort(b.resetAt);
-                            return (
-                              <div key={b.id} className="quota-meter-row">
-                                <span style={{ color: 'var(--fg)' }}>
-                                  {b.group !== h.runner && b.group.toLowerCase() !== h.runner
-                                    ? `${b.group} (${b.label})`
-                                    : b.label}
-                                </span>
-                                <div className="quota-bar" aria-hidden="true">
-                                  <div
-                                    className={cx('quota-bar-fill', fillTone)}
-                                    style={{ width: `${Math.max(0, Math.min(100, b.remainingPct))}%` }}
-                                  />
-                                </div>
-                                <span className="mono tabular-nums" style={{ textAlign: 'right', color: 'var(--fg-strong)' }}>
-                                  {Math.round(b.remainingPct)}%
-                                </span>
-                                <span className="muted" style={{ fontSize: 'var(--text-xs)' }}>
-                                  {resetLabel}
-                                </span>
-                              </div>
-                            );
-                          })}
-                        </div>
-                      ) : h.usageWindow ? (
-                        <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
-                          <span className="mono tabular-nums" style={{ color: 'var(--fg-strong)', fontWeight: 500 }}>
-                            {formatTokens(h.usageWindow.totalTokens)} tokens
-                          </span>
-                          <span className="mono muted tabular-nums" style={{ fontSize: 'var(--text-xs)' }}>
-                            {formatTokens(h.usageWindow.inputTokens)} in / {formatTokens(h.usageWindow.outputTokens)} out
-                            {h.usageWindow.cacheReadTokens > 0
-                              ? ` / ${formatTokens(h.usageWindow.cacheReadTokens)} cache`
-                              : ''}
-                          </span>
-                          <span className="muted" style={{ fontSize: 'var(--text-xs)' }}>
-                            {h.detail}
-                          </span>
+                      {h.buckets.length > 0 || h.usageWindow ? (
+                        <div className="flex flex-col gap-2">
+                          {h.buckets.length > 0 && (
+                            <div className="quota-meter-list">
+                              {h.buckets.map((b) => {
+                                const fillTone =
+                                  b.remainingPct <= 10
+                                    ? 'is-danger'
+                                    : b.remainingPct <= 25
+                                      ? 'is-warn'
+                                      : undefined;
+                                const resetLabel = formatResetShort(b.resetAt);
+                                return (
+                                  <div key={b.id} className="quota-meter-row">
+                                    <span style={{ color: 'var(--fg)' }}>
+                                      {b.group !== h.runner && b.group.toLowerCase() !== h.runner
+                                        ? `${b.group} (${b.label})`
+                                        : b.label}
+                                    </span>
+                                    <div className="quota-bar" aria-hidden="true">
+                                      <div
+                                        className={cx('quota-bar-fill', fillTone)}
+                                        style={{ width: `${Math.max(0, Math.min(100, b.remainingPct))}%` }}
+                                      />
+                                    </div>
+                                    <span className="mono tabular-nums" style={{ textAlign: 'right', color: 'var(--fg-strong)' }}>
+                                      {Math.round(b.remainingPct)}%
+                                    </span>
+                                    <span className="muted" style={{ fontSize: 'var(--text-xs)' }}>
+                                      {resetLabel}
+                                    </span>
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          )}
+                          {h.usageWindow && (
+                            <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
+                              <span
+                                className="mono tabular-nums"
+                                style={{
+                                  color: h.buckets.length > 0 ? 'var(--fg-muted)' : 'var(--fg-strong)',
+                                  fontWeight: h.buckets.length > 0 ? 400 : 500,
+                                  fontSize: h.buckets.length > 0 ? 'var(--text-xs)' : undefined,
+                                }}
+                              >
+                                {formatTokens(h.usageWindow.totalTokens)} tokens
+                              </span>
+                              <span className="mono muted tabular-nums" style={{ fontSize: 'var(--text-xs)' }}>
+                                {formatTokens(h.usageWindow.inputTokens)} in / {formatTokens(h.usageWindow.outputTokens)} out
+                                {h.usageWindow.cacheReadTokens > 0
+                                  ? ` / ${formatTokens(h.usageWindow.cacheReadTokens)} cache`
+                                  : ''}
+                              </span>
+                              <span className="muted" style={{ fontSize: 'var(--text-xs)' }}>
+                                {h.detail}
+                              </span>
+                            </div>
+                          )}
                         </div>
                       ) : (
                         <span className="muted">{h.detail}</span>

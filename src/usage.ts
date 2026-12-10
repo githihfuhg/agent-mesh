@@ -1,3 +1,4 @@
+import { Database } from "bun:sqlite";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -299,6 +300,264 @@ export function parseOpenCodeStatsJson(stdout: string, windowLabel: string = "La
   }
 }
 
+interface RawOpenCodeGoWindow {
+  status?: string;
+  percent?: number;
+  usedPercent?: number;
+  resetsAt?: string | number;
+  resetAt?: string | number;
+  reset_at?: string | number;
+}
+
+export function parseOpenCodeGoUsageJson(stdout: string): {
+  ok: boolean;
+  buckets: HarnessQuotaBucket[];
+  plan?: string;
+  detail: string;
+} {
+  const trimmed = stdout.trim();
+  if (!trimmed) return { ok: false, buckets: [], detail: "Empty response from OpenCode Go usage" };
+
+  try {
+    const parsed = JSON.parse(trimmed) as {
+      usage?: {
+        rolling?: RawOpenCodeGoWindow | null;
+        weekly?: RawOpenCodeGoWindow | null;
+        monthly?: RawOpenCodeGoWindow | null;
+      };
+      rolling?: RawOpenCodeGoWindow | null;
+      weekly?: RawOpenCodeGoWindow | null;
+      monthly?: RawOpenCodeGoWindow | null;
+    };
+
+    const root = parsed.usage && typeof parsed.usage === "object" ? parsed.usage : parsed;
+    const specs: Array<{
+      key: "rolling" | "weekly" | "monthly";
+      id: string;
+      label: string;
+      window: HarnessQuotaBucket["window"];
+    }> = [
+      { key: "rolling", id: "opencode-go-rolling", label: "5h limit", window: "5h" },
+      { key: "weekly", id: "opencode-go-weekly", label: "Weekly limit", window: "weekly" },
+      { key: "monthly", id: "opencode-go-monthly", label: "Monthly limit", window: "monthly" },
+    ];
+
+    const buckets: HarnessQuotaBucket[] = [];
+    for (const spec of specs) {
+      const win = root[spec.key];
+      if (!win || typeof win !== "object") continue;
+      const rawPct =
+        typeof win.percent === "number"
+          ? win.percent
+          : typeof win.usedPercent === "number"
+            ? win.usedPercent
+            : NaN;
+      if (!Number.isFinite(rawPct)) continue;
+
+      const usedPct = clampPct(rawPct);
+      const remainingPct = clampPct(100 - usedPct);
+      const resetAt = normalizeResetIso(win.resetsAt ?? win.resetAt ?? win.reset_at);
+      buckets.push({
+        id: spec.id,
+        group: "OpenCode",
+        label: spec.label,
+        window: spec.window,
+        remainingPct,
+        usedPct,
+        ...(resetAt ? { resetAt } : {}),
+      });
+    }
+
+    if (buckets.length === 0) {
+      return { ok: false, buckets: [], detail: "No quota buckets reported by OpenCode Go" };
+    }
+    return {
+      ok: true,
+      buckets,
+      plan: "go",
+      detail: `${buckets.length} quota window(s)`,
+    };
+  } catch {
+    return { ok: false, buckets: [], detail: "Could not parse OpenCode Go usage JSON" };
+  }
+}
+
+function extractSecretToken(raw: unknown): string | null {
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    if (trimmed.startsWith("{")) {
+      try {
+        return extractSecretToken(JSON.parse(trimmed));
+      } catch {
+        return trimmed;
+      }
+    }
+    return trimmed;
+  }
+  if (raw && typeof raw === "object") {
+    const obj = raw as Record<string, unknown>;
+    for (const field of ["key", "access", "accessToken", "token"]) {
+      const val = obj[field];
+      if (typeof val === "string" && val.trim()) {
+        return val.trim();
+      }
+    }
+  }
+  return null;
+}
+
+export function readOpenCodeGoApiKeys(
+  homeDir: string = homedir(),
+  env?: Record<string, string | undefined>,
+): string[] {
+  const effectiveEnv = env ?? (homeDir === homedir() ? process.env : {});
+  const seen = new Set<string>();
+  const ordered: string[] = [];
+  const pushKey = (candidate: string | null | undefined) => {
+    const k = candidate?.trim();
+    if (!k || seen.has(k)) return;
+    seen.add(k);
+    ordered.push(k);
+  };
+
+  pushKey(effectiveEnv.OPENCODE_GO_API_KEY);
+
+  const dataDirs: string[] = [];
+  if (effectiveEnv.XDG_DATA_HOME?.trim()) {
+    dataDirs.push(join(effectiveEnv.XDG_DATA_HOME.trim(), "opencode"));
+  }
+  const defaultDataDir = join(homeDir, ".local", "share", "opencode");
+  if (!dataDirs.includes(defaultDataDir)) {
+    dataDirs.push(defaultDataDir);
+  }
+
+  const inactiveDbKeys: string[] = [];
+
+  for (const dataDir of dataDirs) {
+    const dbPath = join(dataDir, "opencode.db");
+    if (existsSync(dbPath)) {
+      let db: Database | null = null;
+      try {
+        db = new Database(dbPath, { readonly: true });
+        const rows = db
+          .query(
+            `SELECT active, value FROM credential
+             WHERE integration_id IN ('opencode-go', 'opencode')
+             ORDER BY
+               CASE WHEN integration_id = 'opencode-go' THEN 0 ELSE 1 END,
+               CASE WHEN active = 1 THEN 0 WHEN active IS NULL THEN 1 ELSE 2 END,
+               time_updated DESC`,
+          )
+          .all() as Array<{ active: number | null; value: string }>;
+        for (const row of rows) {
+          const token = extractSecretToken(row.value);
+          if (!token) continue;
+          if (row.active === 0) {
+            inactiveDbKeys.push(token);
+          } else {
+            pushKey(token);
+          }
+        }
+      } catch {
+        // Ignore unreadable or legacy opencode.db.
+      } finally {
+        try {
+          db?.close();
+        } catch {
+          // Ignore close error.
+        }
+      }
+    }
+
+    const authPath = join(dataDir, "auth.json");
+    if (existsSync(authPath)) {
+      try {
+        const parsed = JSON.parse(readFileSync(authPath, "utf8")) as Record<string, unknown>;
+        pushKey(extractSecretToken(parsed["opencode-go"]));
+        pushKey(extractSecretToken(parsed.opencode));
+      } catch {
+        // Ignore malformed auth.json.
+      }
+    }
+  }
+
+  for (const key of inactiveDbKeys) {
+    pushKey(key);
+  }
+
+  return ordered;
+}
+
+const OPENCODE_GO_USAGE_ENDPOINTS = [
+  "https://opencode.ai/zen/go/v1/usage",
+  "https://opencode.ai/inference/go/v1/usage",
+] as const;
+
+export async function collectOpenCodeGoQuota(opts?: {
+  homeDir?: string;
+  timeoutMs?: number;
+  env?: Record<string, string | undefined>;
+  fetchImpl?: typeof fetch;
+}): Promise<{
+  ok: boolean;
+  buckets: HarnessQuotaBucket[];
+  plan?: string;
+  detail: string;
+}> {
+  const homeDir = opts?.homeDir ?? homedir();
+  const timeoutMs = Math.min(opts?.timeoutMs ?? 8_000, 8_000);
+  const fetchFn = opts?.fetchImpl ?? fetch;
+
+  const keys = readOpenCodeGoApiKeys(homeDir, opts?.env);
+  if (keys.length === 0) {
+    return { ok: false, buckets: [], detail: "No OpenCode Go credentials found" };
+  }
+
+  let lastDetail = "OpenCode Go quota request failed";
+
+  for (const key of keys) {
+    for (const url of OPENCODE_GO_USAGE_ENDPOINTS) {
+      try {
+        const res = await fetchFn(url, {
+          headers: {
+            Authorization: `Bearer ${key}`,
+            Accept: "application/json",
+          },
+          signal: AbortSignal.timeout(timeoutMs),
+        });
+
+        if (res.status === 401 || res.status === 403) {
+          lastDetail = `OpenCode Go auth rejected (${res.status})`;
+          break; // Try next candidate key.
+        }
+
+        if (res.status === 404) {
+          lastDetail = `OpenCode Go endpoint not found (${res.status})`;
+          continue; // Try fallback endpoint.
+        }
+
+        if (!res.ok) {
+          lastDetail = `OpenCode Go usage returned HTTP ${res.status}`;
+          continue;
+        }
+
+        const text = await res.text();
+        const parsed = parseOpenCodeGoUsageJson(text);
+        if (parsed.ok) {
+          return parsed;
+        }
+        lastDetail = parsed.detail;
+      } catch (error) {
+        lastDetail =
+          error instanceof Error ? error.message : "OpenCode Go usage request failed";
+      }
+    }
+  }
+
+  return { ok: false, buckets: [], detail: lastDetail };
+}
+
 async function collectAntigravityQuota(
   homeDir: string,
   timeoutMs: number,
@@ -356,7 +615,18 @@ async function collectOpenCodeUsage(
 ): Promise<HarnessQuotaSnapshot> {
   const fetchedAt = new Date().toISOString();
   const binary = resolveBinary("opencode", homeDir);
-  if (!binary) {
+
+  const goQuotaPromise = collectOpenCodeGoQuota({ homeDir, timeoutMs });
+  const statsPromise = binary
+    ? runSubprocess([binary, "stats", "--days", "7", "--cost", "--json"], {
+        cwd: homeDir,
+        timeoutMs: Math.min(timeoutMs, 10_000),
+      })
+    : Promise.resolve(null);
+
+  const [goQuota, statsRes] = await Promise.all([goQuotaPromise, statsPromise]);
+
+  if (!binary && !goQuota.ok) {
     return {
       runner: "opencode",
       status: "not_installed",
@@ -366,31 +636,38 @@ async function collectOpenCodeUsage(
     };
   }
 
-  const res = await runSubprocess([binary, "stats", "--days", "7", "--cost", "--json"], {
-    cwd: homeDir,
-    timeoutMs: Math.min(timeoutMs, 10_000),
-  });
-
-  if (res.exitCode !== 0) {
-    return {
-      runner: "opencode",
-      status: "unavailable",
-      detail: res.timedOut
-        ? "Timed out running opencode stats"
-        : res.stderr.trim() || `opencode stats exited with ${res.exitCode}`,
-      fetchedAt,
-      buckets: [],
-    };
+  let parsedStats: ReturnType<typeof parseOpenCodeStatsJson> = {
+    ok: false,
+    detail: "opencode CLI not found",
+  };
+  if (statsRes) {
+    if (statsRes.exitCode !== 0) {
+      parsedStats = {
+        ok: false,
+        detail: statsRes.timedOut
+          ? "Timed out running opencode stats"
+          : statsRes.stderr.trim() || `opencode stats exited with ${statsRes.exitCode}`,
+      };
+    } else {
+      parsedStats = parseOpenCodeStatsJson(statsRes.stdout, "Last 7 days");
+    }
   }
 
-  const parsed = parseOpenCodeStatsJson(res.stdout, "Last 7 days");
+  const ok = goQuota.ok || parsedStats.ok;
+  const detail = parsedStats.ok
+    ? parsedStats.detail
+    : goQuota.ok
+      ? goQuota.detail
+      : parsedStats.detail || goQuota.detail;
+
   return {
     runner: "opencode",
-    status: parsed.ok ? "ok" : "unavailable",
-    detail: parsed.detail,
+    status: ok ? "ok" : "unavailable",
+    detail,
+    ...(goQuota.plan ? { plan: goQuota.plan } : {}),
     fetchedAt,
-    buckets: [],
-    ...(parsed.usageWindow ? { usageWindow: parsed.usageWindow } : {}),
+    buckets: goQuota.buckets,
+    ...(parsedStats.usageWindow ? { usageWindow: parsedStats.usageWindow } : {}),
   };
 }
 

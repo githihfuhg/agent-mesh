@@ -7,6 +7,7 @@ const OUT_HTML = join(ROOT, "dist", "mcp-app", "subagents.html");
 
 const CSS = `
 *, *::before, *::after { box-sizing: border-box; }
+[hidden] { display: none !important; }
 html, body {
   margin: 0;
   padding: 0;
@@ -66,6 +67,15 @@ html, body {
   opacity: 0.55;
   cursor: default;
 }
+.btn-icon {
+  min-width: 26px;
+  padding: 2px 7px;
+  font-size: 15px;
+  line-height: 1.2;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
 .notice {
   font-size: 12px;
   color: var(--color-text-secondary, #9ea4b0);
@@ -115,6 +125,12 @@ html, body {
   gap: 10px;
   align-items: start;
 }
+.workspace.detail-hidden {
+  grid-template-columns: 1fr;
+}
+.workspace.detail-hidden .run-list {
+  max-height: none;
+}
 @media (max-width: 680px) {
   .workspace {
     grid-template-columns: 1fr;
@@ -126,6 +142,7 @@ html, body {
   gap: 6px;
   max-height: 620px;
   overflow-y: auto;
+  overflow-anchor: auto;
 }
 .run-row {
   text-align: left;
@@ -140,6 +157,7 @@ html, body {
   display: flex;
   flex-direction: column;
   gap: 4px;
+  contain: layout style;
 }
 .run-row.selected {
   border-color: var(--color-border-info, #3b82f6);
@@ -168,7 +186,11 @@ html, body {
 .mono-meta {
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   font-size: 11px;
+  font-variant-numeric: tabular-nums;
   color: var(--color-text-secondary, #9ea4b0);
+}
+.detail-elapsed {
+  font-variant-numeric: tabular-nums;
 }
 .run-row-task {
   font-size: 12px;
@@ -323,6 +345,7 @@ html, body {
   word-break: break-word;
   max-height: 460px;
   overflow: auto;
+  overflow-anchor: auto;
 }
 .empty {
   padding: 18px 12px;
