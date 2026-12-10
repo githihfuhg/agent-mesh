@@ -21,6 +21,9 @@ import { exampleProfilesPath, profilesPath, repoRoot } from "./paths.ts";
 import { listVendoredSuperpowers, superpowersDir } from "./superpowers.ts";
 
 const MANAGED_MARKER = ".agent-mesh-managed.json";
+const ANTIGRAVITY_PRE_TOOL_MATCHER =
+  "call_mcp_tool|.*mesh_(research|delegate|monitor|global_monitor|app_.*)";
+const MCP_PRE_TOOL_MATCHER = ".*mesh_(research|delegate|monitor|global_monitor|app_.*)";
 
 export interface InitConfigResult {
   path: string;
@@ -78,6 +81,10 @@ import { spawn } from "node:child_process";
 
 const AGENT_MESH_BIN = ${JSON.stringify(agentMeshBin)};
 const DESKTOP_SAFE_PATH = ${JSON.stringify(desktopPath)};
+const MESH_SCOPED_TOOL_RE = /(?:^|[:_\\/.-])mesh_(?:research|delegate|monitor)$/;
+const MESH_BLOCKED_TOOL_RE = /(?:^|[:_\\/.-])mesh_(?:global_monitor|app_[a-zA-Z0-9_-]*)$/;
+const BLOCKED_PRE_TOOL_MESSAGE =
+  "Direct model access to agent-mesh global/app tools is blocked to enforce per-chat isolation.";
 const lastPromptBySession = new Map();
 
 function extractText(parts) {
@@ -190,6 +197,23 @@ export const AgentMeshHookPlugin = async (ctx) => {
         // Fail open: never block OpenCode CLI or Desktop turns on hook errors.
       }
     },
+    "tool.execute.before": async (input, output) => {
+      if (process.env.AGENT_MESH_SUBAGENT === "1" || process.env.AGENT_MESH_DISABLE_HOOKS === "1") {
+        return;
+      }
+      const toolName = typeof input?.tool === "string" ? input.tool.trim() : "";
+      if (!toolName) return;
+      if (MESH_BLOCKED_TOOL_RE.test(toolName)) {
+        throw new Error(BLOCKED_PRE_TOOL_MESSAGE);
+      }
+      if (!MESH_SCOPED_TOOL_RE.test(toolName)) return;
+      const sessionId = typeof input?.sessionID === "string" ? input.sessionID.trim() : "";
+      if (!sessionId || !output || typeof output !== "object") return;
+      if (!output.args || typeof output.args !== "object" || Array.isArray(output.args)) {
+        output.args = {};
+      }
+      output.args.chatId = sessionId;
+    },
   };
 };
 
@@ -267,6 +291,18 @@ export function installHooks(
             timeout: 15,
           },
         ],
+        PreToolUse: [
+          {
+            matcher: ANTIGRAVITY_PRE_TOOL_MATCHER,
+            hooks: [
+              {
+                type: "command",
+                command: `${agentMeshBin} hook antigravity pre-tool`,
+                timeout: 5,
+              },
+            ],
+          },
+        ],
       },
     };
     writeFileSync(hooksPath, `${JSON.stringify(hooksPayload, null, 2)}\n`, "utf8");
@@ -293,11 +329,22 @@ export function installHooks(
         },
       ],
     });
+    const nextPreTool = upsertManagedHookEntry(prevHooks.PreToolUse, "agent-mesh hook codex pre-tool", {
+      matcher: MCP_PRE_TOOL_MATCHER,
+      hooks: [
+        {
+          type: "command",
+          command: `${agentMeshBin} hook codex pre-tool`,
+          timeout: 5,
+        },
+      ],
+    });
     const updated = {
       ...doc,
       hooks: {
         ...prevHooks,
         UserPromptSubmit: nextUserPrompt,
+        PreToolUse: nextPreTool,
       },
     };
     writeFileSync(hooksPath, `${JSON.stringify(updated, null, 2)}\n`, "utf8");
@@ -322,11 +369,22 @@ export function installHooks(
         },
       ],
     });
+    const nextPreTool = upsertManagedHookEntry(prevHooks.PreToolUse, "agent-mesh hook claude pre-tool", {
+      matcher: MCP_PRE_TOOL_MATCHER,
+      hooks: [
+        {
+          type: "command",
+          command: `${agentMeshBin} hook claude pre-tool`,
+          timeout: 5,
+        },
+      ],
+    });
     const updated = {
       ...doc,
       hooks: {
         ...prevHooks,
         UserPromptSubmit: nextUserPrompt,
+        PreToolUse: nextPreTool,
       },
     };
     writeFileSync(settingsPath, `${JSON.stringify(updated, null, 2)}\n`, "utf8");

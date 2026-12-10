@@ -350,24 +350,42 @@ describe("LLM-judge hooks across 4 harnesses (antigravity, codex, claude, openco
 
     const agyHooks = JSON.parse(
       readFileSync(join(fakeHome, ".gemini", "config", "plugins", "agent-mesh", "hooks.json"), "utf8"),
-    ) as Record<string, { PreInvocation: Array<{ command: string; timeout: number }> }>;
+    ) as Record<
+      string,
+      {
+        PreInvocation: Array<{ command: string; timeout: number }>;
+        PreToolUse: Array<{ matcher: string; hooks: Array<{ command: string; timeout: number }> }>;
+      }
+    >;
     expect(agyHooks["agent-mesh-router"]?.PreInvocation).toHaveLength(1);
     expect(agyHooks["agent-mesh-router"]?.PreInvocation[0]?.command).toBe(
       `${binPath} hook antigravity`,
     );
     expect(agyHooks["agent-mesh-router"]?.PreInvocation[0]?.timeout).toBe(15);
+    expect(agyHooks["agent-mesh-router"]?.PreToolUse).toHaveLength(1);
+    expect(agyHooks["agent-mesh-router"]?.PreToolUse[0]?.hooks[0]?.command).toBe(
+      `${binPath} hook antigravity pre-tool`,
+    );
+    expect(agyHooks["agent-mesh-router"]?.PreToolUse[0]?.hooks[0]?.timeout).toBe(5);
 
     const codexHooks = JSON.parse(
       readFileSync(join(fakeHome, ".codex", "hooks.json"), "utf8"),
     ) as {
       description: string;
       hooks: {
-        PreToolUse: unknown[];
+        PreToolUse: Array<{ hooks: Array<{ command: string; timeout?: number }> }>;
         UserPromptSubmit: Array<{ hooks: Array<{ command: string; timeout: number }> }>;
       };
     };
     expect(codexHooks.description).toBe("Existing guard");
-    expect(codexHooks.hooks.PreToolUse).toHaveLength(1);
+    expect(codexHooks.hooks.PreToolUse).toHaveLength(2);
+    expect(codexHooks.hooks.PreToolUse[0]?.hooks[0]?.command).toBe(
+      "/usr/bin/python3 /tmp/guard.py",
+    );
+    expect(codexHooks.hooks.PreToolUse[1]?.hooks[0]?.command).toBe(
+      `${binPath} hook codex pre-tool`,
+    );
+    expect(codexHooks.hooks.PreToolUse[1]?.hooks[0]?.timeout).toBe(5);
     expect(codexHooks.hooks.UserPromptSubmit).toHaveLength(1);
     expect(codexHooks.hooks.UserPromptSubmit[0]?.hooks[0]?.command).toBe(`${binPath} hook codex`);
     expect(codexHooks.hooks.UserPromptSubmit[0]?.hooks[0]?.timeout).toBe(15);
@@ -377,7 +395,10 @@ describe("LLM-judge hooks across 4 harnesses (antigravity, codex, claude, openco
     ) as {
       outputStyle: string;
       modelSettings: Record<string, unknown>;
-      hooks: { UserPromptSubmit: Array<{ hooks: Array<{ command: string; timeout: number }> }> };
+      hooks: {
+        PreToolUse: Array<{ hooks: Array<{ command: string; timeout: number }> }>;
+        UserPromptSubmit: Array<{ hooks: Array<{ command: string; timeout: number }> }>;
+      };
     };
     expect(claudeSettings.outputStyle).toBe("Concise");
     expect(claudeSettings.modelSettings["claude-opus-5-5"]).toBeDefined();
@@ -386,6 +407,11 @@ describe("LLM-judge hooks across 4 harnesses (antigravity, codex, claude, openco
       `${binPath} hook claude`,
     );
     expect(claudeSettings.hooks.UserPromptSubmit[0]?.hooks[0]?.timeout).toBe(15);
+    expect(claudeSettings.hooks.PreToolUse).toHaveLength(1);
+    expect(claudeSettings.hooks.PreToolUse[0]?.hooks[0]?.command).toBe(
+      `${binPath} hook claude pre-tool`,
+    );
+    expect(claudeSettings.hooks.PreToolUse[0]?.hooks[0]?.timeout).toBe(5);
 
     const ocPluginPath = join(fakeHome, ".config", "opencode", "plugins", "agent-mesh-hook.js");
     expect(existsSync(ocPluginPath)).toBe(true);
@@ -393,6 +419,7 @@ describe("LLM-judge hooks across 4 harnesses (antigravity, codex, claude, openco
     expect(ocSrc).toContain(binPath);
     expect(ocSrc).toContain("AGENT_MESH_SUBAGENT");
     expect(ocSrc).toContain("experimental.chat.system.transform");
+    expect(ocSrc).toContain("tool.execute.before");
     expect(ocSrc).toContain("14000");
   });
 

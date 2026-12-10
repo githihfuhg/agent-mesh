@@ -13,13 +13,15 @@ Use the `agent-mesh` MCP tools whenever offloading work to external/cheaper mode
 - `mesh_presets`: List, apply, or save model/role presets (e.g. `antigravity-20`, `antigravity-100`) to switch subscription tiers in one call.
 - `mesh_research`: Run read-only exploration on fast/cheap models (or pass explicit `model` + `variant`). Returns concise `path:line` citations.
 - `mesh_delegate`: Delegate implementation (`role: "coder_routine"`, or `autoRoute: true` / `role: "auto"` for 1–5 complexity scoring; set `worktree: true` for isolated parallel branches) or independent verification/review (`role: "checker"`).
+- `mesh_monitor`: Inspect live and recent subagents scoped to the current chat (pass `chatId`).
 
 ## Rules
 
 1. Call `mesh_list_models` if you need to check which OpenCode models are configured or currently cooling down from a rate limit.
-2. Prefer `mesh_research` for broad repository searches or multi-file tracing so raw file noise stays out of the main context.
-3. For parallel code changes, pass `worktree: true` to `mesh_delegate` so each worker edits an isolated branch under `~/.agent-mesh/worktrees`.
-4. Never downgrade `role: "checker"` to a fast/cheap tier; keep verification on strong models.
+2. Always pass `chatId` (your `Conversation ID` / session ID) on `mesh_research`, `mesh_delegate`, and `mesh_monitor`. Each chat only sees its own subagents; use the global left-sidebar Agent Mesh panel to view all chats.
+3. Prefer `mesh_research` for broad repository searches or multi-file tracing so raw file noise stays out of the main context.
+4. For parallel code changes, pass `worktree: true` to `mesh_delegate` so each worker edits an isolated branch under `~/.agent-mesh/worktrees`.
+5. Never downgrade `role: "checker"` to a fast/cheap tier; keep verification on strong models.
 
 ## Pairing with Superpowers Skills
 
