@@ -133,11 +133,25 @@ export interface RouterConfig {
 
 export interface ProfilesConfig {
   version: 1;
+  activePreset?: string;
   defaultTimeoutMs: number;
   roles: Record<string, RoleConfig>;
   router?: RouterConfig;
   inheritance?: InheritanceConfig;
   worktree?: WorktreePolicyConfig;
+}
+
+export interface PresetSummary {
+  id: string;
+  name: string;
+  description: string;
+  source: "builtin" | "user";
+  path: string;
+  active: boolean;
+  judgeModel?: string;
+  roleHeads: Record<string, string>;
+  scoreHeads: Record<ScoreLevel, string>;
+  uiTarget?: string;
 }
 
 export interface RunRequest {
@@ -147,11 +161,15 @@ export interface RunRequest {
   readOnly?: boolean;
   timeoutMs?: number;
   mcpServers?: DiscoveredMcpServer[];
+  onOutputChunk?: (chunk: string, stream: "stdout" | "stderr") => void;
 }
 
 export interface RunUsage {
   inputTokens?: number;
   outputTokens?: number;
+  reasoningTokens?: number;
+  cacheReadTokens?: number;
+  totalTokens?: number;
   costUsd?: number;
 }
 
@@ -200,6 +218,7 @@ export interface LedgerRow {
   runner: RunnerKind;
   model?: string;
   variant?: string;
+  task?: string;
   fallbackUsed: boolean;
   durationMs: number;
   ok: boolean;
@@ -208,6 +227,63 @@ export interface LedgerRow {
   judge?: JudgeSummary;
   cwd: string;
   usage?: RunUsage;
+}
+
+export interface HarnessQuotaBucket {
+  id: string;
+  group: string;
+  label: string;
+  window: "5h" | "weekly" | "monthly" | "custom";
+  remainingPct: number;
+  usedPct: number;
+  resetAt?: string;
+}
+
+export interface HarnessQuotaSnapshot {
+  runner: RunnerKind;
+  status: "ok" | "unavailable" | "not_installed" | "error";
+  detail: string;
+  plan?: string;
+  fetchedAt: string;
+  buckets: HarnessQuotaBucket[];
+  usageWindow?: {
+    label: string;
+    inputTokens: number;
+    outputTokens: number;
+    reasoningTokens: number;
+    cacheReadTokens: number;
+    totalTokens: number;
+    sessions?: number;
+    prompts?: number;
+    costUsd?: number;
+  };
+}
+
+export interface LiveRunRecord {
+  id: string;
+  status: "running" | "ok" | "failed";
+  op: "research" | "delegate";
+  role: string;
+  runner: RunnerKind;
+  model?: string;
+  variant?: string;
+  task: string;
+  cwd: string;
+  startedAt: string;
+  updatedAt: string;
+  finishedAt?: string;
+  durationMs?: number;
+  attempt: number;
+  fallbackUsed: boolean;
+  judge?: JudgeSummary;
+  usage?: RunUsage;
+  worktreeBranch?: string;
+  changedFiles?: string[];
+  error?: string;
+  errorKind?: ErrorKind;
+  logPath?: string;
+  logTail: string;
+  resultPreview?: string;
 }
 
 export interface ProviderStatus {

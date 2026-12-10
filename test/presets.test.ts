@@ -1,0 +1,131 @@
+import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { loadProfiles, resolveRouterConfig, saveProfiles } from "../src/config.ts";
+import { applyPreset, deleteUserPreset, getPreset, listPresets, saveUserPreset } from "../src/presets.ts";
+
+describe("presets (antigravity-20 / antigravity-100 / custom)", () => {
+  let tempDir = "";
+
+  beforeEach(() => {
+    tempDir = mkdtempSync(join(tmpdir(), "agent-mesh-presets-"));
+  });
+
+  afterEach(() => {
+    if (tempDir) rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  it("ships valid antigravity-20 and antigravity-100 built-in presets with no free models and Codex read-only", () => {
+    const profilesFile = join(tempDir, "profiles.json");
+    const userDir = join(tempDir, "presets");
+
+    const presets = listPresets({ profilesPath: profilesFile, userDir });
+    const ids = presets.map((p) => p.id);
+    expect(ids).toContain("antigravity-20");
+    expect(ids).toContain("antigravity-100");
+
+    for (const id of ["antigravity-20", "antigravity-100"]) {
+      const loaded = getPreset(id, { userDir });
+      expect(loaded).not.toBeNull();
+      const cfg = loaded!.config;
+      const router = resolveRouterConfig(cfg);
+      const allTargets = [
+        router.judge,
+        ...Object.values(cfg.roles).flatMap((r) => r.chain),
+        ...Object.values(router.scoreMap).flatMap((s) => [s.target, ...(s.fallback ?? [])]),
+        ...(router.uiRoute ? [router.uiRoute.target, ...(router.uiRoute.fallback ?? [])] : []),
+      ];
+
+      expect(allTargets.some((t) => t.model?.includes("free"))).toBe(false);
+      // OpenAI/Codex allowed strictly in read-only checker role
+      for (const [roleName, roleDef] of Object.entries(cfg.roles)) {
+        if (roleName !== "checker") {
+          expect(roleDef.chain.some((t) => t.runner === "codex" || t.model?.startsWith("openai/"))).toBe(false);
+        }
+      }
+      expect(cfg.roles.checker?.readOnly).toBe(true);
+      expect(cfg.roles.checker?.chain[0]?.runner).toBe("codex");
+      expect(router.judge.model).toBe("opencode-go/deepseek-v4.1-flash");
+    }
+
+    const p20 = getPreset("antigravity-20", { userDir })!;
+    const p100 = getPreset("antigravity-100", { userDir })!;
+    expect(resolveRouterConfig(p20.config).scoreMap["2"].target.model).toBe(
+      "opencode-go/deepseek-v4.1-flash",
+    );
+    expect(resolveRouterConfig(p100.config).scoreMap["2"].target.model).toBe(
+      "gemini-4-hydrogen-high",
+    );
+  });
+
+  it("switches presets while preserving custom inheritance and worktree settings", () => {
+    const profilesFile = join(tempDir, "profiles.json");
+    const userDir = join(tempDir, "presets");
+
+    // Seed custom inheritance + worktree settings
+    const seeded = applyPreset("antigravity-20", { profilesPath: profilesFile, userDir });
+    expect(seeded.preset.id).toBe("antigravity-20");
+    expect(seeded.preset.active).toBe(true);
+
+    saveProfiles(
+      {
+        ...seeded.config,
+        inheritance: {
+          ...seeded.config.inheritance!,
+          extraSkillDirs: ["/tmp/my-custom-skills"],
+        },
+        worktree: {
+          ...seeded.config.worktree!,
+          autoPruneStaleHours: 48,
+        },
+      },
+      profilesFile,
+    );
+
+    const switched = applyPreset("antigravity-100", { profilesPath: profilesFile, userDir });
+    expect(switched.preset.id).toBe("antigravity-100");
+    expect(switched.config.activePreset).toBe("antigravity-100");
+    expect(switched.config.inheritance?.extraSkillDirs).toEqual(["/tmp/my-custom-skills"]);
+    expect(switched.config.worktree?.autoPruneStaleHours).toBe(48);
+
+    const reloaded = loadProfiles(profilesFile).config;
+    expect(reloaded.activePreset).toBe("antigravity-100");
+    expect(resolveRouterConfig(reloaded).scoreMap["2"].target.model).toBe(
+      "gemini-4-hydrogen-high",
+    );
+  });
+
+  it("saves custom user presets from draft config, deletes them, and rejects unsafe preset ids", () => {
+    const profilesFile = join(tempDir, "profiles.json");
+    const userDir = join(tempDir, "presets");
+
+    const base = applyPreset("antigravity-20", { profilesPath: profilesFile, userDir });
+    const draft = { ...base.config, defaultTimeoutMs: 222_000 };
+    const saved = saveUserPreset(
+      "my-team",
+      { name: "My Team Preset", description: "Custom snapshot", config: draft },
+      { profilesPath: profilesFile, userDir },
+    );
+    expect(saved.preset.id).toBe("my-team");
+    expect(saved.preset.source).toBe("user");
+    expect(saved.preset.active).toBe(true);
+    expect(saved.config.defaultTimeoutMs).toBe(222_000);
+
+    const del = deleteUserPreset("my-team", { profilesPath: profilesFile, userDir });
+    expect(del.deleted).toBe("my-team");
+    expect(del.resetToBuiltin).toBe(false);
+    expect(del.presets.some((p) => p.id === "my-team")).toBe(false);
+    expect(loadProfiles(profilesFile).config.activePreset).toBeUndefined();
+
+    expect(() => deleteUserPreset("antigravity-20", { profilesPath: profilesFile, userDir })).toThrow(
+      /not found/,
+    );
+    expect(() => applyPreset("../escape", { profilesPath: profilesFile, userDir })).toThrow(
+      /Invalid preset id/,
+    );
+    expect(() => applyPreset("does-not-exist", { profilesPath: profilesFile, userDir })).toThrow(
+      /not found/,
+    );
+  });
+});

@@ -91,6 +91,7 @@ export const RouterConfigSchema = z.object({
 
 export const ProfilesConfigSchema = z.object({
   version: z.literal(1),
+  activePreset: z.string().min(1).optional(),
   defaultTimeoutMs: z.number().int().positive(),
   roles: z.record(z.string().min(1), RoleConfigSchema),
   router: RouterConfigSchema.optional(),

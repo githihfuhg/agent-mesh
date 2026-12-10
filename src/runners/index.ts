@@ -9,6 +9,13 @@ import {
   recordSuccess,
 } from "../quota.ts";
 import { classifyTask } from "../router.ts";
+import {
+  appendLiveRunChunk,
+  createLiveRun,
+  finishLiveRun,
+  updateLiveRun,
+  type LiveRunsStoreOptions,
+} from "../runs.ts";
 import type {
   JudgeSummary,
   ProfilesConfig,
@@ -31,6 +38,7 @@ export interface AttemptSummary {
 }
 
 export interface ExecuteResult {
+  runId?: string;
   result: RunResult;
   attempts: AttemptSummary[];
   fallbackUsed: boolean;
@@ -68,6 +76,9 @@ export async function executeWithFallback(opts: {
   config: ProfilesConfig;
   quotaPath?: string;
   ledgerFilePath?: string;
+  runsStore?: LiveRunsStoreOptions;
+  trackLiveRun?: boolean;
+  worktreeBranch?: string;
   runTargetFn?: RunTargetFn;
   judgeRunnerFn?: RunTargetFn;
 }): Promise<ExecuteResult> {
@@ -89,6 +100,7 @@ export async function executeWithFallback(opts: {
       cwd: opts.cwd,
       config: opts.config,
       runTargetFn: opts.judgeRunnerFn ?? runTarget,
+      useCache: !opts.judgeRunnerFn && !opts.runTargetFn,
     });
     judgeSummary = routed.judge;
     chain = routed.chain;
@@ -132,8 +144,53 @@ export async function executeWithFallback(opts: {
   const category =
     judgeSummary?.category ?? (effectiveRole === "ui_design" ? "ui" : "general");
 
+function summarizeTaskPrompt(prompt: string): string | undefined {
+  const marker = /Research query:\s*([\s\S]+)/i.exec(prompt);
+  const body = (marker?.[1] ?? prompt).replace(/\s+/g, " ").trim();
+  if (!body) return undefined;
+  return body.length > 100 ? `${body.slice(0, 99)}…` : body;
+}
+
+  const taskPreview = summarizeTaskPrompt(opts.prompt);
+  const shouldTrackLive =
+    opts.trackLiveRun !== undefined
+      ? opts.trackLiveRun
+      : Boolean(opts.runsStore) || !opts.runTargetFn;
+
+  let liveRunId: string | undefined;
+  if (shouldTrackLive && ordered[0]) {
+    const created = createLiveRun(
+      {
+        op: opts.op,
+        role: effectiveRole,
+        runner: ordered[0].runner,
+        ...(ordered[0].model ? { model: ordered[0].model } : {}),
+        ...(ordered[0].variant ? { variant: ordered[0].variant } : {}),
+        task: taskPreview ?? opts.prompt.slice(0, 100),
+        cwd: opts.cwd,
+        ...(judgeSummary ? { judge: judgeSummary } : {}),
+        ...(opts.worktreeBranch ? { worktreeBranch: opts.worktreeBranch } : {}),
+      },
+      opts.runsStore,
+    );
+    liveRunId = created.id;
+  }
+
   for (let i = 0; i < ordered.length; i++) {
     const target = ordered[i]!;
+    if (liveRunId && i > 0) {
+      updateLiveRun(
+        liveRunId,
+        {
+          runner: target.runner,
+          model: target.model,
+          variant: target.variant,
+          attempt: i + 1,
+          fallbackUsed: true,
+        },
+        opts.runsStore,
+      );
+    }
     const timeoutMs = target.timeoutMs ?? opts.config.defaultTimeoutMs;
     const inherited =
       opts.inheritContext === false
@@ -155,6 +212,12 @@ export async function executeWithFallback(opts: {
       readOnly: opts.readOnly ?? roleConfig.readOnly,
       timeoutMs,
       ...(inherited.portableMcp.length > 0 ? { mcpServers: inherited.portableMcp } : {}),
+      ...(liveRunId
+        ? {
+            onOutputChunk: (chunk, stream) =>
+              appendLiveRunChunk(liveRunId!, target.runner, chunk, stream, opts.runsStore),
+          }
+        : {}),
     });
 
     lastResult = result;
@@ -170,6 +233,23 @@ export async function executeWithFallback(opts: {
 
     if (result.ok) {
       recordSuccess(target, opts.quotaPath);
+      if (liveRunId) {
+        finishLiveRun(
+          liveRunId,
+          {
+            ok: true,
+            runner: target.runner,
+            ...(target.model ? { model: target.model } : {}),
+            ...(target.variant ? { variant: target.variant } : {}),
+            durationMs: result.durationMs,
+            fallbackUsed,
+            output: result.output,
+            ...(result.usage ? { usage: result.usage } : {}),
+            ...(opts.worktreeBranch ? { worktreeBranch: opts.worktreeBranch } : {}),
+          },
+          opts.runsStore,
+        );
+      }
       await appendLedger(
         {
           ts: new Date().toISOString(),
@@ -178,6 +258,7 @@ export async function executeWithFallback(opts: {
           runner: target.runner,
           ...(target.model ? { model: target.model } : {}),
           ...(target.variant ? { variant: target.variant } : {}),
+          ...(taskPreview ? { task: taskPreview } : {}),
           fallbackUsed,
           durationMs: result.durationMs,
           ok: true,
@@ -190,6 +271,7 @@ export async function executeWithFallback(opts: {
         opts.ledgerFilePath,
       );
       return {
+        ...(liveRunId ? { runId: liveRunId } : {}),
         result,
         attempts,
         fallbackUsed,
@@ -211,6 +293,7 @@ export async function executeWithFallback(opts: {
         runner: target.runner,
         ...(target.model ? { model: target.model } : {}),
         ...(target.variant ? { variant: target.variant } : {}),
+        ...(taskPreview ? { task: taskPreview } : {}),
         fallbackUsed,
         durationMs: result.durationMs,
         ok: false,
@@ -224,18 +307,40 @@ export async function executeWithFallback(opts: {
     );
   }
 
-  return {
-    result:
-      lastResult ?? {
+  const finalFailure = lastResult ?? {
+    ok: false,
+    runner: chain[0]!.runner,
+    output: "",
+    durationMs: 0,
+    exitCode: 1,
+    rateLimited: false,
+    errorKind: "execution_error" as const,
+    error: "No targets available in role chain.",
+  };
+
+  if (liveRunId) {
+    finishLiveRun(
+      liveRunId,
+      {
         ok: false,
-        runner: chain[0]!.runner,
-        output: "",
-        durationMs: 0,
-        exitCode: 1,
-        rateLimited: false,
-        errorKind: "execution_error",
-        error: "No targets available in role chain.",
+        runner: finalFailure.runner,
+        ...(finalFailure.model ? { model: finalFailure.model } : {}),
+        ...(finalFailure.variant ? { variant: finalFailure.variant } : {}),
+        durationMs: finalFailure.durationMs,
+        fallbackUsed: attempts.length > 1 || ready.length === 0 || blockedAuth.length > 0,
+        output: finalFailure.output,
+        ...(finalFailure.usage ? { usage: finalFailure.usage } : {}),
+        ...(finalFailure.error ? { error: finalFailure.error } : {}),
+        ...(finalFailure.errorKind ? { errorKind: finalFailure.errorKind } : {}),
+        ...(opts.worktreeBranch ? { worktreeBranch: opts.worktreeBranch } : {}),
       },
+      opts.runsStore,
+    );
+  }
+
+  return {
+    ...(liveRunId ? { runId: liveRunId } : {}),
+    result: finalFailure,
     attempts,
     fallbackUsed: attempts.length > 1 || ready.length === 0 || blockedAuth.length > 0,
     ...(judgeSummary ? { judge: judgeSummary } : {}),

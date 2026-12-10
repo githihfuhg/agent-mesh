@@ -4,8 +4,8 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 7px;
-  padding: 5px 11px;
+  gap: 6px;
+  padding: 0 12px;
   border: 1px solid var(--border);
   border-radius: var(--radius);
   background: var(--surface-control);
@@ -15,12 +15,9 @@
   text-decoration: none;
   white-space: nowrap;
   transition:
-    background-color var(--motion-fast) var(--ease-standard),
-    border-color var(--motion-fast) var(--ease-standard),
-    color var(--motion-fast) var(--ease-standard),
-    box-shadow var(--motion-fast) var(--ease-standard),
-    opacity var(--motion-fast) var(--ease-standard),
-    scale var(--motion-fast) var(--ease-standard);
+    background-color var(--motion-fast) var(--ease-out),
+    border-color var(--motion-fast) var(--ease-out),
+    color var(--motion-fast) var(--ease-out);
 }
 
 .button:hover:where(:not(:disabled)) {
@@ -33,41 +30,50 @@
   border-color: var(--fg-strong);
   background: var(--fg-strong);
   color: var(--panel);
-  font-weight: var(--weight-semibold);
+  font-weight: var(--weight-medium);
 }
 
 .button.primary:hover:not(:disabled) {
-  border-color: color-mix(in srgb, var(--fg-strong) 86%, var(--panel));
-  background: color-mix(in srgb, var(--fg-strong) 86%, var(--panel));
+  border-color: color-mix(in srgb, var(--fg-strong) 84%, var(--panel));
+  background: color-mix(in srgb, var(--fg-strong) 84%, var(--panel));
   color: var(--panel);
 }
 
-.button.primary .pending-count {
-  border-color: color-mix(in srgb, var(--panel) 26%, transparent);
-  background: color-mix(in srgb, var(--panel) 16%, transparent);
+.button.primary .count-pill {
+  background: color-mix(in srgb, var(--panel) 18%, transparent);
   color: var(--panel);
 }
 
 .button.danger {
-  border-color: color-mix(in srgb, var(--danger) 42%, transparent);
+  border-color: color-mix(in srgb, var(--danger) 36%, transparent);
   background: var(--danger-soft);
   color: var(--danger-text);
 }
 
 .button.danger:hover:not(:disabled) {
-  border-color: color-mix(in srgb, var(--danger) 62%, transparent);
-  background: color-mix(in srgb, var(--danger) 18%, transparent);
-  color: var(--danger-text);
+  border-color: color-mix(in srgb, var(--danger) 56%, transparent);
+  background: color-mix(in srgb, var(--danger) 16%, transparent);
 }
 
 .button.ghost {
   border-color: transparent;
   background: transparent;
+  color: var(--muted);
 }
 
 .button.ghost:hover:not(:disabled) {
-  border-color: var(--border);
   background: var(--surface-hover);
+  color: var(--fg-strong);
+}
+
+.button.ghost.danger {
+  border-color: transparent;
+  background: transparent;
+  color: var(--danger-text);
+}
+
+.button.ghost.danger:hover:not(:disabled) {
+  background: var(--danger-soft);
 }
 
 .button.icon-only {
@@ -76,23 +82,9 @@
   padding: 0;
 }
 
-.button:not(.ghost) {
-  box-shadow: var(--shadow-control);
-}
-
-.button:not(.ghost):active:not(:disabled) {
-  box-shadow: var(--shadow-control-pressed);
-}
-
-@media (hover: hover) {
-  .button:not(.ghost):hover:not(:disabled) {
-    box-shadow: var(--shadow-control-hover);
-  }
-}
-
 .button > svg {
-  width: 15px;
-  height: 15px;
+  width: 14px;
+  height: 14px;
   flex-shrink: 0;
 }
 

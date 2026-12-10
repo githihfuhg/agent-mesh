@@ -1,7 +1,8 @@
 import React from 'react';
-import { Play, Plus } from 'lucide-react';
+import { ChevronDown, ChevronUp, Plus } from 'lucide-react';
 import { testRouter } from '../api/client';
 import type {
+  PresetSummary,
   ProfilesConfig,
   ProviderStatus,
   RouterConfig,
@@ -11,15 +12,15 @@ import type {
   SpecializedRouteConfig,
 } from '../api/types';
 import { TargetControlRow } from '../components/TargetEditorRow';
+import { cx } from '../shared/lib/cn';
 import {
   Button,
   Checkbox,
   FormField,
-  Metric,
-  Panel,
+  Section,
+  SegmentedControl,
   Select,
   StateBand,
-  ViewHeader,
 } from '../shared/ui/ui';
 
 const SCORES: ScoreLevel[] = ['1', '2', '3', '4', '5'];
@@ -30,28 +31,84 @@ const DEFAULT_UI_ROUTE: SpecializedRouteConfig = {
   description:
     'Visual design, frontend layout, CSS/Tailwind styling, typography, animations, design systems, and UI components.',
   target: {
-    runner: 'opencode',
-    agent: 'coder',
-    model: 'opencode-go/qwen3.8-max',
-    variant: 'high',
+    runner: 'antigravity',
+    model: 'gemini-4-neon-high',
   },
   fallback: [],
 };
 
+const SAMPLE_PROMPTS: Array<{ id: string; label: string; role: string; prompt: string }> = [
+  {
+    id: 'lookup',
+    label: 'Lookup auth files',
+    role: 'research',
+    prompt: 'Find all places where auth tokens are refreshed and summarize.',
+  },
+  {
+    id: 'tests',
+    label: 'Add unit tests',
+    role: 'coder_routine',
+    prompt: 'Add unit tests for token refresh expiration edge cases.',
+  },
+  {
+    id: 'ui',
+    label: 'Redesign sidebar CSS',
+    role: 'coder_routine',
+    prompt: 'Redesign sidebar layout and Tailwind spacing for dark mode.',
+  },
+  {
+    id: 'risk',
+    label: 'Prod DB migration',
+    role: 'coder_routine',
+    prompt: 'Write production database migration to split user billing accounts table.',
+  },
+  {
+    id: 'review',
+    label: 'Security review',
+    role: 'checker',
+    prompt: 'Security review of OAuth callback handler and session cookies.',
+  },
+];
+
+function formatShortTarget(target: RunnerTarget): string {
+  const model = target.model ?? 'default';
+  const variant = target.variant ? `#${target.variant}` : '';
+  if (target.runner === 'opencode') {
+    const clean = model.replace(/^opencode-go\//, 'go:');
+    return `${clean}${variant}`;
+  }
+  if (target.runner === 'antigravity') {
+    return `agy:${model}${variant}`;
+  }
+  return `${target.runner}:${model}${variant}`;
+}
+
 export function RouterView({
   config,
   providers,
+  presets,
+  applyingPreset,
+  onApplyPreset,
+  onOpenSavePreset,
   onUpdateConfig,
 }: {
   config: ProfilesConfig;
   providers: ProviderStatus[];
+  presets: PresetSummary[];
+  applyingPreset: string | null;
+  onApplyPreset: (presetId: string) => void;
+  onOpenSavePreset: () => void;
   onUpdateConfig: (updater: (prev: ProfilesConfig) => ProfilesConfig) => void;
 }) {
   const router = config.router;
   const roleNames = Object.keys(config.roles);
 
+  const [judgeEditOpen, setJudgeEditOpen] = React.useState(false);
+  const [guardsEditOpen, setGuardsEditOpen] = React.useState(false);
+  const [expandedRoute, setExpandedRoute] = React.useState<string | null>(null);
+
   const [testPrompt, setTestPrompt] = React.useState(
-    'Refactor authentication token refresh flow and add unit tests for expired sessions.',
+    'Add unit tests for token refresh expiration edge cases.',
   );
   const [testRole, setTestRole] = React.useState<string>(
     config.roles.coder_routine ? 'coder_routine' : roleNames[0] ?? 'coder_routine',
@@ -75,13 +132,12 @@ export function RouterView({
     }));
   };
 
-  const runJudgeTest = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!testPrompt.trim()) return;
+  const executeJudgeTest = async (promptText: string, roleName: string) => {
+    if (!promptText.trim()) return;
     setRunningTest(true);
     setTestError(null);
     try {
-      const res = await testRouter(testPrompt.trim(), testRole);
+      const res = await testRouter(promptText.trim(), roleName);
       setTestResult(res);
     } catch (err) {
       setTestError(err instanceof Error ? err.message : String(err));
@@ -90,346 +146,638 @@ export function RouterView({
     }
   };
 
+  const handleSubmitTest = (e: React.FormEvent) => {
+    e.preventDefault();
+    void executeJudgeTest(testPrompt, testRole);
+  };
+
+  const handleSampleClick = (sample: (typeof SAMPLE_PROMPTS)[number]) => {
+    const targetRole = config.roles[sample.role] ? sample.role : testRole;
+    setTestRole(targetRole);
+    setTestPrompt(sample.prompt);
+    void executeJudgeTest(sample.prompt, targetRole);
+  };
+
+  const defaultFallbackTarget = (): RunnerTarget => {
+    const ready = providers.find((p) => p.authStatus === 'ok') ?? providers[0];
+    return {
+      runner: ready?.runner ?? 'opencode',
+      model: ready?.models[0],
+      variant: 'high',
+    };
+  };
+
+  const matchedRouteId = React.useMemo<string | null>(() => {
+    if (!testResult) return null;
+    if (testResult.judge.matchedRoute === 'ui') return 'ui';
+    const eff = testResult.judge.effectiveScore;
+    if (eff >= 1 && eff <= 5) return String(eff);
+    return null;
+  }, [testResult]);
+
+  const activePresetId =
+    config.activePreset ?? presets.find((p) => p.active)?.id ?? '';
+  const judgeTimeoutSec = Math.round((router.judge.timeoutMs ?? 25_000) / 1000);
+
   return (
     <div className="view">
-      <ViewHeader
-        title="Complexity Router"
-        copy="Score incoming tasks 1–5 with a judge model and map each complexity level to a model tier."
-      />
-
-      <Panel
-        title="Judge & status"
+      {/* Judge & Guardrails */}
+      <Section
+        title="Router"
+        meta={activePresetId || undefined}
+        padded
         actions={
-          <Checkbox
-            checked={router.enabled}
-            onCheckedChange={(checked) => updateRouter((r) => ({ ...r, enabled: checked }))}
-          >
-            Enable complexity router
-          </Checkbox>
-        }
-      >
-        <div className="grid gap-1.5">
-          <span className="muted" style={{ fontSize: 'var(--text-xs)', fontWeight: 600 }}>
-            Judge model
-          </span>
-          <TargetControlRow
-            target={router.judge}
-            providers={providers}
-            onChange={(nextJudge) => updateRouter((r) => ({ ...r, judge: nextJudge }))}
-          />
-        </div>
-      </Panel>
-
-      <Panel title="Policy guardrails" subtitle="Safety thresholds applied after the judge returns a raw complexity score.">
-        <div className="fields-grid-4">
-          <FormField
-            id="guard-confidence"
-            label="Min downgrade confidence"
-            hintTooltip="If judge confidence falls below this value, low scores are escalated to safer defaults."
-          >
-            <input
-              id="guard-confidence"
-              type="number"
-              min={0}
-              max={1}
-              step={0.05}
-              value={router.minDowngradeConfidence}
-              onChange={(e) => {
-                const v = Number(e.target.value);
-                if (Number.isFinite(v)) {
-                  updateRouter((r) => ({
-                    ...r,
-                    minDowngradeConfidence: Math.min(1, Math.max(0, v)),
-                  }));
-                }
-              }}
-            />
-          </FormField>
-
-          <FormField id="guard-coding-min" label="Min coding score (1–5)">
-            <Select
-              id="guard-coding-min"
-              value={String(router.minCodingScore)}
-              options={SCORES.map((s) => ({ value: s, label: `Tier ${s}` }))}
-              onValueChange={(v) =>
-                updateRouter((r) => ({
-                  ...r,
-                  minCodingScore: Number(v) as RouterConfig['minCodingScore'],
-                }))
-              }
-            />
-          </FormField>
-
-          <FormField id="guard-checker-min" label="Min checker score (1–5)">
-            <Select
-              id="guard-checker-min"
-              value={String(router.minCheckerScore)}
-              options={SCORES.map((s) => ({ value: s, label: `Tier ${s}` }))}
-              onValueChange={(v) =>
-                updateRouter((r) => ({
-                  ...r,
-                  minCheckerScore: Number(v) as RouterConfig['minCheckerScore'],
-                }))
-              }
-            />
-          </FormField>
-
-          <FormField
-            id="guard-risk"
-            label="Risk escalation threshold"
-            hintTooltip="Tasks whose estimated risk equals or exceeds this threshold escalate toward stronger models."
-          >
-            <input
-              id="guard-risk"
-              type="number"
-              min={0}
-              max={1}
-              step={0.05}
-              value={router.riskEscalationThreshold}
-              onChange={(e) => {
-                const v = Number(e.target.value);
-                if (Number.isFinite(v)) {
-                  updateRouter((r) => ({
-                    ...r,
-                    riskEscalationThreshold: Math.min(1, Math.max(0, v)),
-                  }));
-                }
-              }}
-            />
-          </FormField>
-        </div>
-      </Panel>
-
-      <Panel
-        title="UI / Design route"
-        subtitle="Dedicated model override selected automatically when the judge classifies a task as UI or visual design."
-        actions={
-          <Checkbox
-            checked={uiRoute.enabled}
-            onCheckedChange={(checked) => updateUiRoute((u) => ({ ...u, enabled: checked }))}
-          >
-            Enable UI route
-          </Checkbox>
-        }
-      >
-        <div className="flex flex-wrap items-center gap-2">
-          <input
-            type="text"
-            aria-label="UI route label"
-            value={uiRoute.label}
-            style={{ maxWidth: '220px' }}
-            onChange={(e) => updateUiRoute((u) => ({ ...u, label: e.target.value }))}
-          />
-          <input
-            type="text"
-            aria-label="UI route classification criteria"
-            className="flex-1 min-w-[240px]"
-            value={uiRoute.description}
-            onChange={(e) => updateUiRoute((u) => ({ ...u, description: e.target.value }))}
-          />
-        </div>
-
-        <div className="grid gap-1.5">
-          <span className="muted" style={{ fontSize: 'var(--text-xs)', fontWeight: 600 }}>
-            Primary UI / Design model
-          </span>
-          <TargetControlRow
-            target={uiRoute.target}
-            providers={providers}
-            onChange={(nextTarget) => updateUiRoute((u) => ({ ...u, target: nextTarget }))}
-          />
-        </div>
-
-        <div className="grid gap-2">
-          <div className="flex items-center justify-between gap-2">
-            <span className="muted" style={{ fontSize: 'var(--text-xs)', fontWeight: 600 }}>
-              UI fallback targets ({uiRoute.fallback?.length ?? 0})
-            </span>
-            <Button
-              icon={Plus}
-              onClick={() => {
-                const ready = providers.find((p) => p.authStatus === 'ok') ?? providers[0];
-                const extra: RunnerTarget = {
-                  runner: ready?.runner ?? 'codex',
-                  model: ready?.models[0],
-                  variant: 'high',
-                };
-                updateUiRoute((u) => ({
-                  ...u,
-                  fallback: [...(u.fallback ?? []), extra],
-                }));
-              }}
+          <>
+            <Checkbox
+              checked={router.enabled}
+              onCheckedChange={(checked) => updateRouter((r) => ({ ...r, enabled: checked }))}
             >
-              Add fallback
-            </Button>
-          </div>
-
-          {(uiRoute.fallback ?? []).map((fb, idx) => (
-            <TargetControlRow
-              key={`ui-fb-${idx}`}
-              target={fb}
-              providers={providers}
-              onChange={(nextFb) =>
-                updateUiRoute((u) => ({
-                  ...u,
-                  fallback: (u.fallback ?? []).map((item, i) => (i === idx ? nextFb : item)),
-                }))
-              }
-              onRemove={() =>
-                updateUiRoute((u) => ({
-                  ...u,
-                  fallback: (u.fallback ?? []).filter((_, i) => i !== idx),
-                }))
-              }
-            />
-          ))}
-        </div>
-      </Panel>
-
-      <Panel title="Score map (1–5)" subtitle="Primary provider, model, and reasoning effort selected for each complexity tier.">
-        <div className="chain-list">
-          {SCORES.map((scoreKey) => {
-            const tier = router.scoreMap[scoreKey];
-            return (
-              <div
-                key={scoreKey}
-                className="grid gap-2 p-3 border border-[var(--border)] rounded-[var(--radius)] bg-[var(--surface-1)]"
-              >
-                <div className="flex flex-wrap items-center gap-2">
-                  <span className="rank-num">{scoreKey}</span>
-                  <input
-                    type="text"
-                    aria-label={`Tier ${scoreKey} label`}
-                    value={tier.label}
-                    style={{ maxWidth: '220px' }}
-                    onChange={(e) =>
-                      updateRouter((r) => ({
-                        ...r,
-                        scoreMap: {
-                          ...r.scoreMap,
-                          [scoreKey]: { ...tier, label: e.target.value },
-                        },
-                      }))
-                    }
-                  />
-                  <input
-                    type="text"
-                    aria-label={`Tier ${scoreKey} description`}
-                    className="flex-1 min-w-[200px]"
-                    value={tier.description}
-                    onChange={(e) =>
-                      updateRouter((r) => ({
-                        ...r,
-                        scoreMap: {
-                          ...r.scoreMap,
-                          [scoreKey]: { ...tier, description: e.target.value },
-                        },
-                      }))
-                    }
-                  />
-                </div>
-
-                <TargetControlRow
-                  target={tier.target}
-                  providers={providers}
-                  onChange={(nextTarget) =>
-                    updateRouter((r) => ({
-                      ...r,
-                      scoreMap: {
-                        ...r.scoreMap,
-                        [scoreKey]: { ...tier, target: nextTarget },
-                      },
-                    }))
+              Enabled
+            </Checkbox>
+            {presets.length > 0 && presets.length <= 3 ? (
+              <SegmentedControl
+                value={activePresetId}
+                options={presets.map((p) => ({
+                  value: p.id,
+                  label: p.id,
+                  disabled: applyingPreset !== null,
+                }))}
+                onValueChange={(nextId) => {
+                  if (nextId && nextId !== activePresetId) {
+                    onApplyPreset(nextId);
                   }
+                }}
+              />
+            ) : presets.length > 3 ? (
+              <div style={{ minWidth: '170px' }}>
+                <Select
+                  aria-label="Active preset"
+                  value={activePresetId}
+                  disabled={applyingPreset !== null}
+                  options={presets.map((p) => ({ value: p.id, label: p.name }))}
+                  onValueChange={(nextId) => {
+                    if (nextId && nextId !== activePresetId) {
+                      onApplyPreset(nextId);
+                    }
+                  }}
                 />
               </div>
-            );
-          })}
-        </div>
-      </Panel>
-
-      <Panel
-        title="Test judge classification"
-        subtitle="Runs the saved judge configuration against a sample prompt without executing the task."
+            ) : null}
+            <Button ghost icon={Plus} onClick={onOpenSavePreset}>
+              Save preset
+            </Button>
+          </>
+        }
       >
-        <form className="panel-stack" onSubmit={runJudgeTest}>
-          <FormField id="judge-test-prompt" label="Task prompt">
-            <textarea
+        <div className="router-summary-grid">
+          <div className="router-summary-col">
+            <div className="router-summary-head">
+              <span className="router-summary-label">Judge</span>
+              <button
+                type="button"
+                className="link-btn"
+                style={{ fontSize: 'var(--text-xs)' }}
+                onClick={() => setJudgeEditOpen((v) => !v)}
+              >
+                {judgeEditOpen ? 'Done' : 'Edit'}
+              </button>
+            </div>
+            <div className="mono" style={{ fontSize: 'var(--text-xs)', color: 'var(--fg-strong)' }}>
+              {router.judge.runner} / {router.judge.model ?? 'default'}
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              {router.judge.variant ? <span className="tag">{router.judge.variant}</span> : null}
+              <span className="muted" style={{ fontSize: 'var(--text-xs)' }}>
+                {judgeTimeoutSec}s timeout
+              </span>
+            </div>
+          </div>
+
+          <div className="router-summary-col">
+            <div className="router-summary-head">
+              <span className="router-summary-label">Guardrails</span>
+              <button
+                type="button"
+                className="link-btn"
+                style={{ fontSize: 'var(--text-xs)' }}
+                onClick={() => setGuardsEditOpen((v) => !v)}
+              >
+                {guardsEditOpen ? 'Done' : 'Edit'}
+              </button>
+            </div>
+            <div className="router-guard-row">
+              <span className="tag tag-warn">
+                Risk ≥ {router.riskEscalationThreshold.toFixed(2)} → Tier 5
+              </span>
+              <span className="tag">
+                Confidence &lt; {router.minDowngradeConfidence.toFixed(2)} → Tier 3+
+              </span>
+              <span className="tag">Coding → Tier {router.minCodingScore}+</span>
+              <span className="tag">Checker → Tier {router.minCheckerScore}+</span>
+            </div>
+          </div>
+        </div>
+
+        {judgeEditOpen ? (
+          <div className="grid gap-3 pt-3 surface-divider">
+            <TargetControlRow
+              target={router.judge}
+              providers={providers}
+              onChange={(nextJudge) => updateRouter((r) => ({ ...r, judge: nextJudge }))}
+            />
+            <FormField id="judge-timeout-ms" label="Timeout (ms)">
+              <input
+                id="judge-timeout-ms"
+                type="number"
+                className="mono"
+                min={5000}
+                step={5000}
+                style={{ maxWidth: '140px' }}
+                value={router.judge.timeoutMs ?? 25_000}
+                onChange={(e) => {
+                  const v = Number(e.target.value);
+                  if (Number.isFinite(v) && v >= 5000) {
+                    updateRouter((r) => ({
+                      ...r,
+                      judge: { ...r.judge, timeoutMs: Math.round(v) },
+                    }));
+                  }
+                }}
+              />
+            </FormField>
+          </div>
+        ) : null}
+
+        {guardsEditOpen ? (
+          <div className="fields-grid-4 pt-3 surface-divider">
+            <FormField
+              id="guard-risk"
+              label="Risk escalation"
+              hintTooltip="Tasks at or above this risk score escalate to Tier 5."
+            >
+              <input
+                id="guard-risk"
+                type="number"
+                className="mono"
+                min={0}
+                max={1}
+                step={0.05}
+                value={router.riskEscalationThreshold}
+                onChange={(e) => {
+                  const v = Number(e.target.value);
+                  if (Number.isFinite(v)) {
+                    updateRouter((r) => ({
+                      ...r,
+                      riskEscalationThreshold: Math.min(1, Math.max(0, v)),
+                    }));
+                  }
+                }}
+              />
+            </FormField>
+
+            <FormField
+              id="guard-confidence"
+              label="Min confidence"
+              hintTooltip="Low scores hold at Tier 3 when judge confidence falls below this threshold."
+            >
+              <input
+                id="guard-confidence"
+                type="number"
+                className="mono"
+                min={0}
+                max={1}
+                step={0.05}
+                value={router.minDowngradeConfidence}
+                onChange={(e) => {
+                  const v = Number(e.target.value);
+                  if (Number.isFinite(v)) {
+                    updateRouter((r) => ({
+                      ...r,
+                      minDowngradeConfidence: Math.min(1, Math.max(0, v)),
+                    }));
+                  }
+                }}
+              />
+            </FormField>
+
+            <FormField id="guard-coding-min" label="Min coding tier">
+              <Select
+                id="guard-coding-min"
+                value={String(router.minCodingScore)}
+                options={SCORES.map((s) => ({ value: s, label: `Tier ${s}` }))}
+                onValueChange={(v) =>
+                  updateRouter((r) => ({
+                    ...r,
+                    minCodingScore: Number(v) as RouterConfig['minCodingScore'],
+                  }))
+                }
+              />
+            </FormField>
+
+            <FormField id="guard-checker-min" label="Min checker tier">
+              <Select
+                id="guard-checker-min"
+                value={String(router.minCheckerScore)}
+                options={SCORES.map((s) => ({ value: s, label: `Tier ${s}` }))}
+                onValueChange={(v) =>
+                  updateRouter((r) => ({
+                    ...r,
+                    minCheckerScore: Number(v) as RouterConfig['minCheckerScore'],
+                  }))
+                }
+              />
+            </FormField>
+          </div>
+        ) : null}
+      </Section>
+
+      {/* Test judge */}
+      <Section
+        title="Test judge"
+        padded
+        actions={SAMPLE_PROMPTS.map((sample) => (
+          <Button
+            key={sample.id}
+            ghost
+            disabled={runningTest}
+            onClick={() => handleSampleClick(sample)}
+          >
+            {sample.label}
+          </Button>
+        ))}
+      >
+        <form className="router-sim-form" onSubmit={handleSubmitTest}>
+          <FormField id="judge-test-role" label="Role">
+            <Select
+              id="judge-test-role"
+              value={testRole}
+              options={roleNames.map((n) => ({ value: n, label: n }))}
+              onValueChange={setTestRole}
+            />
+          </FormField>
+
+          <FormField id="judge-test-prompt" label="Prompt">
+            <input
               id="judge-test-prompt"
+              type="text"
               value={testPrompt}
               onChange={(e) => setTestPrompt(e.target.value)}
             />
           </FormField>
 
-          <div className="flex flex-wrap items-end gap-3">
-            <div style={{ width: '220px' }}>
-              <FormField id="judge-test-role" label="Target role">
-                <Select
-                  id="judge-test-role"
-                  value={testRole}
-                  options={roleNames.map((n) => ({ value: n, label: n }))}
-                  onValueChange={setTestRole}
-                />
-              </FormField>
-            </div>
-            <Button primary type="submit" icon={Play} loading={runningTest}>
-              Run judge
-            </Button>
-          </div>
+          <Button primary type="submit" loading={runningTest}>
+            Run test
+          </Button>
         </form>
 
         {testError ? <StateBand tone="danger">{testError}</StateBand> : null}
 
         {testResult ? (
-          <div className="grid gap-3 pt-2 border-t border-[var(--border)]">
-            <div className="mini-grid cols-4">
-              <Metric label="Raw score" value={testResult.judge.rawScore} />
-              <Metric label="Effective score" value={testResult.judge.effectiveScore} />
-              <Metric
-                label="Confidence"
-                value={
-                  testResult.judge.confidence !== null
-                    ? `${Math.round(testResult.judge.confidence * 100)}%`
-                    : '—'
-                }
-              />
-              <Metric
-                label="Risk"
-                value={
-                  testResult.judge.risky !== null
-                    ? `${Math.round(testResult.judge.risky * 100)}%`
-                    : '—'
-                }
-              />
+          <div className="router-trace">
+            <div className="router-trace-main">
+              <span className="tag tag-good">
+                {testResult.judge.matchedRoute === 'ui'
+                  ? 'UI'
+                  : `Tier ${testResult.judge.effectiveScore}`}
+              </span>
+              <span>
+                {testResult.judge.reason || 'Classified'} (raw {testResult.judge.rawScore}
+                {testResult.judge.confidence !== null
+                  ? `, conf ${Math.round(testResult.judge.confidence * 100)}%`
+                  : ''}
+                {testResult.judge.risky !== null
+                  ? `, risk ${testResult.judge.risky.toFixed(2)}`
+                  : ''}
+                )
+              </span>
+              {testResult.judge.policyNote ? (
+                <span className="tag tag-warn">{testResult.judge.policyNote}</span>
+              ) : null}
             </div>
-
-            <dl>
-              <div className="config-row">
-                <dt>Category / Route</dt>
-                <dd className="mono">
-                  {testResult.judge.category ?? 'general'} ({testResult.judge.matchedRoute ?? 'score'})
-                </dd>
-              </div>
-              <div className="config-row">
-                <dt>Selected target</dt>
-                <dd className="mono">
-                  {testResult.selectedTarget
-                    ? `${testResult.selectedTarget.runner} / ${testResult.selectedTarget.model ?? 'default'} (${testResult.selectedTarget.variant ?? 'auto'})`
-                    : '—'}
-                </dd>
-              </div>
-              <div className="config-row">
-                <dt>Policy note</dt>
-                <dd>{testResult.judge.policyNote || '—'}</dd>
-              </div>
-              <div className="config-row">
-                <dt>Reason</dt>
-                <dd>{testResult.judge.reason || '—'}</dd>
-              </div>
-            </dl>
+            <div className="mono muted">
+              {testResult.chain.length > 0
+                ? testResult.chain.map(formatShortTarget).join(' → ')
+                : '—'}
+            </div>
           </div>
         ) : null}
-      </Panel>
+      </Section>
+
+      {/* Unified Routes table inside a single .surface */}
+      <Section title="Routes" meta="UI, 1–5">
+        <div className="route-list">
+          {/* UI / Design route */}
+          {(() => {
+            const isExpanded = expandedRoute === 'ui';
+            const isMatched = matchedRouteId === 'ui';
+            const fallbacks = uiRoute.fallback ?? [];
+            return (
+              <div className={cx('route-row', isMatched && 'is-matched')}>
+                <button
+                  type="button"
+                  className="route-summary"
+                  aria-expanded={isExpanded}
+                  onClick={() => setExpandedRoute(isExpanded ? null : 'ui')}
+                >
+                  <div className="route-left">
+                    <span className="route-rank">UI</span>
+                    <div className="route-meta">
+                      <div className="route-title-row">
+                        <span className="route-name">{uiRoute.label}</span>
+                        {isMatched ? <span className="tag tag-good">Matched</span> : null}
+                        {!uiRoute.enabled ? <span className="tag">Disabled</span> : null}
+                      </div>
+                      <p className="route-desc">{uiRoute.description}</p>
+                    </div>
+                  </div>
+                  <div className="route-right">
+                    <span className="tag">{formatShortTarget(uiRoute.target)}</span>
+                    {fallbacks.map((fb, idx) => (
+                      <span key={`ui-fb-pill-${idx}`} className="route-fb-pill">
+                        {formatShortTarget(fb)}
+                      </span>
+                    ))}
+                    {isExpanded ? (
+                      <ChevronUp size={14} className="muted" aria-hidden="true" />
+                    ) : (
+                      <ChevronDown size={14} className="muted" aria-hidden="true" />
+                    )}
+                  </div>
+                </button>
+
+                {isExpanded ? (
+                  <div className="route-editor">
+                    <Checkbox
+                      checked={uiRoute.enabled}
+                      onCheckedChange={(checked) =>
+                        updateUiRoute((u) => ({ ...u, enabled: checked }))
+                      }
+                    >
+                      Enabled
+                    </Checkbox>
+
+                    <div className="fields-grid-2">
+                      <FormField id="ui-route-label" label="Label">
+                        <input
+                          id="ui-route-label"
+                          type="text"
+                          value={uiRoute.label}
+                          onChange={(e) =>
+                            updateUiRoute((u) => ({ ...u, label: e.target.value }))
+                          }
+                        />
+                      </FormField>
+
+                      <FormField id="ui-route-criteria" label="Match criteria">
+                        <input
+                          id="ui-route-criteria"
+                          type="text"
+                          value={uiRoute.description}
+                          onChange={(e) =>
+                            updateUiRoute((u) => ({ ...u, description: e.target.value }))
+                          }
+                        />
+                      </FormField>
+                    </div>
+
+                    <div className="grid gap-1.5">
+                      <span className="router-summary-label">Primary model</span>
+                      <TargetControlRow
+                        target={uiRoute.target}
+                        providers={providers}
+                        onChange={(nextTarget) =>
+                          updateUiRoute((u) => ({ ...u, target: nextTarget }))
+                        }
+                      />
+                    </div>
+
+                    <div className="grid gap-2 pt-3 surface-divider">
+                      <div className="router-summary-head">
+                        <span className="router-summary-label">Fallbacks ({fallbacks.length})</span>
+                        <Button
+                          ghost
+                          onClick={() =>
+                            updateUiRoute((u) => ({
+                              ...u,
+                              fallback: [...(u.fallback ?? []), defaultFallbackTarget()],
+                            }))
+                          }
+                        >
+                          + Add fallback
+                        </Button>
+                      </div>
+
+                      {fallbacks.map((fb, idx) => (
+                        <TargetControlRow
+                          key={`ui-fb-${idx}`}
+                          target={fb}
+                          providers={providers}
+                          showReorder
+                          canMoveUp={idx > 0}
+                          canMoveDown={idx < fallbacks.length - 1}
+                          onMoveUp={() =>
+                            updateUiRoute((u) => {
+                              const next = [...(u.fallback ?? [])];
+                              if (idx > 0) {
+                                [next[idx - 1], next[idx]] = [next[idx]!, next[idx - 1]!];
+                              }
+                              return { ...u, fallback: next };
+                            })
+                          }
+                          onMoveDown={() =>
+                            updateUiRoute((u) => {
+                              const next = [...(u.fallback ?? [])];
+                              if (idx < next.length - 1) {
+                                [next[idx], next[idx + 1]] = [next[idx + 1]!, next[idx]!];
+                              }
+                              return { ...u, fallback: next };
+                            })
+                          }
+                          onChange={(nextFb) =>
+                            updateUiRoute((u) => ({
+                              ...u,
+                              fallback: (u.fallback ?? []).map((item, i) =>
+                                i === idx ? nextFb : item,
+                              ),
+                            }))
+                          }
+                          onRemove={() =>
+                            updateUiRoute((u) => ({
+                              ...u,
+                              fallback: (u.fallback ?? []).filter((_, i) => i !== idx),
+                            }))
+                          }
+                        />
+                      ))}
+                    </div>
+                  </div>
+                ) : null}
+              </div>
+            );
+          })()}
+
+          {/* Complexity tiers 1-5 */}
+          {SCORES.map((scoreKey) => {
+            const tier = router.scoreMap[scoreKey];
+            const scoreNum = Number(scoreKey);
+            const isExpanded = expandedRoute === scoreKey;
+            const isMatched = matchedRouteId === scoreKey;
+            const fallbacks = tier.fallback ?? [];
+
+            const updateTier = (updater: (prev: typeof tier) => typeof tier) => {
+              updateRouter((r) => ({
+                ...r,
+                scoreMap: {
+                  ...r.scoreMap,
+                  [scoreKey]: updater(r.scoreMap[scoreKey]),
+                },
+              }));
+            };
+
+            return (
+              <div key={scoreKey} className={cx('route-row', isMatched && 'is-matched')}>
+                <button
+                  type="button"
+                  className="route-summary"
+                  aria-expanded={isExpanded}
+                  onClick={() => setExpandedRoute(isExpanded ? null : scoreKey)}
+                >
+                  <div className="route-left">
+                    <span className="route-rank">{scoreKey}</span>
+                    <div className="route-meta">
+                      <div className="route-title-row">
+                        <span className="route-name">{tier.label}</span>
+                        {isMatched ? <span className="tag tag-good">Matched</span> : null}
+                        {scoreNum === router.minCodingScore ? (
+                          <span className="tag">Coding floor</span>
+                        ) : null}
+                        {scoreNum === router.minCheckerScore ? (
+                          <span className="tag">Checker floor</span>
+                        ) : null}
+                        {scoreKey === '5' ? (
+                          <span className="tag tag-warn">
+                            Risk ≥ {router.riskEscalationThreshold.toFixed(2)}
+                          </span>
+                        ) : null}
+                      </div>
+                      <p className="route-desc">{tier.description}</p>
+                    </div>
+                  </div>
+
+                  <div className="route-right">
+                    <span className="tag">{formatShortTarget(tier.target)}</span>
+                    {fallbacks.map((fb, idx) => (
+                      <span key={`tier-${scoreKey}-fb-pill-${idx}`} className="route-fb-pill">
+                        {formatShortTarget(fb)}
+                      </span>
+                    ))}
+                    {isExpanded ? (
+                      <ChevronUp size={14} className="muted" aria-hidden="true" />
+                    ) : (
+                      <ChevronDown size={14} className="muted" aria-hidden="true" />
+                    )}
+                  </div>
+                </button>
+
+                {isExpanded ? (
+                  <div className="route-editor">
+                    <div className="fields-grid-2">
+                      <FormField id={`tier-${scoreKey}-label`} label="Label">
+                        <input
+                          id={`tier-${scoreKey}-label`}
+                          type="text"
+                          value={tier.label}
+                          onChange={(e) => updateTier((t) => ({ ...t, label: e.target.value }))}
+                        />
+                      </FormField>
+
+                      <FormField id={`tier-${scoreKey}-desc`} label="Match criteria">
+                        <input
+                          id={`tier-${scoreKey}-desc`}
+                          type="text"
+                          value={tier.description}
+                          onChange={(e) =>
+                            updateTier((t) => ({ ...t, description: e.target.value }))
+                          }
+                        />
+                      </FormField>
+                    </div>
+
+                    <div className="grid gap-1.5">
+                      <span className="router-summary-label">Primary model</span>
+                      <TargetControlRow
+                        target={tier.target}
+                        providers={providers}
+                        onChange={(nextTarget) => updateTier((t) => ({ ...t, target: nextTarget }))}
+                      />
+                    </div>
+
+                    <div className="grid gap-2 pt-3 surface-divider">
+                      <div className="router-summary-head">
+                        <span className="router-summary-label">Fallbacks ({fallbacks.length})</span>
+                        <Button
+                          ghost
+                          onClick={() =>
+                            updateTier((t) => ({
+                              ...t,
+                              fallback: [...(t.fallback ?? []), defaultFallbackTarget()],
+                            }))
+                          }
+                        >
+                          + Add fallback
+                        </Button>
+                      </div>
+
+                      {fallbacks.map((fb, idx) => (
+                        <TargetControlRow
+                          key={`tier-${scoreKey}-fb-${idx}`}
+                          target={fb}
+                          providers={providers}
+                          showReorder
+                          canMoveUp={idx > 0}
+                          canMoveDown={idx < fallbacks.length - 1}
+                          onMoveUp={() =>
+                            updateTier((t) => {
+                              const next = [...(t.fallback ?? [])];
+                              if (idx > 0) {
+                                [next[idx - 1], next[idx]] = [next[idx]!, next[idx - 1]!];
+                              }
+                              return { ...t, fallback: next };
+                            })
+                          }
+                          onMoveDown={() =>
+                            updateTier((t) => {
+                              const next = [...(t.fallback ?? [])];
+                              if (idx < next.length - 1) {
+                                [next[idx], next[idx + 1]] = [next[idx + 1]!, next[idx]!];
+                              }
+                              return { ...t, fallback: next };
+                            })
+                          }
+                          onChange={(nextFb) =>
+                            updateTier((t) => ({
+                              ...t,
+                              fallback: (t.fallback ?? []).map((item, i) =>
+                                i === idx ? nextFb : item,
+                              ),
+                            }))
+                          }
+                          onRemove={() =>
+                            updateTier((t) => ({
+                              ...t,
+                              fallback: (t.fallback ?? []).filter((_, i) => i !== idx),
+                            }))
+                          }
+                        />
+                      ))}
+                    </div>
+                  </div>
+                ) : null}
+              </div>
+            );
+          })}
+        </div>
+      </Section>
     </div>
   );
 }

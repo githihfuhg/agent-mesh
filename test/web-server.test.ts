@@ -3,6 +3,7 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { loadProfiles } from "../src/config.ts";
+import { exampleProfilesPath } from "../src/paths.ts";
 import { recordAuthError } from "../src/quota.ts";
 import { startWebUiServer, type WebUiServerHandle } from "../src/web/server.ts";
 
@@ -35,6 +36,7 @@ describe("web UI server", () => {
       profilesPath: profilesFile,
       quotaPath: quotaFile,
       ledgerPath: ledgerFile,
+      userPresetsDir: join(tempDir, "presets"),
       homeDir: tempDir,
       runTargetFn: async (req) => ({
         ok: true,
@@ -74,6 +76,7 @@ describe("web UI server", () => {
         worktree?: { alwaysCleanupDirectory: boolean };
       };
       providers: Array<{ runner: string }>;
+      presets: Array<{ id: string; active: boolean }>;
       quotaState: Record<string, { authError?: boolean }>;
       context: { skills: unknown[]; mcpServers: unknown[] };
       worktrees: unknown[];
@@ -92,9 +95,58 @@ describe("web UI server", () => {
       "ollama",
     ]);
     expect(stateJson.quotaState["provider:codex"]?.authError).toBe(true);
+    expect(stateJson.presets.map((p) => p.id)).toContain("antigravity-20");
+    expect(stateJson.presets.map((p) => p.id)).toContain("antigravity-100");
+
+    // Apply preset endpoint
+    const presetRes = await fetch(`${handle.url}/api/presets/apply`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ preset: "antigravity-100" }),
+    });
+    expect(presetRes.status).toBe(200);
+    const presetJson = (await presetRes.json()) as {
+      ok: boolean;
+      activePreset: string;
+      config: { activePreset?: string };
+    };
+    expect(presetJson.ok).toBe(true);
+    expect(presetJson.activePreset).toBe("antigravity-100");
+    expect(presetJson.config.activePreset).toBe("antigravity-100");
+
+    // Save custom preset on the fly + delete it
+    const savePresetRes = await fetch(`${handle.url}/api/presets/save`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ id: "custom-fast", name: "Custom Fast" }),
+    });
+    expect(savePresetRes.status).toBe(200);
+    const savePresetJson = (await savePresetRes.json()) as {
+      ok: boolean;
+      activePreset: string;
+      presets: Array<{ id: string; source: string }>;
+    };
+    expect(savePresetJson.ok).toBe(true);
+    expect(savePresetJson.activePreset).toBe("custom-fast");
+    expect(savePresetJson.presets.some((p) => p.id === "custom-fast" && p.source === "user")).toBe(
+      true,
+    );
+
+    const delPresetRes = await fetch(`${handle.url}/api/presets/delete`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ id: "custom-fast" }),
+    });
+    expect(delPresetRes.status).toBe(200);
+    const delPresetJson = (await delPresetRes.json()) as {
+      ok: boolean;
+      presets: Array<{ id: string }>;
+    };
+    expect(delPresetJson.ok).toBe(true);
+    expect(delPresetJson.presets.some((p) => p.id === "custom-fast")).toBe(false);
 
     // Save updated config
-    const { config } = loadProfiles();
+    const { config } = loadProfiles(exampleProfilesPath());
     const updated = { ...config, defaultTimeoutMs: 195_000 };
     const putRes = await fetch(`${handle.url}/api/config`, {
       method: "PUT",
@@ -145,5 +197,18 @@ describe("web UI server", () => {
     expect(cleanRes.status).toBe(200);
     const cleanJson = (await cleanRes.json()) as { ok: boolean; worktrees: unknown[] };
     expect(cleanJson.ok).toBe(true);
-  });
+
+    // Harness usage endpoint
+    const usageRes = await fetch(`${handle.url}/api/usage`);
+    expect(usageRes.status).toBe(200);
+    const usageJson = (await usageRes.json()) as {
+      harnesses: Array<{ runner: string; status: string }>;
+    };
+    expect(usageJson.harnesses.map((h) => h.runner)).toEqual([
+      "antigravity",
+      "codex",
+      "opencode",
+      "claude",
+    ]);
+  }, 45_000);
 });

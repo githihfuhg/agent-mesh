@@ -1,29 +1,37 @@
 import React from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
+  applyPresetApi,
   cleanWorktrees,
   clearQuota,
+  deletePresetApi,
+  fetchHarnessUsage,
   fetchState,
   rescanProviders,
   saveConfig,
+  savePresetApi,
   syncContext,
 } from './api/client';
 import type { ProfilesConfig } from './api/types';
-import { AppShell, type CommandItem, type NavTab } from './components/layout/AppShell';
-import { EmptyState, StateBand, Button } from './shared/ui/ui';
+import { AppShell, type NavTab } from './components/layout/AppShell';
+import { SavePresetDialog } from './components/SavePresetDialog';
+import { Button, EmptyState, StateBand } from './shared/ui/ui';
 import { ContextView } from './views/ContextView';
 import { OverviewView } from './views/OverviewView';
 import { QuotaLedgerView } from './views/QuotaLedgerView';
 import { RolesView } from './views/RolesView';
 import { RouterView } from './views/RouterView';
-import { AlertTriangle, RefreshCw } from 'lucide-react';
 
 export function App() {
   const queryClient = useQueryClient();
-  const [activeTab, setActiveTab] = React.useState<NavTab>('overview');
+  const [activeTab, setActiveTab] = React.useState<NavTab>('providers');
   const [selectedRole, setSelectedRole] = React.useState<string>('coder_routine');
   const [draftConfig, setDraftConfig] = React.useState<ProfilesConfig | null>(null);
   const [rescanning, setRescanning] = React.useState(false);
+  const [applyingPreset, setApplyingPreset] = React.useState<string | null>(null);
+  const [savingPreset, setSavingPreset] = React.useState(false);
+  const [deletingPreset, setDeletingPreset] = React.useState<string | null>(null);
+  const [savePresetOpen, setSavePresetOpen] = React.useState(false);
   const [clearing, setClearing] = React.useState(false);
   const [syncingContext, setSyncingContext] = React.useState(false);
   const [syncNotice, setSyncNotice] = React.useState<string | null>(null);
@@ -37,6 +45,26 @@ export function App() {
     queryFn: fetchState,
     refetchOnWindowFocus: false,
   });
+
+  const usageQuery = useQuery({
+    queryKey: ['harness-usage'],
+    queryFn: () => fetchHarnessUsage(false),
+    enabled: activeTab === 'activity',
+    staleTime: 60_000,
+    refetchOnWindowFocus: false,
+  });
+
+  const [refreshingUsage, setRefreshingUsage] = React.useState(false);
+
+  const handleRefreshUsage = async () => {
+    setRefreshingUsage(true);
+    try {
+      const fresh = await fetchHarnessUsage(true);
+      queryClient.setQueryData(['harness-usage'], fresh);
+    } finally {
+      setRefreshingUsage(false);
+    }
+  };
 
   const savedJson = stateQuery.data ? JSON.stringify(stateQuery.data.config) : '';
   const draftJson = draftConfig ? JSON.stringify(draftConfig) : '';
@@ -92,9 +120,7 @@ export function App() {
       queryClient.setQueryData(['mesh-state'], (prev: typeof stateQuery.data) =>
         prev ? { ...prev, context: res.context } : prev,
       );
-      setSyncNotice(
-        `Synced ${res.synced.length} skill link(s) across OpenCode & Codex (${res.skipped.length} preserved).`,
-      );
+      setSyncNotice(`Synced ${res.synced.length} skill link(s), ${res.skipped.length} unchanged.`);
       setTimeout(() => setSyncNotice(null), 5000);
     } finally {
       setSyncingContext(false);
@@ -117,6 +143,88 @@ export function App() {
     }
   };
 
+  const handleApplyPreset = async (presetId: string) => {
+    setApplyingPreset(presetId);
+    setSaveError(null);
+    setNotice(null);
+    try {
+      const res = await applyPresetApi(presetId);
+      setDraftConfig(structuredClone(res.config));
+      queryClient.setQueryData(['mesh-state'], (prev: typeof stateQuery.data) =>
+        prev
+          ? {
+              ...prev,
+              config: res.config,
+              presets: res.presets,
+              profilesSource: 'user',
+            }
+          : prev,
+      );
+      setNotice(`Switched preset to "${res.preset.name}" (${res.savedTo})`);
+      setTimeout(() => setNotice(null), 4000);
+    } catch (err) {
+      setSaveError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setApplyingPreset(null);
+    }
+  };
+
+  const handleSavePreset = async (payload: { id: string; name: string; description: string }) => {
+    setSavingPreset(true);
+    setSaveError(null);
+    setNotice(null);
+    try {
+      const res = await savePresetApi({
+        ...payload,
+        ...(effectiveConfig ? { config: effectiveConfig } : {}),
+      });
+      setDraftConfig(structuredClone(res.config));
+      queryClient.setQueryData(['mesh-state'], (prev: typeof stateQuery.data) =>
+        prev
+          ? {
+              ...prev,
+              config: res.config,
+              presets: res.presets,
+              profilesSource: 'user',
+            }
+          : prev,
+      );
+      setNotice(`Saved preset "${res.preset.name}" (${res.savedTo})`);
+      setTimeout(() => setNotice(null), 4000);
+    } finally {
+      setSavingPreset(false);
+    }
+  };
+
+  const handleDeletePreset = async (presetId: string) => {
+    setDeletingPreset(presetId);
+    setSaveError(null);
+    setNotice(null);
+    try {
+      const res = await deletePresetApi(presetId);
+      setDraftConfig(structuredClone(res.config));
+      queryClient.setQueryData(['mesh-state'], (prev: typeof stateQuery.data) =>
+        prev
+          ? {
+              ...prev,
+              config: res.config,
+              presets: res.presets,
+            }
+          : prev,
+      );
+      setNotice(
+        res.resetToBuiltin
+          ? `Reset "${res.deleted}" to built-in preset`
+          : `Deleted preset "${res.deleted}"`,
+      );
+      setTimeout(() => setNotice(null), 4000);
+    } catch (err) {
+      setSaveError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setDeletingPreset(null);
+    }
+  };
+
   const handleSave = async () => {
     if (!draftConfig) return;
     setSaving(true);
@@ -128,7 +236,7 @@ export function App() {
       queryClient.setQueryData(['mesh-state'], (prev: typeof stateQuery.data) =>
         prev ? { ...prev, config: res.config, profilesSource: 'user' } : prev,
       );
-      setNotice(`Saved configuration to ${res.savedTo}`);
+      setNotice(`Saved to ${res.savedTo}`);
       setTimeout(() => setNotice(null), 4000);
     } catch (err) {
       setSaveError(err instanceof Error ? err.message : String(err));
@@ -144,6 +252,7 @@ export function App() {
   };
 
   const effectiveConfig = draftConfig ?? stateQuery.data?.config;
+  const presets = stateQuery.data?.presets ?? [];
   const providers = stateQuery.data?.providers ?? [];
   const quotaState = stateQuery.data?.quotaState ?? {};
   const context = stateQuery.data?.context ?? { skills: [], mcpServers: [], projectRules: [] };
@@ -157,8 +266,12 @@ export function App() {
     fallbackCount: 0,
     totalInputTokens: 0,
     totalOutputTokens: 0,
+    totalReasoningTokens: 0,
+    totalCacheReadTokens: 0,
+    totalTokens: 0,
     totalCostUsd: 0,
     byRole: {},
+    byRunner: {},
     recent: [],
   };
 
@@ -166,89 +279,29 @@ export function App() {
     window.scrollTo({ top: 0, behavior: 'instant' });
   }, [activeTab]);
 
-  const commandItems = React.useMemo<CommandItem[]>(() => {
-    const items: CommandItem[] = [
-      {
-        id: 'nav-overview',
-        title: 'Overview & Providers',
-        detail: 'Local CLI status, discovered models, and config source',
-        route: 'Overview',
-        onSelect: () => setActiveTab('overview'),
-      },
-      {
-        id: 'nav-roles',
-        title: 'Roles & Chains',
-        detail: 'Reorder fallback chains and toggle role flags',
-        route: 'Roles',
-        onSelect: () => setActiveTab('roles'),
-      },
-      {
-        id: 'nav-router',
-        title: 'Complexity Router',
-        detail: 'Judge model, UI / Design route, guardrails, and 1–5 tier score map',
-        route: 'Router',
-        onSelect: () => setActiveTab('router'),
-      },
-      {
-        id: 'nav-context',
-        title: 'Context Inheritance',
-        detail: 'Inherited skills, workspace rules, and portable MCP bridging',
-        route: 'Context',
-        onSelect: () => setActiveTab('context'),
-      },
-      {
-        id: 'nav-quota',
-        title: 'Quota & Ledger',
-        detail: 'Active locks, cooldowns, worktree cleanup, and execution history',
-        route: 'Quota',
-        onSelect: () => setActiveTab('quota'),
-      },
-    ];
-    if (effectiveConfig) {
-      for (const [roleName, role] of Object.entries(effectiveConfig.roles)) {
-        items.push({
-          id: `role-${roleName}`,
-          title: `Role: ${roleName}`,
-          detail: role.description,
-          route: `Roles → ${roleName}`,
-          onSelect: () => {
-            setSelectedRole(roleName);
-            setActiveTab('roles');
-          },
-        });
-      }
-    }
-    for (const p of providers) {
-      items.push({
-        id: `provider-${p.runner}`,
-        title: `Provider: ${p.runner}`,
-        detail: `${p.models.length} models • ${p.authDetail}`,
-        route: 'Overview',
-        onSelect: () => setActiveTab('overview'),
-      });
-    }
-    return items;
-  }, [effectiveConfig, providers]);
-
-  const readyCount = providers.filter((p) => p.authStatus === 'ok').length;
+  const authErrorCount = providers.filter((p) => p.authStatus === 'auth_error').length;
   const now = Date.now();
   const activeBlocksCount = Object.values(quotaState).filter(
     (q) => q.authError || q.cooldownUntil > now,
   ).length;
 
+  const updateConfig = (updater: (prev: ProfilesConfig) => ProfilesConfig) => {
+    if (!effectiveConfig) return;
+    setDraftConfig((prev) => updater(prev ?? structuredClone(effectiveConfig)));
+  };
+
   return (
     <AppShell
       activeTab={activeTab}
       onSelectTab={setActiveTab}
-      providersCountLabel={`${readyCount}/${providers.length}`}
-      rolesCount={effectiveConfig ? Object.keys(effectiveConfig.roles).length : 0}
-      routerEnabled={Boolean(effectiveConfig?.router.enabled)}
-      contextCount={context.skills.length}
-      blocksCount={activeBlocksCount + worktrees.length}
-      commandItems={commandItems}
+      authErrorCount={authErrorCount}
+      activeBlocksCount={activeBlocksCount}
       busy={
         stateQuery.isFetching ||
         rescanning ||
+        applyingPreset !== null ||
+        savingPreset ||
+        deletingPreset !== null ||
         saving ||
         clearing ||
         syncingContext ||
@@ -262,39 +315,43 @@ export function App() {
       onDiscard={handleDiscard}
     >
       {notice ? (
-        <div style={{ marginBottom: '12px' }}>
+        <div style={{ marginBottom: '16px' }}>
           <StateBand tone="good">{notice}</StateBand>
         </div>
       ) : null}
 
       {stateQuery.isError ? (
-        <EmptyState
-          icon={AlertTriangle}
-          title="Unable to load agent-mesh state"
-          actions={
-            <Button primary icon={RefreshCw} onClick={handleRefresh}>
-              Retry
-            </Button>
-          }
-        >
-          {stateQuery.error instanceof Error ? stateQuery.error.message : 'Request failed'}
-        </EmptyState>
-      ) : !effectiveConfig ? (
-        <div className="panel">
-          <div className="panel-body">
-            <span className="muted">Loading state…</span>
-          </div>
+        <div className="surface">
+          <EmptyState
+            title="Could not load agent-mesh state"
+            actions={
+              <Button primary onClick={handleRefresh}>
+                Retry
+              </Button>
+            }
+          >
+            {stateQuery.error instanceof Error ? stateQuery.error.message : 'Request failed.'}
+          </EmptyState>
         </div>
-      ) : activeTab === 'overview' ? (
+      ) : !effectiveConfig ? (
+        <div className="muted">Loading…</div>
+      ) : activeTab === 'providers' ? (
         <OverviewView
           providers={providers}
+          presets={presets}
+          applyingPreset={applyingPreset}
+          deletingPreset={deletingPreset}
           config={effectiveConfig}
           quotaState={quotaState}
           profilesSource={stateQuery.data?.profilesSource ?? 'user'}
           userProfilesPath={stateQuery.data?.userProfilesPath ?? ''}
           rescanning={rescanning}
           onRescan={handleRescan}
+          onApplyPreset={handleApplyPreset}
+          onDeletePreset={handleDeletePreset}
+          onOpenSavePreset={() => setSavePresetOpen(true)}
           onClearQuota={handleClearQuota}
+          onUpdateConfig={updateConfig}
           onOpenRole={(roleName) => {
             setSelectedRole(roleName);
             setActiveTab('roles');
@@ -306,17 +363,17 @@ export function App() {
           providers={providers}
           selectedRole={selectedRole}
           onSelectRole={setSelectedRole}
-          onUpdateConfig={(updater) =>
-            setDraftConfig((prev) => updater(prev ?? structuredClone(effectiveConfig)))
-          }
+          onUpdateConfig={updateConfig}
         />
       ) : activeTab === 'router' ? (
         <RouterView
           config={effectiveConfig}
           providers={providers}
-          onUpdateConfig={(updater) =>
-            setDraftConfig((prev) => updater(prev ?? structuredClone(effectiveConfig)))
-          }
+          presets={presets}
+          applyingPreset={applyingPreset}
+          onApplyPreset={handleApplyPreset}
+          onOpenSavePreset={() => setSavePresetOpen(true)}
+          onUpdateConfig={updateConfig}
         />
       ) : activeTab === 'context' ? (
         <ContextView
@@ -325,25 +382,32 @@ export function App() {
           syncing={syncingContext}
           syncNotice={syncNotice}
           onSync={handleSyncContext}
-          onUpdateConfig={(updater) =>
-            setDraftConfig((prev) => updater(prev ?? structuredClone(effectiveConfig)))
-          }
+          onUpdateConfig={updateConfig}
         />
       ) : (
         <QuotaLedgerView
           config={effectiveConfig}
           quotaState={quotaState}
           ledgerSummary={ledgerSummary}
+          harnessQuotas={usageQuery.data?.harnesses ?? []}
+          loadingQuotas={usageQuery.isLoading || refreshingUsage}
+          onRefreshQuotas={handleRefreshUsage}
           worktrees={worktrees}
           clearing={clearing}
           cleaningWorktrees={cleaningWorktrees}
           onClearQuota={handleClearQuota}
           onCleanWorktrees={handleCleanWorktrees}
-          onUpdateConfig={(updater) =>
-            setDraftConfig((prev) => updater(prev ?? structuredClone(effectiveConfig)))
-          }
+          onUpdateConfig={updateConfig}
         />
       )}
+
+      <SavePresetDialog
+        open={savePresetOpen}
+        onOpenChange={setSavePresetOpen}
+        existingIds={presets.map((p) => p.id)}
+        saving={savingPreset}
+        onSubmit={handleSavePreset}
+      />
     </AppShell>
   );
 }

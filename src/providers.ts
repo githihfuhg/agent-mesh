@@ -98,6 +98,128 @@ function recordedAuthErrorFor(
   return direct?.authError ? direct : undefined;
 }
 
+export interface OpenCodeGoogleUltraStatus {
+  cliVersion?: string;
+  meetsMinVersion: boolean;
+  connected: boolean;
+  providerPrefix?: string;
+  models: string[];
+  note: string;
+}
+
+const MIN_GOOGLE_ULTRA_OPENCODE_VERSION: [number, number, number] = [2, 5, 1];
+
+export function parseSemverTuple(raw: string): [number, number, number] | null {
+  const m = /(\d+)\.(\d+)\.(\d+)/.exec(raw);
+  if (!m) return null;
+  return [Number(m[1]), Number(m[2]), Number(m[3])];
+}
+
+export function isVersionAtLeast(
+  actual: [number, number, number] | null,
+  min: [number, number, number],
+): boolean {
+  if (!actual) return false;
+  for (let i = 0; i < 3; i++) {
+    if (actual[i]! > min[i]!) return true;
+    if (actual[i]! < min[i]!) return false;
+  }
+  return true;
+}
+
+/**
+ * Detects whether OpenCode exposes Google AI Ultra Gemini 4 models (e.g.
+ * `google/gemini-4-neon`, `google-ultra/gemini-4-neon`, `google-ai-ultra/...`)
+ * and captures the live provider prefix so native subagent generation and
+ * runner calls never break on provider-prefix differences.
+ */
+export function detectOpenCodeGoogleUltra(
+  models: string[],
+  cliVersionRaw?: string,
+): OpenCodeGoogleUltraStatus {
+  const versionTuple = cliVersionRaw ? parseSemverTuple(cliVersionRaw) : null;
+  const cliVersion = versionTuple ? versionTuple.join(".") : undefined;
+  const meetsMinVersion = isVersionAtLeast(versionTuple, MIN_GOOGLE_ULTRA_OPENCODE_VERSION);
+
+  const googleUltraModels = models.filter((id) => {
+    const slash = id.indexOf("/");
+    if (slash <= 0) return false;
+    const provider = id.slice(0, slash).toLowerCase();
+    const modelName = id.slice(slash + 1).toLowerCase();
+    if (provider === "opencode-go" || provider === "opencode") return false;
+    return (
+      (provider === "google" ||
+        provider.startsWith("google-") ||
+        provider.includes("gemini")) &&
+      (modelName.includes("gemini-4") || modelName.includes("gemini-3.5"))
+    );
+  });
+
+  const providerPrefix =
+    googleUltraModels.length > 0
+      ? googleUltraModels[0]!.slice(0, googleUltraModels[0]!.indexOf("/"))
+      : undefined;
+
+  if (googleUltraModels.length > 0) {
+    return {
+      ...(cliVersion ? { cliVersion } : {}),
+      meetsMinVersion: true,
+      connected: true,
+      ...(providerPrefix ? { providerPrefix } : {}),
+      models: googleUltraModels,
+      note: `Google AI Ultra active (${providerPrefix}/*, ${googleUltraModels.length} Gemini models)`,
+    };
+  }
+
+  if (cliVersion && !meetsMinVersion) {
+    return {
+      cliVersion,
+      meetsMinVersion: false,
+      connected: false,
+      models: [],
+      note: `OpenCode v${cliVersion} (< 2.5.1): upgrade OpenCode and run /connect -> Google AI Ultra`,
+    };
+  }
+
+  return {
+    ...(cliVersion ? { cliVersion } : {}),
+    meetsMinVersion,
+    connected: false,
+    models: [],
+    note: "Google AI Ultra not connected yet (run /connect -> Google AI Ultra in OpenCode CLI or Desktop)",
+  };
+}
+
+/**
+ * Resolves a configured `google/<model>` ID to the actual discovered OpenCode
+ * provider prefix (e.g. `google-ultra/<model>` or `google/<model>`) when live
+ * models are available.
+ */
+export function resolveOpenCodeGoogleModel(
+  model: string | undefined,
+  discoveredModels: string[],
+): string | undefined {
+  if (!model) return model;
+  if (discoveredModels.length === 0) return model;
+  if (discoveredModels.includes(model)) return model;
+
+  const slash = model.indexOf("/");
+  if (slash <= 0) return model;
+  const provider = model.slice(0, slash).toLowerCase();
+  const bare = model.slice(slash + 1);
+  if (provider !== "google" && !provider.startsWith("google-")) return model;
+
+  const ultra = detectOpenCodeGoogleUltra(discoveredModels);
+  if (!ultra.connected || !ultra.providerPrefix) return model;
+
+  const exactMatch = discoveredModels.find(
+    (m) => m.toLowerCase() === `${ultra.providerPrefix!.toLowerCase()}/${bare.toLowerCase()}`,
+  );
+  if (exactMatch) return exactMatch;
+
+  return `${ultra.providerPrefix}/${bare}`;
+}
+
 async function probeOpenCode(
   homeDir: string,
   quotaState: Record<string, QuotaEntry>,
@@ -115,7 +237,10 @@ async function probeOpenCode(
     };
   }
 
-  const res = await runSubprocess([binary, "models"], { cwd: homeDir, timeoutMs });
+  const [res, verRes] = await Promise.all([
+    runSubprocess([binary, "models"], { cwd: homeDir, timeoutMs }),
+    runSubprocess([binary, "--version"], { cwd: homeDir, timeoutMs: Math.min(timeoutMs, 5_000) }),
+  ]);
   if (res.exitCode !== 0) {
     const errText = res.stderr.trim() || res.stdout.trim() || `exit code ${res.exitCode}`;
     return {
@@ -135,6 +260,9 @@ async function probeOpenCode(
     .map((line) => line.trim())
     .filter((line) => /^[a-z0-9._-]+\/[a-z0-9._:/-]+$/i.test(line));
 
+  const versionStr = verRes.exitCode === 0 ? verRes.stdout.trim() : undefined;
+  const ultra = detectOpenCodeGoogleUltra(models, versionStr);
+
   const subAuthErr = recordedAuthErrorFor("opencode", quotaState);
   if (subAuthErr) {
     return {
@@ -149,16 +277,19 @@ async function probeOpenCode(
     };
   }
 
+  const versionTag = ultra.cliVersion ? `v${ultra.cliVersion} · ` : "";
+  const detail =
+    models.length > 0
+      ? `${versionTag}${models.length} models · ${ultra.note}`
+      : "Installed, no models returned by `opencode models`";
+
   return {
     runner: "opencode",
     installed: true,
     binaryPath: binary,
     authenticated: models.length > 0,
     authStatus: models.length > 0 ? "ok" : "unknown",
-    authDetail:
-      models.length > 0
-        ? `Ready (${models.length} models configured)`
-        : "Installed, no models returned by `opencode models`",
+    authDetail: detail,
     models,
   };
 }
@@ -225,12 +356,32 @@ async function probeCodex(
   };
 }
 
-async function probeAntigravity(
+const ANSI_RE = /\x1B\[[0-9;]*[A-Za-z]/g;
+
+function stripAgyProgressNoise(text: string): string {
+  return text
+    .replace(ANSI_RE, "")
+    .split(/[\r\n]+/)
+    .map((line) => line.trim())
+    .filter(
+      (line) =>
+        line.length > 0 &&
+        !/^(?:[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]\s*)?fetching available models\.{0,3}$/i.test(line),
+    )
+    .join("\n")
+    .trim();
+}
+
+export async function probeAntigravity(
   homeDir: string,
   quotaState: Record<string, QuotaEntry>,
   timeoutMs: number,
+  deps?: {
+    resolveBinaryFn?: typeof resolveBinary;
+    runSubprocessFn?: typeof runSubprocess;
+  },
 ): Promise<ProviderStatus> {
-  const binary = resolveBinary("agy", homeDir);
+  const binary = (deps?.resolveBinaryFn ?? resolveBinary)("agy", homeDir);
   if (!binary) {
     return {
       runner: "antigravity",
@@ -257,11 +408,23 @@ async function probeAntigravity(
     };
   }
 
-  const res = await runSubprocess([binary, "models"], {
+  const res = await (deps?.runSubprocessFn ?? runSubprocess)([binary, "models"], {
     cwd: homeDir,
-    timeoutMs: Math.min(timeoutMs, 8000),
+    timeoutMs,
   });
-  const combined = `${res.stdout}\n${res.stderr}`.trim();
+  const combined = stripAgyProgressNoise(`${res.stdout}\n${res.stderr}`);
+
+  if (res.timedOut) {
+    return {
+      runner: "antigravity",
+      installed: true,
+      binaryPath: binary,
+      authenticated: false,
+      authStatus: "unknown",
+      authDetail: `Timed out after ${Math.max(1, Math.round(timeoutMs / 1000))}s waiting for \`agy models\` (using default aliases)`,
+      models: [...DEFAULT_AGY_TIER_ALIASES],
+    };
+  }
 
   if (res.exitCode !== 0 && (isAuthError(combined) || /sign in|log ?in|oauth/i.test(combined))) {
     return {
@@ -432,7 +595,7 @@ export async function discoverProviders(opts?: {
   timeoutMs?: number;
 }): Promise<ProviderStatus[]> {
   const homeDir = opts?.homeDir ?? homedir();
-  const timeoutMs = opts?.timeoutMs ?? 12_000;
+  const timeoutMs = opts?.timeoutMs ?? 25_000;
   const quotaState = loadQuotaState(opts?.quotaPath);
 
   return Promise.all([

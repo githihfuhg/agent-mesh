@@ -112,7 +112,16 @@ export async function runClaude(req: RunRequest): Promise<RunResult> {
   }
 
   try {
-    const res = await runSubprocess(args, { cwd: req.cwd, timeoutMs });
+    const res = await runSubprocess(args, {
+      cwd: req.cwd,
+      timeoutMs,
+      ...(req.onOutputChunk
+        ? {
+            onStdoutChunk: (chunk) => req.onOutputChunk?.(chunk, "stdout"),
+            onStderrChunk: (chunk) => req.onOutputChunk?.(chunk, "stderr"),
+          }
+        : {}),
+    });
     const parsed = parseClaudeJson(res.stdout);
     const stderr = res.stderr.trim();
     const classified = classifyRunResult({

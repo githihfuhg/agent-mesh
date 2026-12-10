@@ -8,8 +8,10 @@ import {
   VariantLevelSchema,
 } from "./config.ts";
 import { captureContextSnapshot, syncSkillsAcrossClients } from "./context.ts";
-import { initConfig, installAdapters, runSetup } from "./installer.ts";
+import { evaluateHookPayloadAsync, type HookHarness } from "./hooks.ts";
+import { initConfig, installAdapters, installHooks, runSetup } from "./installer.ts";
 import { buildResearchPrompt } from "./mcp/server.ts";
+import { applyPreset, deleteUserPreset, listPresets, saveUserPreset } from "./presets.ts";
 import { discoverProviders } from "./providers.ts";
 import { isCoolingDown, loadQuotaState } from "./quota.ts";
 import { classifyTask } from "./router.ts";
@@ -30,6 +32,20 @@ interface ParsedFlags {
   positionals: string[];
 }
 
+const BOOLEAN_FLAGS = new Set([
+  "no-open",
+  "force",
+  "antigravity",
+  "opencode",
+  "codex",
+  "claude",
+  "auto-route",
+  "no-inherit",
+  "worktree",
+  "keep-worktree",
+  "branches",
+]);
+
 function parseArgs(argv: string[]): ParsedFlags {
   const flags: Record<string, string | boolean> = {};
   const multi: Record<string, string[]> = {};
@@ -37,6 +53,10 @@ function parseArgs(argv: string[]): ParsedFlags {
 
   for (let i = 0; i < argv.length; i++) {
     const token = argv[i]!;
+    if (token === "--") {
+      positionals.push(...argv.slice(i + 1));
+      break;
+    }
     if (!token.startsWith("--")) {
       positionals.push(token);
       continue;
@@ -48,6 +68,10 @@ function parseArgs(argv: string[]): ParsedFlags {
       const val = key.slice(eq + 1);
       flags[name] = val;
       (multi[name] ??= []).push(val);
+      continue;
+    }
+    if (BOOLEAN_FLAGS.has(key)) {
+      flags[key] = true;
       continue;
     }
     const next = argv[i + 1];
@@ -78,14 +102,17 @@ function printUsage() {
 Usage:
   agent-mesh ui [--port <n>] [--no-open]
   agent-mesh tui
-  agent-mesh setup [--antigravity] [--opencode] [--force]
+  agent-mesh setup [--antigravity] [--opencode] [--codex] [--claude] [--force]
   agent-mesh status
   agent-mesh models
+  agent-mesh presets [list|use <id>|save <id> [--name <n>] [--description <d>]|delete <id>]
+  agent-mesh hook <antigravity|claude|codex|opencode>
+  agent-mesh install-hooks [--antigravity] [--opencode] [--codex] [--claude]
   agent-mesh route [--role <r>] "<task>"
   agent-mesh sync-context
   agent-mesh worktrees [list|clean] [--branches] [--older-than <hours>]
   agent-mesh init-config [--force]
-  agent-mesh install-adapters [--antigravity] [--opencode] [--force]
+  agent-mesh install-adapters [--antigravity] [--opencode] [--codex] [--claude] [--force]
   agent-mesh sync-superpowers [--ref <branch-or-tag>]
   agent-mesh research --cwd <dir> [--role <r>] [--runner <runner>] [--model <p/m>] [--variant <v>] [--skill <name>] [--no-inherit] "<query>"
   agent-mesh delegate --cwd <dir> [--role <r|auto|ui_design>] [--auto-route] [--runner <runner>] [--model <p/m>] [--variant <v>] [--skill <name>] [--no-inherit] [--worktree] [--keep-worktree] "<task>"
@@ -107,6 +134,9 @@ async function cmdStatus() {
   const superpowers = listVendoredSuperpowers();
 
   console.log(`Profiles source: ${source}`);
+  if (config.activePreset) {
+    console.log(`Active preset: ${config.activePreset}`);
+  }
   console.log(`Default timeout: ${config.defaultTimeoutMs}ms`);
   console.log(
     `Complexity router: ${router.enabled ? "enabled" : "disabled"} (judge=${router.judge.runner}:${router.judge.model ?? "default"})`,
@@ -202,14 +232,70 @@ function cmdInitConfig(force: boolean) {
   );
 }
 
-function cmdInstallAdapters(opts: { antigravity: boolean; opencode: boolean; force: boolean }) {
+function cmdInstallAdapters(opts: {
+  antigravity: boolean;
+  opencode: boolean;
+  codex: boolean;
+  claude: boolean;
+  force: boolean;
+}) {
   const res = installAdapters(opts);
   for (const line of res.actions) {
     console.log(line);
   }
 }
 
-function cmdSetup(opts: { antigravity: boolean; opencode: boolean; force: boolean }) {
+function cmdInstallHooks(opts: {
+  antigravity: boolean;
+  opencode: boolean;
+  codex: boolean;
+  claude: boolean;
+}) {
+  const res = installHooks(opts);
+  for (const line of res.actions) {
+    console.log(line);
+  }
+}
+
+async function cmdHook(argv: string[]) {
+  const harness = argv[0] as HookHarness | undefined;
+  if (!harness || !["antigravity", "claude", "codex", "opencode"].includes(harness)) {
+    console.log("{}");
+    return;
+  }
+
+  let raw = "";
+  try {
+    raw = await new Response(Bun.stdin.stream()).text();
+  } catch {
+    raw = "";
+  }
+
+  let payload: unknown = {};
+  if (raw.trim()) {
+    try {
+      payload = JSON.parse(raw);
+    } catch {
+      payload = {};
+    }
+  }
+
+  try {
+    const out = await evaluateHookPayloadAsync(harness, payload);
+    console.log(JSON.stringify(out));
+  } catch {
+    // Hooks always fail open so host harnesses are never blocked.
+    console.log("{}");
+  }
+}
+
+function cmdSetup(opts: {
+  antigravity: boolean;
+  opencode: boolean;
+  codex: boolean;
+  claude: boolean;
+  force: boolean;
+}) {
   const res = runSetup(opts);
   console.log(
     res.config.status === "created"
@@ -367,6 +453,8 @@ async function main() {
       cmdSetup({
         antigravity: boolFlag(flags, "antigravity"),
         opencode: boolFlag(flags, "opencode"),
+        codex: boolFlag(flags, "codex"),
+        claude: boolFlag(flags, "claude"),
         force: boolFlag(flags, "force"),
       });
       break;
@@ -377,6 +465,65 @@ async function main() {
     case "models":
       await cmdModels();
       break;
+    case "preset":
+    case "presets": {
+      const { flags, positionals } = parseArgs(rest);
+      const sub = positionals[0] ?? "list";
+      if (sub === "list") {
+        const presets = listPresets();
+        if (presets.length === 0) {
+          console.log("No presets found.");
+        } else {
+          for (const p of presets) {
+            const mark = p.active ? "*" : " ";
+            console.log(`${mark} ${p.id} [${p.source}] — ${p.name}`);
+            console.log(`    ${p.description}`);
+            console.log(
+              `    judge=${p.judgeModel ?? "—"} | s2=${p.scoreHeads["2"]} | s3=${p.scoreHeads["3"]} | s4=${p.scoreHeads["4"]} | s5=${p.scoreHeads["5"]} | ui=${p.uiTarget ?? "—"}`,
+            );
+          }
+        }
+      } else if (sub === "use" || sub === "apply") {
+        const id = positionals[1];
+        if (!id) {
+          console.error("Usage: agent-mesh presets use <preset-id>");
+          process.exitCode = 1;
+          break;
+        }
+        const applied = applyPreset(id);
+        console.log(`Applied preset "${applied.preset.id}" (${applied.preset.name}) -> ${applied.savedTo}`);
+      } else if (sub === "save") {
+        const id = positionals[1];
+        if (!id) {
+          console.error('Usage: agent-mesh presets save <preset-id> [--name "..."] [--description "..."]');
+          process.exitCode = 1;
+          break;
+        }
+        const saved = saveUserPreset(id, {
+          name: stringFlag(flags, "name"),
+          description: stringFlag(flags, "description"),
+        });
+        console.log(`Saved preset "${saved.preset.id}" -> ${saved.savedTo}`);
+      } else if (sub === "delete" || sub === "rm") {
+        const id = positionals[1];
+        if (!id) {
+          console.error("Usage: agent-mesh presets delete <preset-id>");
+          process.exitCode = 1;
+          break;
+        }
+        const res = deleteUserPreset(id);
+        console.log(
+          res.resetToBuiltin
+            ? `Removed custom override "${res.deleted}" (reverted to built-in preset).`
+            : `Deleted custom preset "${res.deleted}".`,
+        );
+      } else {
+        // Convenience: `agent-mesh presets antigravity-100`
+        const applied = applyPreset(sub);
+        console.log(`Applied preset "${applied.preset.id}" (${applied.preset.name}) -> ${applied.savedTo}`);
+      }
+      break;
+    }
     case "route":
       await cmdRoute(rest);
       break;
@@ -390,10 +537,25 @@ async function main() {
       cmdInstallAdapters({
         antigravity: boolFlag(flags, "antigravity"),
         opencode: boolFlag(flags, "opencode"),
+        codex: boolFlag(flags, "codex"),
+        claude: boolFlag(flags, "claude"),
         force: boolFlag(flags, "force"),
       });
       break;
     }
+    case "install-hooks": {
+      const { flags } = parseArgs(rest);
+      cmdInstallHooks({
+        antigravity: boolFlag(flags, "antigravity"),
+        opencode: boolFlag(flags, "opencode"),
+        codex: boolFlag(flags, "codex"),
+        claude: boolFlag(flags, "claude"),
+      });
+      break;
+    }
+    case "hook":
+      await cmdHook(rest);
+      break;
     case "sync-superpowers": {
       const { flags } = parseArgs(rest);
       await cmdSyncSuperpowers(stringFlag(flags, "ref"));

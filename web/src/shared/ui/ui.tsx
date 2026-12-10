@@ -1,11 +1,5 @@
 import React from 'react';
-import {
-  AlertTriangle,
-  Info,
-  Loader2,
-  X,
-  type LucideIcon,
-} from 'lucide-react';
+import { Info, Loader2, X, type LucideIcon } from 'lucide-react';
 import type { Tone } from '../../api/types';
 import { cx } from '../lib/cn';
 import { CheckboxRoot } from './primitives/checkbox';
@@ -121,7 +115,7 @@ export function Button({
       type="button"
       disabled={disabled || loading}
       className={cx(
-        'button select-none transition-transform active:scale-[0.97]',
+        'button select-none',
         !hasLabel && 'icon-only',
         primary && 'primary',
         danger && 'danger',
@@ -130,7 +124,7 @@ export function Button({
       )}
       {...props}
     >
-      {RenderedIcon ? <RenderedIcon size={15} aria-hidden="true" className={loading ? 'spin' : undefined} /> : null}
+      {RenderedIcon ? <RenderedIcon size={14} aria-hidden="true" className={loading ? 'spin' : undefined} /> : null}
       {hasLabel ? <span>{children}</span> : null}
     </button>
   );
@@ -211,7 +205,7 @@ export function InfoTip({ label, children }: { label: string; children: React.Re
       <span className="info-tip">
         <TooltipTrigger asChild>
           <button type="button" className="info-tip-trigger" aria-label={label}>
-            <Info size={14} aria-hidden="true" />
+            <Info size={13} aria-hidden="true" />
           </button>
         </TooltipTrigger>
       </span>
@@ -248,31 +242,11 @@ export function FormField({
 
 type StatusTone = Exclude<Tone, ''>;
 
-const statusGlyphs: Record<StatusTone, React.ReactNode> = {
-  good: <path d="M2.4 5.3 4.3 7.1 7.7 3.2" />,
-  warn: (
-    <>
-      <path d="M5 2.4v3.2" />
-      <path d="M5 7.5v.1" />
-    </>
-  ),
-  danger: (
-    <>
-      <path d="M3.3 3.3 6.7 6.7" />
-      <path d="M6.7 3.3 3.3 6.7" />
-    </>
-  ),
-  info: <circle cx="5" cy="5" r="1.5" fill="currentColor" stroke="none" />,
-  muted: <path d="M3.2 5h3.6" />,
-};
-
 export function StatusText({ children, tone = 'muted' }: { children: React.ReactNode; tone?: Tone }) {
   const statusTone: StatusTone = tone === '' ? 'muted' : tone;
   return (
     <span className={cx('status-text', statusTone)}>
-      <span className="status-mark" aria-hidden="true">
-        <svg viewBox="0 0 10 10">{statusGlyphs[statusTone]}</svg>
-      </span>
+      <span className="status-dot" aria-hidden="true" />
       {children}
     </span>
   );
@@ -280,111 +254,66 @@ export function StatusText({ children, tone = 'muted' }: { children: React.React
 
 export function StateBand({
   children,
-  icon: Icon = AlertTriangle,
   tone = '',
-  label = null,
 }: {
   children: React.ReactNode;
-  icon?: LucideIcon;
   tone?: Tone;
-  label?: string | null;
 }) {
   const liveRole = tone === 'danger' ? 'alert' : 'status';
   return (
-    <div className={cx('state-band', tone, label === null && 'no-tag')} role={liveRole}>
-      <span className="state-icon">
-        <Icon size={14} aria-hidden="true" />
-      </span>
-      <div className="wrap">{children}</div>
-      {label === null ? null : <span className="state-band-label">{label}</span>}
+    <div className={cx('state-band', tone)} role={liveRole}>
+      {children}
     </div>
   );
 }
 
 export function EmptyState({
-  icon: Icon,
   title,
   children,
   actions,
 }: {
-  icon: LucideIcon;
   title: React.ReactNode;
   children?: React.ReactNode;
   actions?: React.ReactNode;
 }) {
   return (
     <div className="empty-state">
-      <span className="empty-state-icon">
-        <Icon size={20} aria-hidden="true" />
-      </span>
-      <h3 className="empty-state-title">{title}</h3>
-      {children ? <p className="empty-state-copy">{children}</p> : null}
+      <div className="empty-state-body">
+        <p className="empty-state-title">{title}</p>
+        {children ? <p className="empty-state-copy">{children}</p> : null}
+      </div>
       {actions ? <div className="action-row">{actions}</div> : null}
     </div>
   );
 }
 
-export function ViewHeader({
+export function Section({
   title,
-  copy,
-  children,
-}: {
-  title: React.ReactNode;
-  copy?: React.ReactNode;
-  children?: React.ReactNode;
-}) {
-  return (
-    <header className="view-header">
-      <div>
-        <h1 className="view-title">{title}</h1>
-        {copy ? <p className="view-copy">{copy}</p> : null}
-      </div>
-      {children ? <div className="action-row">{children}</div> : null}
-    </header>
-  );
-}
-
-export function Metric({
-  label,
-  value,
-  note,
-}: {
-  label: React.ReactNode;
-  value: React.ReactNode;
-  note?: React.ReactNode;
-}) {
-  return (
-    <div className="metric">
-      <span className="metric-label">{label}</span>
-      <strong className="metric-value tabular-nums">{value}</strong>
-      {note ? <span className="metric-note">{note}</span> : null}
-    </div>
-  );
-}
-
-export function Panel({
-  title,
-  subtitle,
+  meta,
   actions,
+  padded,
   children,
   className,
 }: {
-  title: React.ReactNode;
-  subtitle?: React.ReactNode;
+  title?: React.ReactNode;
+  meta?: React.ReactNode;
   actions?: React.ReactNode;
-  children?: React.ReactNode;
+  padded?: boolean;
+  children: React.ReactNode;
   className?: string;
 }) {
   return (
-    <section className={cx('panel', className)}>
-      <div className="panel-header">
-        <div>
-          <h2 className="panel-title">{title}</h2>
-          {subtitle ? <p className="panel-subtitle">{subtitle}</p> : null}
+    <section className={cx('section-block', className)}>
+      {title || actions ? (
+        <div className="section-head">
+          <div className="section-heading">
+            {title ? <h2 className="section-title">{title}</h2> : null}
+            {meta !== undefined && meta !== null ? <span className="section-meta">{meta}</span> : null}
+          </div>
+          {actions ? <div className="action-row">{actions}</div> : null}
         </div>
-        {actions ? <div className="action-row">{actions}</div> : null}
-      </div>
-      {children ? <div className="panel-body panel-stack">{children}</div> : null}
+      ) : null}
+      <div className={cx('surface', padded && 'surface-pad surface-stack')}>{children}</div>
     </section>
   );
 }

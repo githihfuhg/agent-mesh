@@ -1,5 +1,9 @@
 import type {
   ContextSyncResponse,
+  HarnessUsageResponse,
+  LiveRunRecord,
+  PresetApplyResponse,
+  PresetDeleteResponse,
   ProfilesConfig,
   ProviderStatus,
   QuotaEntry,
@@ -28,6 +32,18 @@ export function fetchState(): Promise<StateResponse> {
   return requestJson<StateResponse>('/api/state');
 }
 
+export function fetchHarnessUsage(refresh: boolean = false): Promise<HarnessUsageResponse> {
+  return requestJson<HarnessUsageResponse>(refresh ? '/api/usage?refresh=1' : '/api/usage');
+}
+
+export function fetchLiveRuns(): Promise<{ runs: LiveRunRecord[] }> {
+  return requestJson<{ runs: LiveRunRecord[] }>('/api/runs/live');
+}
+
+export function fetchRunLog(id: string): Promise<{ id: string; log: string }> {
+  return requestJson<{ id: string; log: string }>(`/api/runs/log?id=${encodeURIComponent(id)}`);
+}
+
 export function rescanProviders(): Promise<{ providers: ProviderStatus[] }> {
   return requestJson<{ providers: ProviderStatus[] }>('/api/providers/rescan', {
     method: 'POST',
@@ -39,6 +55,35 @@ export function saveConfig(config: ProfilesConfig): Promise<{ ok: boolean; saved
     method: 'PUT',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(config),
+  });
+}
+
+export function applyPresetApi(preset: string): Promise<PresetApplyResponse> {
+  return requestJson<PresetApplyResponse>('/api/presets/apply', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ preset }),
+  });
+}
+
+export function savePresetApi(payload: {
+  id: string;
+  name?: string;
+  description?: string;
+  config?: ProfilesConfig;
+}): Promise<PresetApplyResponse> {
+  return requestJson<PresetApplyResponse>('/api/presets/save', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+}
+
+export function deletePresetApi(id: string): Promise<PresetDeleteResponse> {
+  return requestJson<PresetDeleteResponse>('/api/presets/delete', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ id }),
   });
 }
 

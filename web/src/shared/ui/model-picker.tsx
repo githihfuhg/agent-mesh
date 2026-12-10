@@ -12,6 +12,12 @@ export function providerTone(status?: ProviderStatus): 'good' | 'warn' | 'danger
   return 'muted';
 }
 
+export function splitModelId(model: string): { prefix?: string; name: string } {
+  const idx = model.lastIndexOf('/');
+  if (idx <= 0 || idx === model.length - 1) return { name: model };
+  return { prefix: model.slice(0, idx + 1), name: model.slice(idx + 1) };
+}
+
 export function providerLabel(status?: ProviderStatus): string {
   if (!status) return 'Unknown';
   if (status.authStatus === 'ok') return 'Ready';
@@ -76,7 +82,6 @@ export function ModelPickerDialog({
       onOpenChange={onOpenChange}
       size="lg"
       title="Select model"
-      description="Choose a discovered model from any provider or enter an explicit model ID."
       footer={
         <>
           <Button
@@ -99,7 +104,7 @@ export function ModelPickerDialog({
           className={cx('button', selectedRunner === 'all' && 'primary')}
           onClick={() => setSelectedRunner('all')}
         >
-          All providers
+          All
         </button>
         {RUNNERS.map((r) => {
           const p = byRunner.get(r);
@@ -111,43 +116,43 @@ export function ModelPickerDialog({
               onClick={() => setSelectedRunner(r)}
             >
               <span>{r}</span>
-              <span className="pending-count">{p?.models.length ?? 0}</span>
+              <span className="count-pill">{p?.models.length ?? 0}</span>
             </button>
           );
         })}
       </div>
 
-      <div className="flex items-center gap-2">
-        <div className="command flex-1">
-          <Search size={15} className="muted" aria-hidden="true" />
-          <input
-            type="search"
-            autoFocus
-            value={query}
-            placeholder="Filter models by name or provider prefix..."
-            onChange={(e) => setQuery(e.target.value)}
-          />
-          {query ? (
-            <button
-              type="button"
-              className="info-tip-trigger"
-              aria-label="Clear filter"
-              onClick={() => setQuery('')}
-            >
-              <X size={13} />
-            </button>
-          ) : null}
-        </div>
+      <div className="search-field" style={{ width: '100%' }}>
+        <Search size={14} aria-hidden="true" />
+        <input
+          type="search"
+          aria-label="Filter models"
+          autoFocus
+          value={query}
+          placeholder="Filter models..."
+          onChange={(e) => setQuery(e.target.value)}
+        />
+        {query ? (
+          <button
+            type="button"
+            className="search-field-clear"
+            aria-label="Clear filter"
+            onClick={() => setQuery('')}
+          >
+            <X size={13} aria-hidden="true" />
+          </button>
+        ) : null}
       </div>
 
       <div className="picker-list">
         {entries.length === 0 ? (
-          <div className="muted" style={{ padding: '16px 8px', textAlign: 'center' }}>
-            No discovered models match this filter. You can enter a custom model ID below.
+          <div className="muted" style={{ padding: '16px 12px', textAlign: 'center', fontSize: 'var(--text-xs)' }}>
+            No matching models. Enter a custom model ID below.
           </div>
         ) : (
           entries.map((entry) => {
             const isSelected = entry.runner === currentRunner && entry.model === currentModel;
+            const parts = splitModelId(entry.model);
             return (
               <button
                 key={`${entry.runner}:${entry.model}`}
@@ -158,13 +163,16 @@ export function ModelPickerDialog({
                   onOpenChange(false);
                 }}
               >
-                <div className="flex items-center gap-2.5 min-w-0">
+                <div className="flex items-center gap-2 min-w-0">
                   <span className="tag">{entry.runner}</span>
-                  <span className="mono wrap">{entry.model}</span>
+                  <span className="mono wrap">
+                    {parts.prefix ? <span className="model-prefix">{parts.prefix}</span> : null}
+                    <span className="model-id">{parts.name}</span>
+                  </span>
                 </div>
                 <div className="flex items-center gap-2 shrink-0">
                   <StatusText tone={providerTone(entry.status)}>{providerLabel(entry.status)}</StatusText>
-                  {isSelected ? <Check size={15} aria-hidden="true" /> : null}
+                  {isSelected ? <Check size={14} aria-hidden="true" /> : null}
                 </div>
               </button>
             );
@@ -173,7 +181,7 @@ export function ModelPickerDialog({
       </div>
 
       <form
-        className="flex flex-wrap items-end gap-2 pt-2 border-t border-[var(--border)]"
+        className="flex flex-wrap items-end gap-2 pt-3 border-t border-[var(--border)]"
         onSubmit={(e) => {
           e.preventDefault();
           const trimmed = customModel.trim();
@@ -181,19 +189,19 @@ export function ModelPickerDialog({
           onOpenChange(false);
         }}
       >
-        <div className="field flex-1 min-w-[220px]">
+        <div className="field flex-1 min-w-[200px]">
           <label htmlFor="custom-model-input">Custom model ID ({targetCustomRunner})</label>
           <input
             id="custom-model-input"
             type="text"
             className="mono"
             value={customModel}
-            placeholder="e.g. openai/gpt-5.4 or sonnet"
+            placeholder="openai/gpt-5.4"
             onChange={(e) => setCustomModel(e.target.value)}
           />
         </div>
         <Button type="submit" primary>
-          Apply model ID
+          Apply
         </Button>
       </form>
     </DialogShell>

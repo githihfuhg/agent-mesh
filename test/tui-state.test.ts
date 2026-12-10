@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { loadProfiles, saveProfiles } from "../src/config.ts";
 import { readLedger, summarizeLedger } from "../src/ledger.ts";
+import { exampleProfilesPath } from "../src/paths.ts";
 import { clearAllCooldowns, clearCooldown, loadQuotaState, recordRateLimit } from "../src/quota.ts";
 import {
   addTargetToRole,
@@ -28,7 +29,7 @@ describe("tui state & persistence helpers", () => {
   });
 
   it("saveProfiles validates and writes JSON to target path", () => {
-    const { config } = loadProfiles();
+    const { config } = loadProfiles(exampleProfilesPath());
     const outPath = join(tempHome, "profiles.json");
     const saved = saveProfiles(config, outPath);
     expect(saved).toBe(outPath);
@@ -108,12 +109,16 @@ describe("tui state & persistence helpers", () => {
       ok: 1,
       fallbacks: 0,
       avgDurationMs: 100,
+      inputTokens: 100,
+      outputTokens: 20,
+      totalTokens: 120,
+      costUsd: 0.001,
     });
     expect(summary.recent[0]?.ts).toBe("2026-12-08T10:05:00.000Z");
   });
 
   it("handles chain reordering, variant cycling, model add/remove, flags, and filtering", () => {
-    const { config } = loadProfiles();
+    const { config } = loadProfiles(exampleProfilesPath());
 
     const firstResearch = config.roles.research!.chain[0]!.model;
     const secondResearch = config.roles.research!.chain[1]!.model;

@@ -1,0 +1,409 @@
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  writeFileSync,
+} from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { resolveRouterConfig } from "./config.ts";
+import { repoRoot } from "./paths.ts";
+import { resolveOpenCodeGoogleModel } from "./providers.ts";
+import type { ProfilesConfig, RunnerTarget, ScoreLevel } from "./types.ts";
+
+const MANAGED_BANNER = "<!-- managed-by: agent-mesh -->";
+
+export interface GeneratedOpenCodeAgent {
+  name: string;
+  filePath: string;
+  model?: string;
+  primaryRunner: string;
+  isNativePrimary: boolean;
+  readOnly: boolean;
+}
+
+export interface SyncOpenCodeResult {
+  agents: GeneratedOpenCodeAgent[];
+  instructionsPath: string;
+  configPath?: string;
+  configUpdated: boolean;
+}
+
+function formatOpenCodeModel(
+  target: RunnerTarget | undefined,
+  discoveredModels: string[],
+): string | undefined {
+  if (!target || target.runner !== "opencode" || !target.model) return undefined;
+  const resolved = resolveOpenCodeGoogleModel(target.model, discoveredModels) ?? target.model;
+  if (target.variant && !resolved.includes("#")) {
+    return `${resolved}#${target.variant}`;
+  }
+  return resolved;
+}
+
+function firstOpenCodeTarget(chain: RunnerTarget[]): RunnerTarget | undefined {
+  return chain.find((t) => t.runner === "opencode");
+}
+
+function stripJsonComments(input: string): string {
+  let out = "";
+  let inString = false;
+  let escape = false;
+  let i = 0;
+  while (i < input.length) {
+    const ch = input[i]!;
+    const next = input[i + 1];
+    if (inString) {
+      out += ch;
+      if (escape) {
+        escape = false;
+      } else if (ch === "\\") {
+        escape = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      i += 1;
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      out += ch;
+      i += 1;
+      continue;
+    }
+    if (ch === "/" && next === "/") {
+      while (i < input.length && input[i] !== "\n") i += 1;
+      continue;
+    }
+    if (ch === "/" && next === "*") {
+      i += 2;
+      while (i < input.length && !(input[i] === "*" && input[i + 1] === "/")) i += 1;
+      i += 2;
+      continue;
+    }
+    out += ch;
+    i += 1;
+  }
+  // Remove trailing commas before } or ]
+  return out.replace(/,\s*([}\]])/g, "$1");
+}
+
+export function buildDesktopSafePath(homeDir: string): string {
+  const parts = [
+    "/opt/homebrew/bin",
+    "/usr/local/bin",
+    join(homeDir, ".bun", "bin"),
+    join(homeDir, ".local", "bin"),
+    "/usr/bin",
+    "/bin",
+    "/usr/sbin",
+    "/sbin",
+  ];
+  return [...new Set(parts)].join(":");
+}
+
+function renderAgentMarkdown(spec: {
+  description: string;
+  model?: string;
+  readOnly?: boolean;
+  denyShell?: boolean;
+  body: string;
+}): string {
+  const lines = ["---", `description: ${spec.description}`, "mode: subagent"];
+  if (spec.model) {
+    lines.push(`model: ${spec.model}`);
+  }
+  if (spec.readOnly) {
+    lines.push(
+      "permissions:",
+      "  - action: edit",
+      '    resource: "*"',
+      "    effect: deny",
+      "  - action: write",
+      '    resource: "*"',
+      "    effect: deny",
+    );
+    if (spec.denyShell) {
+      lines.push("  - action: bash", '    resource: "*"', "    effect: deny");
+    }
+  }
+  lines.push("---", MANAGED_BANNER, "", spec.body.trim(), "");
+  return lines.join("\n");
+}
+
+function canSafelyOverwriteAgent(filePath: string, force: boolean): boolean {
+  if (force || !existsSync(filePath)) return true;
+  try {
+    const content = readFileSync(filePath, "utf8");
+    return content.includes(MANAGED_BANNER);
+  } catch {
+    return false;
+  }
+}
+
+export function resolveNativeSubagentName(opts: {
+  intent: "research" | "ui" | "review" | "coding" | "general";
+  score?: number;
+}): string {
+  if (opts.intent === "research") return "mesh-research";
+  if (opts.intent === "ui") return "mesh-ui";
+  if (opts.intent === "review") return "mesh-checker";
+  if (opts.intent === "coding" && opts.score && opts.score >= 2 && opts.score <= 5) {
+    return `mesh-coder-s${opts.score}`;
+  }
+  return "mesh-coder";
+}
+
+function renderOpenCodeInstructions(
+  config: ProfilesConfig,
+  agents: GeneratedOpenCodeAgent[],
+): string {
+  const presetLabel = config.activePreset ?? "custom";
+  const rows = agents
+    .map((a) => {
+      const targetNote = a.model
+        ? `\`${a.model}\`${a.isNativePrimary ? "" : ` (fallback; primary is ${a.primaryRunner})`}`
+        : `inherits session model (primary is ${a.primaryRunner})`;
+      const mode = a.readOnly ? "read-only" : "read-write";
+      return `- \`@${a.name}\` (${mode}): ${targetNote}`;
+    })
+    .join("\n");
+
+  return [
+    MANAGED_BANNER,
+    "# Agent Mesh — Native OpenCode Routing (CLI & Desktop)",
+    "",
+    `Active preset: \`${presetLabel}\`.`,
+    "",
+    "When running inside OpenCode (CLI or Desktop App), ALWAYS prefer OpenCode's **native `task` tool** with the managed `@mesh-*` subagents below whenever the target model is hosted in OpenCode (including Google AI Ultra Gemini 4 and OpenCode Go). Native subagents run as first-class child sessions with full live progress, diffs, and cancellation in both CLI and Desktop UI — no nested subprocess crutches.",
+    "",
+    "## Native Subagents (auto-synced from agent-mesh)",
+    rows,
+    "",
+    "## Routing Rules",
+    "- **Research & Exploration:** Use native `task` with `subagent_type: \"mesh-research\"` instead of loading large files into the primary context.",
+    "- **Scoped Coding (by complexity score 2..5):** Use native `task` with `subagent_type: \"mesh-coder-s2\"` (small edits/tests), `\"mesh-coder-s3\"` (routine features), `\"mesh-coder-s4\"` (multi-file logic), or `\"mesh-coder-s5\"` (architecture/security).",
+    "- **UI / Visual Design:** Use native `task` with `subagent_type: \"mesh-ui\"`.",
+    "- **Code Review & Audits:** Use native `task` with `subagent_type: \"mesh-checker\"` when `mesh-checker` is primary, OR call MCP `mesh_delegate` with `role: \"checker\"` when cross-harness review (e.g. Codex CLI `gpt-6.2-sol#max`) is desired.",
+    "- **Cross-Harness Delegation & Worktrees:** Use MCP `mesh_delegate` only when delegating to an external CLI harness outside OpenCode (Codex, Antigravity, Claude Code) or when isolated `worktree: true` branch execution is needed.",
+    "- **Presets:** Call MCP `mesh_presets` (`apply` / `list` / `save`) to switch between `opencode-ultra`, `antigravity-20`, `antigravity-100`, or custom presets; switching automatically updates all `@mesh-*` subagents for both CLI and Desktop.",
+    "",
+  ].join("\n");
+}
+
+export function mergeOpenCodeConfigFile(opts: {
+  homeDir: string;
+  sourceRoot?: string;
+  bunPath?: string;
+  instructionsPath: string;
+}): { configPath: string; updated: boolean } {
+  const opencodeDir = join(opts.homeDir, ".config", "opencode");
+  mkdirSync(opencodeDir, { recursive: true });
+  const jsoncPath = join(opencodeDir, "opencode.jsonc");
+  const jsonPath = join(opencodeDir, "opencode.json");
+  const configPath = existsSync(jsoncPath)
+    ? jsoncPath
+    : existsSync(jsonPath)
+      ? jsonPath
+      : jsoncPath;
+
+  let doc: Record<string, unknown> = {
+    $schema: "https://opencode.ai/config.json",
+  };
+  if (existsSync(configPath)) {
+    try {
+      const raw = readFileSync(configPath, "utf8");
+      const parsed = JSON.parse(stripJsonComments(raw)) as unknown;
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        doc = parsed as Record<string, unknown>;
+      }
+    } catch {
+      // Do not clobber an unparseable user config file.
+      return { configPath, updated: false };
+    }
+  }
+
+  const root = opts.sourceRoot ?? repoRoot();
+  const bunBin = opts.bunPath ?? Bun.which("bun") ?? "/opt/homebrew/bin/bun";
+  const mcpServerPath = join(root, "src", "mcp", "server.ts");
+  const desktopPath = buildDesktopSafePath(opts.homeDir);
+
+  const prevMcp =
+    doc.mcp && typeof doc.mcp === "object" && !Array.isArray(doc.mcp)
+      ? (doc.mcp as Record<string, unknown>)
+      : {};
+
+  const nextMcp = {
+    ...prevMcp,
+    "agent-mesh": {
+      type: "local",
+      command: [bunBin, mcpServerPath],
+      environment: {
+        PATH: desktopPath,
+      },
+      enabled: true,
+    },
+  };
+
+  const prevInstructions = Array.isArray(doc.instructions)
+    ? doc.instructions.filter((v): v is string => typeof v === "string")
+    : [];
+  const nextInstructions = prevInstructions.includes(opts.instructionsPath)
+    ? prevInstructions
+    : [...prevInstructions, opts.instructionsPath];
+
+  const updatedDoc: Record<string, unknown> = {
+    ...doc,
+    mcp: nextMcp,
+    instructions: nextInstructions,
+  };
+
+  writeFileSync(configPath, `${JSON.stringify(updatedDoc, null, 2)}\n`, "utf8");
+  return { configPath, updated: true };
+}
+
+export function syncOpenCodeNativeSetup(
+  config: ProfilesConfig,
+  opts?: {
+    homeDir?: string;
+    sourceRoot?: string;
+    bunPath?: string;
+    discoveredModels?: string[];
+    mergeConfig?: boolean;
+    force?: boolean;
+  },
+): SyncOpenCodeResult {
+  const home = opts?.homeDir ?? homedir();
+  const opencodeDir = join(home, ".config", "opencode");
+  const agentsDir = join(opencodeDir, "agents");
+  mkdirSync(agentsDir, { recursive: true });
+
+  const discoveredModels = opts?.discoveredModels ?? [];
+  const router = resolveRouterConfig(config);
+  const force = Boolean(opts?.force);
+
+  const specs: Array<{
+    name: string;
+    description: string;
+    chain: RunnerTarget[];
+    readOnly?: boolean;
+    denyShell?: boolean;
+    body: string;
+  }> = [
+    {
+      name: "mesh-research",
+      description:
+        "Fast read-only codebase researcher returning concise facts with exact file:line citations.",
+      chain: config.roles.research?.chain ?? [],
+      readOnly: true,
+      body: [
+        "You are a read-only codebase research subagent managed by agent-mesh.",
+        "Never edit, create, or delete files.",
+        "Return concise, factual findings with exact `path:line` citations and verified symbol names only.",
+      ].join("\n"),
+    },
+    {
+      name: "mesh-coder",
+      description:
+        "Focused implementation subagent for scoped coding tasks, refactors, and unit tests.",
+      chain: config.roles.coder_routine?.chain ?? [],
+      body: [
+        "You are a focused implementation subagent managed by agent-mesh.",
+        "Execute the specification cleanly, follow existing codebase conventions, and verify edits with targeted tests.",
+      ].join("\n"),
+    },
+    {
+      name: "mesh-ui",
+      description:
+        "Frontend & visual design subagent for layouts, CSS/Tailwind styling, typography, and UI polish.",
+      chain: [
+        ...(router.uiRoute?.enabled ? [router.uiRoute.target, ...(router.uiRoute.fallback ?? [])] : []),
+        ...(config.roles.ui_design?.chain ?? []),
+      ],
+      body: [
+        "You are a visual design and frontend implementation subagent managed by agent-mesh.",
+        "Deliver cohesive, accessible, slop-free UI matching the repository's existing design system and run typechecks/builds before reporting.",
+      ].join("\n"),
+    },
+    {
+      name: "mesh-checker",
+      description:
+        "Independent read-only code reviewer for bugs, regressions, security issues, and spec compliance.",
+      chain: config.roles.checker?.chain ?? [],
+      readOnly: true,
+      body: [
+        "You are an independent read-only code review subagent managed by agent-mesh.",
+        "Never modify repository files. Report concrete bugs, race conditions, security flaws, and spec gaps with exact `path:line` citations.",
+      ].join("\n"),
+    },
+  ];
+
+  for (const level of ["2", "3", "4", "5"] as ScoreLevel[]) {
+    const tier = router.scoreMap[level];
+    if (!tier) continue;
+    specs.push({
+      name: `mesh-coder-s${level}`,
+      description: `Score ${level}/5 (${tier.label}) coding subagent: ${tier.description}`,
+      chain: [tier.target, ...(tier.fallback ?? []), ...(config.roles.coder_routine?.chain ?? [])],
+      body: [
+        `You are the Score ${level}/5 (${tier.label}) engineering subagent managed by agent-mesh.`,
+        `Scope: ${tier.description}`,
+        "Implement cleanly, keep diffs minimal and idiomatic, and verify with tests or typechecks.",
+      ].join("\n"),
+    });
+  }
+
+  const generated: GeneratedOpenCodeAgent[] = [];
+  for (const spec of specs) {
+    const primary = spec.chain[0];
+    const nativeTarget = firstOpenCodeTarget(spec.chain);
+    const model = formatOpenCodeModel(nativeTarget, discoveredModels);
+    const filePath = join(agentsDir, `${spec.name}.md`);
+
+    if (canSafelyOverwriteAgent(filePath, force)) {
+      writeFileSync(
+        filePath,
+        renderAgentMarkdown({
+          description: spec.description,
+          model,
+          readOnly: spec.readOnly,
+          denyShell: spec.denyShell,
+          body: spec.body,
+        }),
+        "utf8",
+      );
+    }
+
+    generated.push({
+      name: spec.name,
+      filePath,
+      ...(model ? { model } : {}),
+      primaryRunner: primary?.runner ?? "opencode",
+      isNativePrimary: primary?.runner === "opencode",
+      readOnly: Boolean(spec.readOnly),
+    });
+  }
+
+  const instructionsPath = join(opencodeDir, "AGENTS.agent-mesh.md");
+  writeFileSync(instructionsPath, renderOpenCodeInstructions(config, generated), "utf8");
+
+  let configPath: string | undefined;
+  let configUpdated = false;
+  if (opts?.mergeConfig) {
+    const merged = mergeOpenCodeConfigFile({
+      homeDir: home,
+      sourceRoot: opts.sourceRoot,
+      bunPath: opts.bunPath,
+      instructionsPath,
+    });
+    configPath = merged.configPath;
+    configUpdated = merged.updated;
+  }
+
+  return {
+    agents: generated,
+    instructionsPath,
+    ...(configPath ? { configPath } : {}),
+    configUpdated,
+  };
+}

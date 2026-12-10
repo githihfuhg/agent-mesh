@@ -1,4 +1,4 @@
-import { resolveBinary } from "../providers.ts";
+import { resolveBinary, resolveOpenCodeGoogleModel } from "../providers.ts";
 import type { RunRequest, RunResult, RunUsage } from "../types.ts";
 import { classifyRunResult, runSubprocess } from "./shared.ts";
 
@@ -35,6 +35,8 @@ export function parseOpenCodeJsonEvents(stdout: string): ParsedOpenCodeEvents {
   const errorChunks: string[] = [];
   let inputTokens = 0;
   let outputTokens = 0;
+  let reasoningTokens = 0;
+  let cacheReadTokens = 0;
   let costUsd = 0;
   let sawUsage = false;
   let sawCost = false;
@@ -102,12 +104,37 @@ export function parseOpenCodeJsonEvents(stdout: string): ParsedOpenCodeEvents {
             : typeof tokens.outputTokens === "number"
               ? tokens.outputTokens
               : undefined;
+      const reasoning =
+        typeof tokens.reasoning === "number"
+          ? tokens.reasoning
+          : typeof tokens.reasoning_tokens === "number"
+            ? tokens.reasoning_tokens
+            : typeof tokens.reasoningTokens === "number"
+              ? tokens.reasoningTokens
+              : undefined;
+      const cacheObj = asRecord(tokens.cache);
+      const cacheRead =
+        typeof cacheObj?.read === "number"
+          ? cacheObj.read
+          : typeof tokens.cache_read_tokens === "number"
+            ? tokens.cache_read_tokens
+            : typeof tokens.cacheReadTokens === "number"
+              ? tokens.cacheReadTokens
+              : undefined;
       if (inp !== undefined) {
         inputTokens += inp;
         sawUsage = true;
       }
       if (out !== undefined) {
         outputTokens += out;
+        sawUsage = true;
+      }
+      if (reasoning !== undefined) {
+        reasoningTokens += reasoning;
+        sawUsage = true;
+      }
+      if (cacheRead !== undefined) {
+        cacheReadTokens += cacheRead;
         sawUsage = true;
       }
     }
@@ -127,10 +154,19 @@ export function parseOpenCodeJsonEvents(stdout: string): ParsedOpenCodeEvents {
         ? stdout.trim()
         : "";
 
+  const totalTokens = inputTokens + outputTokens + reasoningTokens + cacheReadTokens;
   const usage: RunUsage | undefined =
     sawUsage || sawCost
       ? {
-          ...(sawUsage ? { inputTokens, outputTokens } : {}),
+          ...(sawUsage
+            ? {
+                inputTokens,
+                outputTokens,
+                ...(reasoningTokens > 0 ? { reasoningTokens } : {}),
+                ...(cacheReadTokens > 0 ? { cacheReadTokens } : {}),
+                ...(totalTokens > 0 ? { totalTokens } : {}),
+              }
+            : {}),
           ...(sawCost ? { costUsd } : {}),
         }
       : undefined;
@@ -175,6 +211,27 @@ export async function listOpenCodeModels(
   }
 }
 
+export function buildOpenCodeRunArgs(
+  binary: string,
+  req: Pick<RunRequest, "prompt" | "target">,
+  includeVariant: boolean = true,
+): string[] {
+  const args = [binary, "run", "--format", "json", "--archived"];
+
+  if (req.target.model) {
+    const modelArg =
+      includeVariant && req.target.variant && !req.target.model.includes("#")
+        ? `${req.target.model}#${req.target.variant}`
+        : req.target.model;
+    args.push("--model", modelArg);
+  }
+  if (req.target.agent) {
+    args.push("--agent", req.target.agent);
+  }
+  args.push("--", req.prompt);
+  return args;
+}
+
 export async function runOpenCode(req: RunRequest): Promise<RunResult> {
   const binary = resolveBinary("opencode");
   if (!binary) {
@@ -193,19 +250,7 @@ export async function runOpenCode(req: RunRequest): Promise<RunResult> {
   }
 
   const timeoutMs = req.timeoutMs ?? req.target.timeoutMs ?? 180_000;
-  const args = [binary, "run", "--format", "json"];
-
-  if (req.target.model) {
-    args.push("--model", req.target.model);
-  }
-  if (req.target.variant) {
-    args.push("--variant", req.target.variant);
-  }
-  if (req.target.agent) {
-    args.push("--agent", req.target.agent);
-  }
-  args.push("--dir", req.cwd);
-  args.push("--", req.prompt);
+  const args = buildOpenCodeRunArgs(binary, req, true);
 
   const bridgeServers = (req.mcpServers ?? []).filter(
     (s) => s.portable && !s.excluded && s.name !== "agent-mesh" && s.source !== "opencode",
@@ -256,13 +301,90 @@ export async function runOpenCode(req: RunRequest): Promise<RunResult> {
   }
 
   try {
-    const res = await runSubprocess(args, {
+    let res = await runSubprocess(args, {
       cwd: req.cwd,
       timeoutMs,
       ...(envOverlay ? { env: envOverlay } : {}),
+      ...(req.onOutputChunk
+        ? {
+            onStdoutChunk: (chunk) => req.onOutputChunk?.(chunk, "stdout"),
+            onStderrChunk: (chunk) => req.onOutputChunk?.(chunk, "stderr"),
+          }
+        : {}),
     });
-    const parsed = parseOpenCodeJsonEvents(res.stdout);
-    const combinedErrors = [res.stderr.trim(), parsed.errorText ?? ""].filter(Boolean).join("\n");
+    let parsed = parseOpenCodeJsonEvents(res.stdout);
+    let combinedErrors = [res.stderr.trim(), parsed.errorText ?? ""].filter(Boolean).join("\n");
+
+    // Some OpenCode models reject specific #variant suffixes (e.g. "Variant unavailable for ...").
+    // Retry once without the variant suffix so the request falls back to the model's default effort.
+    if (
+      res.exitCode !== 0 &&
+      !res.timedOut &&
+      req.target.variant &&
+      req.target.model &&
+      /variant unavailable/i.test(combinedErrors)
+    ) {
+      const retryArgs = buildOpenCodeRunArgs(binary, req, false);
+      const remainingTimeout = Math.max(5_000, timeoutMs - res.durationMs);
+      const retryRes = await runSubprocess(retryArgs, {
+        cwd: req.cwd,
+        timeoutMs: remainingTimeout,
+        ...(envOverlay ? { env: envOverlay } : {}),
+        ...(req.onOutputChunk
+          ? {
+              onStdoutChunk: (chunk) => req.onOutputChunk?.(chunk, "stdout"),
+              onStderrChunk: (chunk) => req.onOutputChunk?.(chunk, "stderr"),
+            }
+          : {}),
+      });
+      res = {
+        ...retryRes,
+        durationMs: res.durationMs + retryRes.durationMs,
+      };
+      parsed = parseOpenCodeJsonEvents(res.stdout);
+      combinedErrors = [res.stderr.trim(), parsed.errorText ?? ""].filter(Boolean).join("\n");
+    }
+
+    // If a Google AI Ultra model uses `google/...` while OpenCode exposes another prefix
+    // (e.g. `google-ultra/...`), auto-discover the live prefix and retry once.
+    if (
+      res.exitCode !== 0 &&
+      !res.timedOut &&
+      req.target.model &&
+      /^google(?:-[a-z0-9_-]+)?\//i.test(req.target.model) &&
+      /(?:provider|model)\s+not\s+found|unknown\s+provider/i.test(combinedErrors)
+    ) {
+      const discovered = await listOpenCodeModels(8_000);
+      const resolvedModel = discovered.ok
+        ? resolveOpenCodeGoogleModel(req.target.model, discovered.models)
+        : undefined;
+      if (resolvedModel && resolvedModel !== req.target.model) {
+        const retryArgs = buildOpenCodeRunArgs(
+          binary,
+          { prompt: req.prompt, target: { ...req.target, model: resolvedModel } },
+          true,
+        );
+        const remainingTimeout = Math.max(5_000, timeoutMs - res.durationMs);
+        const retryRes = await runSubprocess(retryArgs, {
+          cwd: req.cwd,
+          timeoutMs: remainingTimeout,
+          ...(envOverlay ? { env: envOverlay } : {}),
+          ...(req.onOutputChunk
+            ? {
+                onStdoutChunk: (chunk) => req.onOutputChunk?.(chunk, "stdout"),
+                onStderrChunk: (chunk) => req.onOutputChunk?.(chunk, "stderr"),
+              }
+            : {}),
+        });
+        res = {
+          ...retryRes,
+          durationMs: res.durationMs + retryRes.durationMs,
+        };
+        parsed = parseOpenCodeJsonEvents(res.stdout);
+        combinedErrors = [res.stderr.trim(), parsed.errorText ?? ""].filter(Boolean).join("\n");
+      }
+    }
+
     const classified = classifyRunResult({
       runner: "opencode",
       timedOut: res.timedOut,

@@ -1,16 +1,21 @@
 import React from 'react';
-import { RefreshCw, Search, Server, Sparkles } from 'lucide-react';
+import { Check, Copy, Search, X } from 'lucide-react';
 import type { ContextSnapshot, InheritanceConfig, ProfilesConfig } from '../api/types';
+import { cx } from '../shared/lib/cn';
 import {
   Button,
   Checkbox,
   EmptyState,
   FormField,
-  Panel,
+  IconButton,
+  Section,
   StateBand,
   StatusText,
-  ViewHeader,
 } from '../shared/ui/ui';
+
+function formatDisplayPath(fullPath: string): string {
+  return fullPath.replace(/^\/(?:Users|home)\/[^/]+/, '~');
+}
 
 export function ContextView({
   config,
@@ -28,6 +33,8 @@ export function ContextView({
   onUpdateConfig: (updater: (prev: ProfilesConfig) => ProfilesConfig) => void;
 }) {
   const [skillFilter, setSkillFilter] = React.useState('');
+  const [expandedSkills, setExpandedSkills] = React.useState<Record<string, boolean>>({});
+  const [copiedKey, setCopiedKey] = React.useState<string | null>(null);
   const inheritance = config.inheritance;
 
   const updateInheritance = (updater: (prev: InheritanceConfig) => InheritanceConfig) => {
@@ -48,31 +55,42 @@ export function ContextView({
     );
   }, [context.skills, skillFilter]);
 
+  const copyPath = async (key: string, value: string) => {
+    try {
+      await navigator.clipboard.writeText(value);
+      setCopiedKey(key);
+      setTimeout(() => setCopiedKey((curr) => (curr === key ? null : curr)), 1500);
+    } catch {
+      // Clipboard unavailable.
+    }
+  };
+
+  const toggleExpand = (key: string) => {
+    setExpandedSkills((prev) => ({ ...prev, [key]: !prev[key] }));
+  };
+
   return (
     <div className="view">
-      <ViewHeader
-        title="Context Inheritance"
-        copy="Inherit host skills, workspace rules, and portable MCP servers across delegated CLI runners."
-      >
-        <Button primary icon={RefreshCw} loading={syncing} onClick={onSync}>
-          Sync skills across CLIs
-        </Button>
-      </ViewHeader>
-
       {syncNotice ? <StateBand tone="good">{syncNotice}</StateBand> : null}
 
-      <Panel
-        title="Inheritance policy"
+      <Section
+        title="Inheritance"
+        padded
         actions={
-          <Checkbox
-            checked={inheritance.enabled}
-            onCheckedChange={(checked) => updateInheritance((c) => ({ ...c, enabled: checked }))}
-          >
-            Enable host context inheritance
-          </Checkbox>
+          <>
+            <Checkbox
+              checked={inheritance.enabled}
+              onCheckedChange={(checked) => updateInheritance((c) => ({ ...c, enabled: checked }))}
+            >
+              Enabled
+            </Checkbox>
+            <Button primary loading={syncing} onClick={onSync}>
+              Sync skills
+            </Button>
+          </>
         }
       >
-        <div className="flex flex-wrap gap-x-6 gap-y-2">
+        <div className="flex flex-wrap gap-x-6 gap-y-1">
           <Checkbox
             checked={inheritance.inlineMatchedSkills}
             disabled={!inheritance.enabled}
@@ -80,7 +98,7 @@ export function ContextView({
               updateInheritance((c) => ({ ...c, inlineMatchedSkills: checked }))
             }
           >
-            Auto-inline UI & requested skills
+            Inline matched skills
           </Checkbox>
           <Checkbox
             checked={inheritance.includeSkillsIndex}
@@ -89,7 +107,7 @@ export function ContextView({
               updateInheritance((c) => ({ ...c, includeSkillsIndex: checked }))
             }
           >
-            Inject compact skills index
+            Skills index
           </Checkbox>
           <Checkbox
             checked={inheritance.includeProjectRules}
@@ -98,7 +116,7 @@ export function ContextView({
               updateInheritance((c) => ({ ...c, includeProjectRules: checked }))
             }
           >
-            Include project rules (AGENTS.md / CLAUDE.md)
+            Project rules
           </Checkbox>
           <Checkbox
             checked={inheritance.bridgeMcpToRunners}
@@ -107,15 +125,15 @@ export function ContextView({
               updateInheritance((c) => ({ ...c, bridgeMcpToRunners: checked }))
             }
           >
-            Bridge portable MCP servers to worker CLIs
+            Bridge MCP servers
           </Checkbox>
         </div>
 
-        <div className="fields-grid-2 pt-2">
+        <div className="fields-grid-2 pt-3 surface-divider">
           <FormField
             id="exclude-mcp"
             label="Excluded MCP servers"
-            hintTooltip="Comma-separated server names to never bridge. agent-mesh is always excluded to prevent recursion."
+            hintTooltip="Comma-separated server names to skip. agent-mesh is always excluded."
           >
             <input
               id="exclude-mcp"
@@ -140,13 +158,13 @@ export function ContextView({
           <FormField
             id="extra-skill-dirs"
             label="Extra skill directories"
-            hintTooltip="Additional comma-separated directories containing <skill>/SKILL.md folders."
+            hintTooltip="Comma-separated folders containing <skill>/SKILL.md."
           >
             <input
               id="extra-skill-dirs"
               type="text"
               className="mono"
-              placeholder="/path/to/custom/skills"
+              placeholder="/path/to/skills"
               value={inheritance.extraSkillDirs.join(', ')}
               onChange={(e) => {
                 const dirs = e.target.value
@@ -158,69 +176,93 @@ export function ContextView({
             />
           </FormField>
         </div>
-      </Panel>
+      </Section>
 
-      <Panel
-        title={`Skills (${context.skills.length})`}
-        subtitle="Discovered across workspace, Antigravity plugins, ~/.agents/skills, Codex, Claude, and OpenCode."
+      <Section
+        title="Skills"
+        meta={skillFilter.trim() ? `${filteredSkills.length} / ${context.skills.length}` : context.skills.length}
         actions={
-          <div
-            className="command"
-            style={{ width: '240px', height: '32px', gridTemplateColumns: '16px minmax(0, 1fr)' }}
-          >
-            <Search size={14} className="muted" aria-hidden="true" />
+          <div className="search-field">
+            <Search size={14} aria-hidden="true" />
             <input
               type="search"
+              aria-label="Filter skills"
               value={skillFilter}
               placeholder="Filter skills..."
               onChange={(e) => setSkillFilter(e.target.value)}
             />
+            {skillFilter ? (
+              <button
+                type="button"
+                className="search-field-clear"
+                aria-label="Clear filter"
+                onClick={() => setSkillFilter('')}
+              >
+                <X size={13} aria-hidden="true" />
+              </button>
+            ) : null}
           </div>
         }
       >
         {filteredSkills.length === 0 ? (
-          <EmptyState icon={Sparkles} title="No matching skills">
-            Add skills under ~/.agents/skills or click Sync skills across CLIs.
+          <EmptyState title="No skills found">
+            Add skills under ~/.agents/skills or run Sync skills.
           </EmptyState>
         ) : (
-          <div className="table-wrap">
-            <table className="data-table">
-              <thead>
-                <tr>
-                  <th>Skill</th>
-                  <th>Source</th>
-                  <th>Description</th>
-                  <th>Location</th>
-                </tr>
-              </thead>
-              <tbody>
-                {filteredSkills.map((skill) => (
-                  <tr key={`${skill.source}:${skill.name}`}>
-                    <td data-label="Skill" className="mono" style={{ fontWeight: 600 }}>
-                      {skill.name}
-                    </td>
-                    <td data-label="Source">
+          <div className="skill-list">
+            {filteredSkills.map((skill) => {
+              const key = `${skill.source}:${skill.name}`;
+              const expanded = Boolean(expandedSkills[key]);
+              const isLong = skill.description.length > 160;
+              return (
+                <div key={key} className="skill-row">
+                  <div className="skill-main">
+                    <div className="skill-header">
+                      <span className="skill-name">{skill.name}</span>
                       <span className="tag">{skill.source}</span>
-                    </td>
-                    <td data-label="Description">{skill.description || '—'}</td>
-                    <td data-label="Location" className="mono muted wrap">
-                      {skill.path}
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
+                    </div>
+
+                    {skill.description ? (
+                      <p className={cx('skill-desc', isLong && !expanded && 'is-clamped')}>
+                        {skill.description}
+                      </p>
+                    ) : null}
+
+                    <div className="skill-footer">
+                      <span className="skill-path" title={skill.path}>
+                        {formatDisplayPath(skill.path)}
+                      </span>
+                      {isLong ? (
+                        <button
+                          type="button"
+                          className="skill-toggle"
+                          aria-expanded={expanded}
+                          onClick={() => toggleExpand(key)}
+                        >
+                          {expanded ? 'Less' : 'More'}
+                        </button>
+                      ) : null}
+                    </div>
+                  </div>
+
+                  <IconButton
+                    ghost
+                    icon={copiedKey === key ? Check : Copy}
+                    aria-label={`Copy path for ${skill.name}`}
+                    title="Copy path"
+                    onClick={() => copyPath(key, skill.path)}
+                  />
+                </div>
+              );
+            })}
           </div>
         )}
-      </Panel>
+      </Section>
 
-      <Panel
-        title={`MCP Servers (${context.mcpServers.length})`}
-        subtitle="Secrets (env vars and headers) are redacted from previews and only forwarded to local child processes when bridged."
-      >
+      <Section title="MCP servers" meta={context.mcpServers.length}>
         {context.mcpServers.length === 0 ? (
-          <EmptyState icon={Server} title="No host MCP servers discovered">
-            Configure MCP servers in Antigravity, OpenCode, Codex, or workspace .mcp.json.
+          <EmptyState title="No MCP servers found">
+            Configure servers in Antigravity, OpenCode, Codex, or .mcp.json.
           </EmptyState>
         ) : (
           <div className="table-wrap">
@@ -230,27 +272,24 @@ export function ContextView({
                   <th>Server</th>
                   <th>Source</th>
                   <th>Transport</th>
-                  <th>Portability</th>
-                  <th>Endpoint / Note</th>
+                  <th>Status</th>
+                  <th>Endpoint</th>
                 </tr>
               </thead>
               <tbody>
                 {context.mcpServers.map((srv) => (
                   <tr key={`${srv.source}:${srv.name}`}>
                     <td
-                      data-label="Server"
-                      className="mono"
-                      style={{ fontWeight: 600, whiteSpace: 'nowrap' }}
+                      className="mono col-nowrap"
+                      style={{ color: 'var(--fg-strong)', fontWeight: 500 }}
                     >
                       {srv.name}
                     </td>
-                    <td data-label="Source">
+                    <td className="col-nowrap">
                       <span className="tag">{srv.source}</span>
                     </td>
-                    <td data-label="Transport" className="mono">
-                      {srv.transport}
-                    </td>
-                    <td data-label="Portability">
+                    <td className="mono col-nowrap">{srv.transport}</td>
+                    <td className="col-nowrap">
                       {srv.excluded ? (
                         <StatusText tone="muted">Excluded</StatusText>
                       ) : srv.portable ? (
@@ -259,10 +298,14 @@ export function ContextView({
                         <StatusText tone="warn">Host-only</StatusText>
                       )}
                     </td>
-                    <td data-label="Endpoint">
+                    <td className="col-expand">
                       <div className="grid gap-0.5">
                         <span className="mono wrap">{srv.endpointLabel || '—'}</span>
-                        {srv.note ? <span className="muted">{srv.note}</span> : null}
+                        {srv.note ? (
+                          <span className="muted" style={{ fontSize: 'var(--text-xs)' }}>
+                            {srv.note}
+                          </span>
+                        ) : null}
                       </div>
                     </td>
                   </tr>
@@ -271,7 +314,7 @@ export function ContextView({
             </table>
           </div>
         )}
-      </Panel>
+      </Section>
     </div>
   );
 }

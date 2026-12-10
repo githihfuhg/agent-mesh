@@ -121,11 +121,25 @@ export interface RouterConfig {
 
 export interface ProfilesConfig {
   version: 1;
+  activePreset?: string;
   defaultTimeoutMs: number;
   roles: Record<string, RoleConfig>;
   router: RouterConfig;
   inheritance: InheritanceConfig;
   worktree: WorktreePolicyConfig;
+}
+
+export interface PresetSummary {
+  id: string;
+  name: string;
+  description: string;
+  source: 'builtin' | 'user';
+  path: string;
+  active: boolean;
+  judgeModel?: string;
+  roleHeads: Record<string, string>;
+  scoreHeads: Record<ScoreLevel, string>;
+  uiTarget?: string;
 }
 
 export interface QuotaEntry {
@@ -161,6 +175,15 @@ export interface JudgeSummary {
   matchedRoute?: 'ui' | 'score';
 }
 
+export interface RunUsage {
+  inputTokens?: number;
+  outputTokens?: number;
+  reasoningTokens?: number;
+  cacheReadTokens?: number;
+  totalTokens?: number;
+  costUsd?: number;
+}
+
 export interface LedgerRow {
   ts: string;
   op: 'research' | 'delegate';
@@ -168,6 +191,7 @@ export interface LedgerRow {
   runner: RunnerKind;
   model?: string;
   variant?: string;
+  task?: string;
   fallbackUsed: boolean;
   durationMs: number;
   ok: boolean;
@@ -175,6 +199,7 @@ export interface LedgerRow {
   errorKind?: string;
   judge?: JudgeSummary;
   cwd: string;
+  usage?: RunUsage;
 }
 
 export interface RoleLedgerStats {
@@ -182,6 +207,19 @@ export interface RoleLedgerStats {
   ok: number;
   fallbacks: number;
   avgDurationMs: number;
+  inputTokens: number;
+  outputTokens: number;
+  totalTokens: number;
+  costUsd: number;
+}
+
+export interface RunnerLedgerStats {
+  runs: number;
+  ok: number;
+  inputTokens: number;
+  outputTokens: number;
+  totalTokens: number;
+  costUsd: number;
 }
 
 export interface LedgerSummary {
@@ -193,20 +231,104 @@ export interface LedgerSummary {
   fallbackCount: number;
   totalInputTokens: number;
   totalOutputTokens: number;
+  totalReasoningTokens: number;
+  totalCacheReadTokens: number;
+  totalTokens: number;
   totalCostUsd: number;
   byRole: Record<string, RoleLedgerStats>;
+  byRunner: Record<string, RunnerLedgerStats>;
   recent: LedgerRow[];
+}
+
+export interface HarnessQuotaBucket {
+  id: string;
+  group: string;
+  label: string;
+  window: '5h' | 'weekly' | 'monthly' | 'custom';
+  remainingPct: number;
+  usedPct: number;
+  resetAt?: string;
+}
+
+export interface HarnessQuotaSnapshot {
+  runner: RunnerKind;
+  status: 'ok' | 'unavailable' | 'not_installed' | 'error';
+  detail: string;
+  plan?: string;
+  fetchedAt: string;
+  buckets: HarnessQuotaBucket[];
+  usageWindow?: {
+    label: string;
+    inputTokens: number;
+    outputTokens: number;
+    reasoningTokens: number;
+    cacheReadTokens: number;
+    totalTokens: number;
+    sessions?: number;
+    prompts?: number;
+    costUsd?: number;
+  };
+}
+
+export interface HarnessUsageResponse {
+  harnesses: HarnessQuotaSnapshot[];
+  cached: boolean;
+}
+
+export interface LiveRunRecord {
+  id: string;
+  status: 'running' | 'ok' | 'failed';
+  op: 'research' | 'delegate';
+  role: string;
+  runner: RunnerKind;
+  model?: string;
+  variant?: string;
+  task: string;
+  cwd: string;
+  startedAt: string;
+  updatedAt: string;
+  finishedAt?: string;
+  durationMs?: number;
+  attempt: number;
+  fallbackUsed: boolean;
+  judge?: JudgeSummary;
+  usage?: RunUsage;
+  worktreeBranch?: string;
+  changedFiles?: string[];
+  error?: string;
+  errorKind?: string;
+  logTail: string;
+  resultPreview?: string;
 }
 
 export interface StateResponse {
   profilesSource: string;
   userProfilesPath: string;
   config: ProfilesConfig;
+  presets: PresetSummary[];
   quotaState: Record<string, QuotaEntry>;
   ledgerSummary: LedgerSummary;
   providers: ProviderStatus[];
   context: ContextSnapshot;
   worktrees: ManagedWorktreeEntry[];
+}
+
+export interface PresetApplyResponse {
+  ok: boolean;
+  activePreset: string;
+  savedTo: string;
+  preset: PresetSummary;
+  presets: PresetSummary[];
+  config: ProfilesConfig;
+}
+
+export interface PresetDeleteResponse {
+  ok: boolean;
+  deleted: string;
+  resetToBuiltin: boolean;
+  activePreset: string | null;
+  presets: PresetSummary[];
+  config: ProfilesConfig;
 }
 
 export interface RouterTestResponse {

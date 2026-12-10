@@ -8,7 +8,7 @@ export function parseAgyModelsOutput(stdout: string): string[] {
   const cleaned = stdout.replace(ANSI_RE, "");
   const models: string[] = [];
 
-  for (const rawLine of cleaned.split(/\r?\n/)) {
+  for (const rawLine of cleaned.split(/[\r\n]+/)) {
     const line = rawLine.trim();
     if (!line || /^[-=|+]+$/.test(line)) continue;
     if (/^(available models|models|id|name|alias|model)\b/i.test(line)) continue;
@@ -65,14 +65,46 @@ export function parseAgyJsonOutput(stdout: string): {
         : typeof rawUsage?.outputTokens === "number"
           ? rawUsage.outputTokens
           : undefined;
+    const reasoningTokens =
+      typeof rawUsage?.thinking_tokens === "number"
+        ? rawUsage.thinking_tokens
+        : typeof rawUsage?.reasoning_tokens === "number"
+          ? rawUsage.reasoning_tokens
+          : undefined;
+    const cacheReadTokens =
+      typeof rawUsage?.cache_read_tokens === "number"
+        ? rawUsage.cache_read_tokens
+        : typeof rawUsage?.cacheReadTokens === "number"
+          ? rawUsage.cacheReadTokens
+          : undefined;
+    const totalTokensRaw =
+      typeof rawUsage?.total_tokens === "number"
+        ? rawUsage.total_tokens
+        : typeof rawUsage?.totalTokens === "number"
+          ? rawUsage.totalTokens
+          : undefined;
     const costUsd =
       typeof parsed.total_cost_usd === "number" ? parsed.total_cost_usd : undefined;
 
+    const computedTotal =
+      totalTokensRaw ??
+      (inputTokens !== undefined || outputTokens !== undefined
+        ? (inputTokens ?? 0) + (outputTokens ?? 0) + (reasoningTokens ?? 0) + (cacheReadTokens ?? 0)
+        : undefined);
+
     const usage: RunUsage | undefined =
-      inputTokens !== undefined || outputTokens !== undefined || costUsd !== undefined
+      inputTokens !== undefined ||
+      outputTokens !== undefined ||
+      reasoningTokens !== undefined ||
+      cacheReadTokens !== undefined ||
+      computedTotal !== undefined ||
+      costUsd !== undefined
         ? {
             ...(inputTokens !== undefined ? { inputTokens } : {}),
             ...(outputTokens !== undefined ? { outputTokens } : {}),
+            ...(reasoningTokens !== undefined && reasoningTokens > 0 ? { reasoningTokens } : {}),
+            ...(cacheReadTokens !== undefined && cacheReadTokens > 0 ? { cacheReadTokens } : {}),
+            ...(computedTotal !== undefined && computedTotal > 0 ? { totalTokens: computedTotal } : {}),
             ...(costUsd !== undefined ? { costUsd } : {}),
           }
         : undefined;
@@ -134,7 +166,16 @@ export async function runAntigravity(req: RunRequest): Promise<RunResult> {
   }
 
   try {
-    const res = await runSubprocess(args, { cwd: req.cwd, timeoutMs });
+    const res = await runSubprocess(args, {
+      cwd: req.cwd,
+      timeoutMs,
+      ...(req.onOutputChunk
+        ? {
+            onStdoutChunk: (chunk) => req.onOutputChunk?.(chunk, "stdout"),
+            onStderrChunk: (chunk) => req.onOutputChunk?.(chunk, "stderr"),
+          }
+        : {}),
+    });
     const parsed = parseAgyJsonOutput(res.stdout);
     const stderr = res.stderr.trim();
     const classified = classifyRunResult({

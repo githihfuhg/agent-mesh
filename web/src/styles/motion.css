@@ -6,41 +6,8 @@
   to { opacity: 0; }
 }
 
-@keyframes rise-in {
-  from {
-    opacity: 0;
-    translate: 0 8px;
-  }
-}
-
-@keyframes sink-out {
-  to {
-    opacity: 0;
-    translate: 0 8px;
-  }
-}
-
-@keyframes drop-in {
-  from {
-    opacity: 0;
-    translate: 0 -6px;
-  }
-}
-
-@keyframes pop-in {
-  from {
-    opacity: 0;
-    scale: .94;
-  }
-}
-
 @keyframes spin {
   to { transform: rotate(360deg); }
-}
-
-@keyframes progress-slide {
-  from { translate: -100% 0; }
-  to { translate: 400% 0; }
 }
 
 .spin {

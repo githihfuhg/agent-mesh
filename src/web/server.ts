@@ -1,4 +1,5 @@
 import { existsSync, readFileSync, statSync } from "node:fs";
+import { homedir } from "node:os";
 import { dirname, extname, join, resolve, sep } from "node:path";
 import {
   loadProfiles,
@@ -9,12 +10,16 @@ import {
 } from "../config.ts";
 import { captureContextSnapshot, syncSkillsAcrossClients } from "../context.ts";
 import { readLedger, summarizeLedger } from "../ledger.ts";
+import { syncOpenCodeNativeSetup } from "../opencode-sync.ts";
 import { ledgerPath, profilesPath, quotaStatePath } from "../paths.ts";
+import { applyPreset, deleteUserPreset, listPresets, saveUserPreset } from "../presets.ts";
 import { discoverProviders } from "../providers.ts";
 import { clearAllCooldowns, clearCooldown, loadQuotaState } from "../quota.ts";
 import { classifyTask } from "../router.ts";
 import { defaultRunTarget, type RunTargetFn } from "../runners/index.ts";
-import type { ProfilesConfig } from "../types.ts";
+import { listLiveRuns, readRunLog } from "../runs.ts";
+import type { HarnessQuotaSnapshot, ProfilesConfig } from "../types.ts";
+import { collectHarnessQuotas } from "../usage.ts";
 import { listManagedWorktrees, pruneManagedWorktrees } from "../worktree.ts";
 
 export interface WebUiServerOptions {
@@ -24,6 +29,7 @@ export interface WebUiServerOptions {
   profilesPath?: string;
   quotaPath?: string;
   ledgerPath?: string;
+  userPresetsDir?: string;
   homeDir?: string;
   runTargetFn?: RunTargetFn;
 }
@@ -97,9 +103,28 @@ export async function startWebUiServer(opts?: WebUiServerOptions): Promise<WebUi
   const customQuotaPath = opts?.quotaPath ?? quotaStatePath();
   const customLedgerPath = opts?.ledgerPath ?? ledgerPath();
 
+  let usageCache: { at: number; harnesses: HarnessQuotaSnapshot[] } | null = null;
+  const USAGE_CACHE_TTL_MS = 60_000;
+
+  async function getHarnessQuotas(forceRefresh: boolean): Promise<{
+    harnesses: HarnessQuotaSnapshot[];
+    cached: boolean;
+  }> {
+    const now = Date.now();
+    if (!forceRefresh && usageCache && now - usageCache.at < USAGE_CACHE_TTL_MS) {
+      return { harnesses: usageCache.harnesses, cached: true };
+    }
+    const harnesses = await collectHarnessQuotas({
+      ...(opts?.homeDir ? { homeDir: opts.homeDir } : {}),
+    });
+    usageCache = { at: Date.now(), harnesses };
+    return { harnesses, cached: false };
+  }
+
   const server = Bun.serve({
     hostname,
     port,
+    idleTimeout: 60,
     async fetch(req) {
       const url = new URL(req.url);
 
@@ -126,11 +151,17 @@ export async function startWebUiServer(opts?: WebUiServerOptions): Promise<WebUi
             inheritance,
           });
           const worktrees = listManagedWorktrees();
+          const presets = listPresets({
+            profilesPath: customProfilesPath,
+            userDir: opts?.userPresetsDir,
+            activePreset: hydrated.activePreset,
+          });
 
           return jsonResponse({
             profilesSource: source,
             userProfilesPath: customProfilesPath ?? profilesPath(),
             config: hydrated,
+            presets,
             quotaState,
             ledgerSummary,
             providers,
@@ -143,6 +174,38 @@ export async function startWebUiServer(opts?: WebUiServerOptions): Promise<WebUi
             500,
           );
         }
+      }
+
+      if (req.method === "GET" && url.pathname === "/api/usage") {
+        try {
+          const refresh = url.searchParams.get("refresh") === "1";
+          const { harnesses, cached } = await getHarnessQuotas(refresh);
+          return jsonResponse({ harnesses, cached });
+        } catch (error) {
+          return jsonResponse(
+            { error: error instanceof Error ? error.message : String(error) },
+            500,
+          );
+        }
+      }
+
+      if (req.method === "GET" && url.pathname === "/api/runs/live") {
+        try {
+          return jsonResponse({ runs: listLiveRuns() });
+        } catch (error) {
+          return jsonResponse(
+            { error: error instanceof Error ? error.message : String(error) },
+            500,
+          );
+        }
+      }
+
+      if (req.method === "GET" && url.pathname === "/api/runs/log") {
+        const id = url.searchParams.get("id")?.trim();
+        if (!id) return jsonResponse({ error: "Missing id query parameter" }, 400);
+        const log = readRunLog(id);
+        if (log === null) return jsonResponse({ error: "Run log not found" }, 404);
+        return jsonResponse({ id, log });
       }
 
       if (req.method === "POST" && url.pathname === "/api/providers/rescan") {
@@ -160,11 +223,108 @@ export async function startWebUiServer(opts?: WebUiServerOptions): Promise<WebUi
         }
       }
 
+      if (req.method === "POST" && url.pathname === "/api/presets/apply") {
+        try {
+          const body = (await req.json()) as { preset?: string };
+          if (!body.preset?.trim()) {
+            return jsonResponse({ error: "Missing preset id" }, 400);
+          }
+          const applied = applyPreset(body.preset.trim(), {
+            profilesPath: customProfilesPath,
+            userDir: opts?.userPresetsDir,
+          });
+          return jsonResponse({
+            ok: true,
+            activePreset: applied.preset.id,
+            savedTo: applied.savedTo,
+            preset: applied.preset,
+            presets: applied.presets,
+            config: applied.config,
+          });
+        } catch (error) {
+          return jsonResponse(
+            { error: error instanceof Error ? error.message : String(error) },
+            400,
+          );
+        }
+      }
+
+      if (req.method === "POST" && url.pathname === "/api/presets/save") {
+        try {
+          const body = (await req.json()) as {
+            id?: string;
+            name?: string;
+            description?: string;
+            config?: ProfilesConfig;
+          };
+          if (!body.id?.trim()) {
+            return jsonResponse({ error: "Missing preset id" }, 400);
+          }
+          const saved = saveUserPreset(
+            body.id.trim(),
+            { name: body.name, description: body.description, config: body.config },
+            {
+              profilesPath: customProfilesPath,
+              userDir: opts?.userPresetsDir,
+            },
+          );
+          return jsonResponse({
+            ok: true,
+            activePreset: saved.preset.id,
+            savedTo: saved.savedTo,
+            preset: saved.preset,
+            presets: saved.presets,
+            config: saved.config,
+          });
+        } catch (error) {
+          return jsonResponse(
+            { error: error instanceof Error ? error.message : String(error) },
+            400,
+          );
+        }
+      }
+
+      if (req.method === "POST" && url.pathname === "/api/presets/delete") {
+        try {
+          const body = (await req.json()) as { id?: string };
+          if (!body.id?.trim()) {
+            return jsonResponse({ error: "Missing preset id" }, 400);
+          }
+          const deleted = deleteUserPreset(body.id.trim(), {
+            profilesPath: customProfilesPath,
+            userDir: opts?.userPresetsDir,
+          });
+          return jsonResponse({
+            ok: true,
+            deleted: deleted.deleted,
+            resetToBuiltin: deleted.resetToBuiltin,
+            activePreset: deleted.config.activePreset ?? null,
+            presets: deleted.presets,
+            config: deleted.config,
+          });
+        } catch (error) {
+          return jsonResponse(
+            { error: error instanceof Error ? error.message : String(error) },
+            400,
+          );
+        }
+      }
+
       if (req.method === "PUT" && url.pathname === "/api/config") {
         try {
           const body = (await req.json()) as ProfilesConfig;
           const savedTo = saveProfiles(body, customProfilesPath);
           const { config } = loadProfiles(savedTo);
+          if (!customProfilesPath && existsSync(join(opts?.homeDir ?? homedir(), ".config", "opencode"))) {
+            try {
+              syncOpenCodeNativeSetup(config, {
+                homeDir: opts?.homeDir,
+                mergeConfig: false,
+              });
+            } catch {
+              // Non-fatal OpenCode native subagent sync error.
+            }
+          }
           return jsonResponse({
             ok: true,
             savedTo,

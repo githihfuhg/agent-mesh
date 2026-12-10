@@ -1,0 +1,272 @@
+{
+  "id": "opencode-ultra",
+  "name": "OpenCode + Google AI Ultra + Go",
+  "description": "Native OpenCode CLI & Desktop setup powered by Google AI Ultra (Gemini 4 Neon/Hydrogen) + OpenCode Go ZDR (DeepSeek V4.1 Flash, GLM-5.3, Kimi K3.1 Pro). Compiles all roles & tiers to native OpenCode subagents (@mesh-*) with Codex GPT-6.2 Sol strictly read-only as fallback reviewer.",
+  "config": {
+    "version": 1,
+    "defaultTimeoutMs": 180000,
+    "roles": {
+      "research": {
+        "description": "Fast read-only codebase research, dependency tracing, and concise factual summaries.",
+        "readOnly": true,
+        "maxConcurrency": 4,
+        "chain": [
+          {
+            "runner": "opencode",
+            "agent": "mesh-research",
+            "model": "opencode-go/deepseek-v4.1-flash",
+            "variant": "high"
+          },
+          {
+            "runner": "opencode",
+            "agent": "mesh-research",
+            "model": "google/gemini-4-hydrogen",
+            "variant": "high"
+          },
+          {
+            "runner": "opencode",
+            "agent": "mesh-research",
+            "model": "opencode-go/step-5",
+            "variant": "medium"
+          }
+        ]
+      },
+      "coder_routine": {
+        "description": "Implementation tasks, ports, refactors, and tests against a written specification.",
+        "readOnly": false,
+        "maxConcurrency": 3,
+        "chain": [
+          {
+            "runner": "opencode",
+            "agent": "mesh-coder-s3",
+            "model": "google/gemini-4-neon",
+            "variant": "medium"
+          },
+          {
+            "runner": "opencode",
+            "agent": "mesh-coder-s2",
+            "model": "google/gemini-4-hydrogen",
+            "variant": "high"
+          },
+          {
+            "runner": "opencode",
+            "agent": "mesh-coder",
+            "model": "opencode-go/glm-5.3",
+            "variant": "high"
+          }
+        ]
+      },
+      "ui_design": {
+        "description": "UI layout, design systems, CSS/Tailwind styling, typography, and frontend visual components.",
+        "readOnly": false,
+        "maxConcurrency": 3,
+        "chain": [
+          {
+            "runner": "opencode",
+            "agent": "mesh-ui",
+            "model": "google/gemini-4-neon",
+            "variant": "high"
+          },
+          {
+            "runner": "opencode",
+            "agent": "mesh-ui",
+            "model": "google/gemini-4-hydrogen",
+            "variant": "high"
+          },
+          {
+            "runner": "opencode",
+            "agent": "mesh-ui",
+            "model": "opencode-go/glm-5.3",
+            "variant": "high"
+          }
+        ]
+      },
+      "checker": {
+        "description": "Independent read-only code review, test verification, race/security audit. Never downgraded.",
+        "readOnly": true,
+        "neverDowngrade": true,
+        "maxConcurrency": 2,
+        "chain": [
+          {
+            "runner": "opencode",
+            "agent": "mesh-checker",
+            "model": "google/gemini-4-neon",
+            "variant": "high"
+          },
+          {
+            "runner": "codex",
+            "model": "gpt-6.2-sol",
+            "variant": "max"
+          },
+          {
+            "runner": "opencode",
+            "agent": "mesh-checker",
+            "model": "opencode-go/kimi-k3.1-pro",
+            "variant": "high"
+          }
+        ]
+      }
+    },
+    "router": {
+      "enabled": true,
+      "judge": {
+        "runner": "opencode",
+        "agent": "mesh-research",
+        "model": "opencode-go/deepseek-v4.1-flash",
+        "variant": "high",
+        "timeoutMs": 25000
+      },
+      "minDowngradeConfidence": 0.7,
+      "minCodingScore": 2,
+      "minCheckerScore": 4,
+      "riskEscalationThreshold": 0.7,
+      "scoreMap": {
+        "1": {
+          "label": "Trivial / Lookup",
+          "description": "Read-only search, summarize a file, rename a symbol, single small lookup.",
+          "target": {
+            "runner": "opencode",
+            "agent": "mesh-research",
+            "model": "opencode-go/deepseek-v4.1-flash",
+            "variant": "high"
+          },
+          "fallback": [
+            {
+              "runner": "opencode",
+              "agent": "mesh-research",
+              "model": "google/gemini-4-hydrogen",
+              "variant": "medium"
+            },
+            {
+              "runner": "opencode",
+              "agent": "mesh-research",
+              "model": "opencode-go/step-5",
+              "variant": "low"
+            }
+          ]
+        },
+        "2": {
+          "label": "Simple Edit / Tests",
+          "description": "Small isolated bugfix, add unit tests, straightforward edit in 1-2 files.",
+          "target": {
+            "runner": "opencode",
+            "agent": "mesh-coder-s2",
+            "model": "google/gemini-4-hydrogen",
+            "variant": "high"
+          },
+          "fallback": [
+            {
+              "runner": "opencode",
+              "agent": "mesh-coder-s2",
+              "model": "opencode-go/glm-5.3",
+              "variant": "high"
+            },
+            {
+              "runner": "opencode",
+              "agent": "mesh-coder-s3",
+              "model": "google/gemini-4-neon",
+              "variant": "medium"
+            }
+          ]
+        },
+        "3": {
+          "label": "Routine Engineering",
+          "description": "Well-specified feature or refactor across a few files with clear acceptance criteria.",
+          "target": {
+            "runner": "opencode",
+            "agent": "mesh-coder-s3",
+            "model": "google/gemini-4-neon",
+            "variant": "medium"
+          },
+          "fallback": [
+            {
+              "runner": "opencode",
+              "agent": "mesh-coder-s2",
+              "model": "google/gemini-4-hydrogen",
+              "variant": "high"
+            },
+            {
+              "runner": "opencode",
+              "agent": "mesh-coder",
+              "model": "opencode-go/glm-5.3",
+              "variant": "high"
+            }
+          ]
+        },
+        "4": {
+          "label": "Complex Logic / Multi-File",
+          "description": "Cross-module changes, non-trivial debugging, careful spec or quality review.",
+          "target": {
+            "runner": "opencode",
+            "agent": "mesh-coder-s4",
+            "model": "google/gemini-4-neon",
+            "variant": "high"
+          },
+          "fallback": [
+            {
+              "runner": "opencode",
+              "agent": "mesh-coder-s4",
+              "model": "opencode-go/kimi-k3.1-pro",
+              "variant": "high"
+            },
+            {
+              "runner": "opencode",
+              "agent": "mesh-coder",
+              "model": "opencode-go/step-5",
+              "variant": "high"
+            }
+          ]
+        },
+        "5": {
+          "label": "Architecture / Security / Critical",
+          "description": "Undecided design, race conditions, security audit, irreversible data/migrations.",
+          "target": {
+            "runner": "opencode",
+            "agent": "mesh-coder-s5",
+            "model": "google/gemini-4-neon",
+            "variant": "max"
+          },
+          "fallback": [
+            {
+              "runner": "opencode",
+              "agent": "mesh-coder-s4",
+              "model": "google/gemini-4-neon",
+              "variant": "high"
+            },
+            {
+              "runner": "opencode",
+              "agent": "mesh-coder-s5",
+              "model": "opencode-go/kimi-k3.1-pro",
+              "variant": "high"
+            }
+          ]
+        }
+      },
+      "uiRoute": {
+        "enabled": true,
+        "label": "UI / Design",
+        "description": "Visual design, frontend layout, CSS/Tailwind styling, typography, animations, design systems, and UI components.",
+        "target": {
+          "runner": "opencode",
+          "agent": "mesh-ui",
+          "model": "google/gemini-4-neon",
+          "variant": "high"
+        },
+        "fallback": [
+          {
+            "runner": "opencode",
+            "agent": "mesh-ui",
+            "model": "google/gemini-4-hydrogen",
+            "variant": "high"
+          },
+          {
+            "runner": "opencode",
+            "agent": "mesh-ui",
+            "model": "opencode-go/glm-5.3",
+            "variant": "high"
+          }
+        ]
+      }
+    }
+  }
+}

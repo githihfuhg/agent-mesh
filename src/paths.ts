@@ -14,8 +14,20 @@ export function quotaStatePath(): string {
   return join(meshHome(), "state", "quota.json");
 }
 
+export function hookJudgeCachePath(): string {
+  return join(meshHome(), "state", "hook-judge-cache.json");
+}
+
+export function activeRunsPath(): string {
+  return join(meshHome(), "state", "active-runs.json");
+}
+
 export function ledgerPath(): string {
   return join(meshHome(), "logs", "ledger.jsonl");
+}
+
+export function runLogsDir(): string {
+  return join(meshHome(), "logs", "runs");
 }
 
 export function worktreesDir(): string {
@@ -32,4 +44,12 @@ export function repoRoot(): string {
 
 export function exampleProfilesPath(): string {
   return join(repoRoot(), "config", "profiles.example.json");
+}
+
+export function builtinPresetsDir(): string {
+  return join(repoRoot(), "config", "presets");
+}
+
+export function userPresetsDir(): string {
+  return join(meshHome(), "presets");
 }

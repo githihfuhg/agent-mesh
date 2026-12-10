@@ -1,6 +1,77 @@
 import { resolveBinary } from "../providers.ts";
-import type { RunRequest, RunResult } from "../types.ts";
+import type { RunRequest, RunResult, RunUsage } from "../types.ts";
 import { classifyRunResult, runSubprocess } from "./shared.ts";
+
+export function parseCodexJsonOutput(stdout: string): {
+  text: string;
+  usage?: RunUsage;
+} {
+  const trimmed = stdout.trim();
+  if (!trimmed) return { text: "" };
+
+  const messages: string[] = [];
+  let inputTokens = 0;
+  let outputTokens = 0;
+  let cacheReadTokens = 0;
+  let reasoningTokens = 0;
+  let sawUsage = false;
+  let sawJson = false;
+
+  for (const rawLine of trimmed.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line.startsWith("{")) continue;
+    let ev: Record<string, unknown>;
+    try {
+      ev = JSON.parse(line) as Record<string, unknown>;
+    } catch {
+      continue;
+    }
+    sawJson = true;
+
+    if (ev.type === "item.completed" && ev.item && typeof ev.item === "object") {
+      const item = ev.item as Record<string, unknown>;
+      if (item.type === "agent_message" && typeof item.text === "string") {
+        messages.push(item.text);
+      }
+    }
+
+    if (ev.type === "turn.completed" && ev.usage && typeof ev.usage === "object") {
+      const u = ev.usage as Record<string, unknown>;
+      if (typeof u.input_tokens === "number") {
+        inputTokens += u.input_tokens;
+        sawUsage = true;
+      }
+      if (typeof u.output_tokens === "number") {
+        outputTokens += u.output_tokens;
+        sawUsage = true;
+      }
+      if (typeof u.cached_input_tokens === "number") {
+        cacheReadTokens += u.cached_input_tokens;
+        sawUsage = true;
+      }
+      if (typeof u.reasoning_output_tokens === "number") {
+        reasoningTokens += u.reasoning_output_tokens;
+        sawUsage = true;
+      }
+    }
+  }
+
+  const totalTokens = inputTokens + outputTokens;
+  const usage: RunUsage | undefined = sawUsage
+    ? {
+        inputTokens,
+        outputTokens,
+        ...(cacheReadTokens > 0 ? { cacheReadTokens } : {}),
+        ...(reasoningTokens > 0 ? { reasoningTokens } : {}),
+        ...(totalTokens > 0 ? { totalTokens } : {}),
+      }
+    : undefined;
+
+  return {
+    text: messages.length > 0 ? messages.join("\n").trim() : sawJson ? "" : trimmed,
+    ...(usage ? { usage } : {}),
+  };
+}
 
 function codexEffortForVariant(variant: RunRequest["target"]["variant"]): string | undefined {
   if (!variant) return undefined;
@@ -25,7 +96,7 @@ export async function runCodex(req: RunRequest): Promise<RunResult> {
   }
 
   const timeoutMs = req.timeoutMs ?? req.target.timeoutMs ?? 240_000;
-  const args = [binary, "exec", "-C", req.cwd];
+  const args = [binary, "exec", "--json", "-C", req.cwd];
 
   if (req.target.model) {
     args.push("-m", req.target.model);
@@ -62,8 +133,18 @@ export async function runCodex(req: RunRequest): Promise<RunResult> {
   args.push(req.prompt);
 
   try {
-    const res = await runSubprocess(args, { cwd: req.cwd, timeoutMs });
-    const stdout = res.stdout.trim();
+    const res = await runSubprocess(args, {
+      cwd: req.cwd,
+      timeoutMs,
+      ...(req.onOutputChunk
+        ? {
+            onStdoutChunk: (chunk) => req.onOutputChunk?.(chunk, "stdout"),
+            onStderrChunk: (chunk) => req.onOutputChunk?.(chunk, "stderr"),
+          }
+        : {}),
+    });
+    const parsed = parseCodexJsonOutput(res.stdout);
+    const stdout = parsed.text || res.stdout.trim();
     const stderr = res.stderr.trim();
     const classified = classifyRunResult({
       runner: "codex",
@@ -90,6 +171,7 @@ export async function runCodex(req: RunRequest): Promise<RunResult> {
       errorKind: classified.errorKind,
       ...(classified.authFixCommand ? { authFixCommand: classified.authFixCommand } : {}),
       ...(error ? { error } : {}),
+      ...(parsed.usage ? { usage: parsed.usage } : {}),
     };
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);

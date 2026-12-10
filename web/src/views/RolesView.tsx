@@ -14,7 +14,6 @@ import {
   sortableKeyboardCoordinates,
   verticalListSortingStrategy,
 } from '@dnd-kit/sortable';
-import { Layers, Plus, Trash2 } from 'lucide-react';
 import type { ProfilesConfig, ProviderStatus, RoleConfig, RunnerTarget } from '../api/types';
 import { SortableChainRow } from '../components/TargetEditorRow';
 import {
@@ -23,10 +22,8 @@ import {
   DialogShell,
   EmptyState,
   FormField,
-  Panel,
-  SegmentedControl,
+  Section,
   StateBand,
-  ViewHeader,
 } from '../shared/ui/ui';
 
 export function RolesView({
@@ -114,7 +111,7 @@ export function RolesView({
       roles: {
         ...prev.roles,
         [cleaned]: {
-          description: newRoleDesc.trim() || 'Custom delegation role',
+          description: newRoleDesc.trim() || 'Custom role',
           chain: [
             {
               runner: defaultProvider?.runner ?? 'opencode',
@@ -133,59 +130,73 @@ export function RolesView({
   };
 
   return (
-    <div className="view">
-      <ViewHeader
-        title="Roles & Chains"
-        copy="Configure delegation roles, constraints, and ordered fallback model chains."
-      >
-        <Button
-          icon={Plus}
-          onClick={() => {
-            setNewRoleError('');
-            setNewRoleOpen(true);
-          }}
-        >
-          New role
-        </Button>
-      </ViewHeader>
-
-      {roleNames.length > 0 ? (
-        <SegmentedControl
-          size="md"
-          value={activeRoleName}
-          options={roleNames.map((name) => ({ value: name, label: name }))}
-          onValueChange={onSelectRole}
-        />
-      ) : null}
-
-      {!role ? (
-        <EmptyState
-          icon={Layers}
-          title="No roles configured"
-          actions={
-            <Button primary icon={Plus} onClick={() => setNewRoleOpen(true)}>
-              Create role
-            </Button>
-          }
-        >
-          Create a role to define provider fallback chains.
-        </EmptyState>
-      ) : (
-        <>
-          <Panel
-            title={`Role: ${activeRoleName}`}
-            actions={
-              <Button
-                danger
-                icon={Trash2}
-                disabled={roleNames.length <= 1}
-                onClick={() => setDeleteDialogOpen(true)}
-              >
-                Delete role
-              </Button>
-            }
+    <div className="roles-layout">
+      <div className="section-block">
+        <div className="section-head">
+          <div className="section-heading">
+            <h2 className="section-title">Roles</h2>
+            <span className="section-meta">{roleNames.length}</span>
+          </div>
+          <Button
+            ghost
+            onClick={() => {
+              setNewRoleError('');
+              setNewRoleOpen(true);
+            }}
           >
-            <div className="fields-grid-2">
+            + New
+          </Button>
+        </div>
+
+        <nav className="role-list" aria-label="Configured roles">
+          {roleNames.map((name) => {
+            const item = config.roles[name];
+            return (
+              <button
+                key={name}
+                type="button"
+                className="role-item"
+                aria-current={name === activeRoleName ? 'true' : undefined}
+                onClick={() => onSelectRole(name)}
+              >
+                <span className="role-item-name">{name}</span>
+                <span className="role-item-count">{item?.chain.length ?? 0}</span>
+              </button>
+            );
+          })}
+        </nav>
+      </div>
+
+      <div className="view">
+        {!role ? (
+          <div className="surface">
+            <EmptyState
+              title="No roles configured"
+              actions={
+                <Button primary onClick={() => setNewRoleOpen(true)}>
+                  Create role
+                </Button>
+              }
+            >
+              Create a role to configure a model fallback chain.
+            </EmptyState>
+          </div>
+        ) : (
+          <>
+            <Section
+              title={<span className="mono">{activeRoleName}</span>}
+              padded
+              actions={
+                <Button
+                  ghost
+                  danger
+                  disabled={roleNames.length <= 1}
+                  onClick={() => setDeleteDialogOpen(true)}
+                >
+                  Delete
+                </Button>
+              }
+            >
               <FormField id="role-desc" label="Description">
                 <input
                   id="role-desc"
@@ -200,146 +211,122 @@ export function RolesView({
                 />
               </FormField>
 
-              <FormField
-                id="default-timeout"
-                label="Default timeout (ms)"
-                hintTooltip="Applies globally across all roles unless a specific target overrides timeoutMs."
-              >
-                <input
-                  id="default-timeout"
-                  type="number"
-                  min={5000}
-                  step={5000}
-                  value={config.defaultTimeoutMs}
-                  onChange={(e) => {
-                    const parsed = Number(e.target.value);
-                    if (!Number.isFinite(parsed)) return;
-                    onUpdateConfig((prev) => ({
-                      ...prev,
-                      defaultTimeoutMs: Math.max(5000, Math.round(parsed)),
-                    }));
-                  }}
-                />
-              </FormField>
-            </div>
-
-            <div className="flex flex-wrap gap-6 pt-1">
-              <Checkbox
-                checked={Boolean(role.readOnly)}
-                onCheckedChange={(checked) =>
-                  updateActiveRole((r) => ({ ...r, readOnly: checked }))
-                }
-              >
-                Read-only workspace permissions
-              </Checkbox>
-
-              <Checkbox
-                checked={Boolean(role.neverDowngrade)}
-                onCheckedChange={(checked) =>
-                  updateActiveRole((r) => ({ ...r, neverDowngrade: checked }))
-                }
-              >
-                Never downgrade to lighter tiers (checker policy)
-              </Checkbox>
-            </div>
-          </Panel>
-
-          <Panel
-            title="Fallback chain"
-            subtitle="Targets execute top to bottom. Drag rows or use arrow buttons to set priority."
-            actions={
-              <Button primary icon={Plus} onClick={addFallbackTarget}>
-                Add target
-              </Button>
-            }
-          >
-            {role.chain.length === 0 ? (
-              <EmptyState
-                icon={Layers}
-                title="Empty fallback chain"
-                actions={
-                  <Button primary icon={Plus} onClick={addFallbackTarget}>
-                    Add first target
-                  </Button>
-                }
-              >
-                Add at least one provider target for this role.
-              </EmptyState>
-            ) : (
-              <DndContext sensors={sensors} collisionDetection={closestCenter} onDragEnd={handleDragEnd}>
-                <SortableContext
-                  items={role.chain.map((_, idx) => `target-${idx}`)}
-                  strategy={verticalListSortingStrategy}
+              <div className="flex flex-wrap gap-6">
+                <Checkbox
+                  checked={Boolean(role.readOnly)}
+                  onCheckedChange={(checked) =>
+                    updateActiveRole((r) => ({ ...r, readOnly: checked }))
+                  }
                 >
-                  <div className="chain-list">
-                    {role.chain.map((target, idx) => (
-                      <SortableChainRow
-                        key={`target-${idx}`}
-                        id={`target-${idx}`}
-                        index={idx}
-                        total={role.chain.length}
-                        target={target}
-                        providers={providers}
-                        onChange={(nextTarget) =>
-                          updateActiveRole((r) => ({
-                            ...r,
-                            chain: r.chain.map((item, i) => (i === idx ? nextTarget : item)),
-                          }))
-                        }
-                        onMoveUp={() =>
-                          updateActiveRole((r) => ({
-                            ...r,
-                            chain: idx > 0 ? arrayMove(r.chain, idx, idx - 1) : r.chain,
-                          }))
-                        }
-                        onMoveDown={() =>
-                          updateActiveRole((r) => ({
-                            ...r,
-                            chain:
-                              idx < r.chain.length - 1 ? arrayMove(r.chain, idx, idx + 1) : r.chain,
-                          }))
-                        }
-                        onRemove={() =>
-                          updateActiveRole((r) => ({
-                            ...r,
-                            chain: r.chain.filter((_, i) => i !== idx),
-                          }))
-                        }
-                      />
-                    ))}
-                  </div>
-                </SortableContext>
-              </DndContext>
-            )}
-          </Panel>
-        </>
-      )}
+                  Read-only
+                </Checkbox>
+
+                <Checkbox
+                  checked={Boolean(role.neverDowngrade)}
+                  onCheckedChange={(checked) =>
+                    updateActiveRole((r) => ({ ...r, neverDowngrade: checked }))
+                  }
+                >
+                  Never downgrade
+                </Checkbox>
+              </div>
+            </Section>
+
+            <Section
+              title="Fallback chain"
+              meta={role.chain.length}
+              actions={
+                <Button primary onClick={addFallbackTarget}>
+                  Add target
+                </Button>
+              }
+            >
+              {role.chain.length === 0 ? (
+                <EmptyState
+                  title="Empty chain"
+                  actions={
+                    <Button primary onClick={addFallbackTarget}>
+                      Add target
+                    </Button>
+                  }
+                >
+                  Add at least one target for this role.
+                </EmptyState>
+              ) : (
+                <DndContext sensors={sensors} collisionDetection={closestCenter} onDragEnd={handleDragEnd}>
+                  <SortableContext
+                    items={role.chain.map((_, idx) => `target-${idx}`)}
+                    strategy={verticalListSortingStrategy}
+                  >
+                    <div className="chain-list">
+                      {role.chain.map((target, idx) => (
+                        <SortableChainRow
+                          key={`target-${idx}`}
+                          id={`target-${idx}`}
+                          index={idx}
+                          total={role.chain.length}
+                          target={target}
+                          providers={providers}
+                          onChange={(nextTarget) =>
+                            updateActiveRole((r) => ({
+                              ...r,
+                              chain: r.chain.map((item, i) => (i === idx ? nextTarget : item)),
+                            }))
+                          }
+                          onMoveUp={() =>
+                            updateActiveRole((r) => ({
+                              ...r,
+                              chain: idx > 0 ? arrayMove(r.chain, idx, idx - 1) : r.chain,
+                            }))
+                          }
+                          onMoveDown={() =>
+                            updateActiveRole((r) => ({
+                              ...r,
+                              chain:
+                                idx < r.chain.length - 1 ? arrayMove(r.chain, idx, idx + 1) : r.chain,
+                            }))
+                          }
+                          onRemove={() =>
+                            updateActiveRole((r) => ({
+                              ...r,
+                              chain: r.chain.filter((_, i) => i !== idx),
+                            }))
+                          }
+                        />
+                      ))}
+                    </div>
+                  </SortableContext>
+                </DndContext>
+              )}
+            </Section>
+          </>
+        )}
+      </div>
 
       <DialogShell
         open={newRoleOpen}
         onOpenChange={setNewRoleOpen}
-        title="Create new role"
-        description="Define a custom role name and description. You can configure its fallback chain afterwards."
+        title="New role"
         footer={
           <>
             <Button ghost onClick={() => setNewRoleOpen(false)}>
               Cancel
             </Button>
             <Button primary type="submit" form="create-role-form">
-              Create role
+              Create
             </Button>
           </>
         }
       >
         <form id="create-role-form" className="grid gap-3" onSubmit={handleCreateRole}>
           {newRoleError ? <StateBand tone="danger">{newRoleError}</StateBand> : null}
-          <FormField id="new-role-name" label="Role identifier">
+          <FormField id="new-role-name" label="Name">
             <input
               id="new-role-name"
               type="text"
               autoFocus
               className="mono"
-              placeholder="e.g. security_audit"
+              placeholder="security_audit"
               value={newRoleName}
               onChange={(e) => {
                 setNewRoleName(e.target.value);
@@ -351,7 +338,6 @@ export function RolesView({
             <input
               id="new-role-desc"
               type="text"
-              placeholder="What tasks should be routed to this role?"
               value={newRoleDesc}
               onChange={(e) => setNewRoleDesc(e.target.value)}
             />
@@ -362,8 +348,7 @@ export function RolesView({
       <DialogShell
         open={deleteDialogOpen}
         onOpenChange={setDeleteDialogOpen}
-        title={`Delete role "${activeRoleName}"?`}
-        description="This removes the role and its fallback chain from your draft configuration."
+        title={`Delete ${activeRoleName}?`}
         footer={
           <>
             <Button ghost onClick={() => setDeleteDialogOpen(false)}>
@@ -382,13 +367,13 @@ export function RolesView({
                 setDeleteDialogOpen(false);
               }}
             >
-              Delete role
+              Delete
             </Button>
           </>
         }
       >
         <p className="muted" style={{ margin: 0 }}>
-          Existing MCP calls targeting <code className="mono">{activeRoleName}</code> will no longer find this custom chain once changes are saved.
+          Calls targeting <code className="mono">{activeRoleName}</code> will stop resolving after you save.
         </p>
       </DialogShell>
     </div>

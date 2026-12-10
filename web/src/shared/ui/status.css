@@ -2,13 +2,13 @@
   display: inline-flex;
   width: fit-content;
   align-items: center;
-  gap: 6px;
-  min-height: 24px;
+  gap: 4px;
+  min-height: 22px;
   max-width: 100%;
-  padding: 2px 8px;
+  padding: 0 6px;
   border: 1px solid var(--border);
-  border-radius: 999px;
-  background: var(--surface-control);
+  border-radius: 4px;
+  background: var(--surface-code);
   color: var(--fg);
   font-size: var(--text-xs);
   font-family: var(--mono);
@@ -19,8 +19,8 @@
 
 .tag.danger {
   color: var(--danger-text);
-  border-color: color-mix(in srgb, var(--danger) 34%, transparent);
-  background: color-mix(in srgb, var(--danger) 7.5%, transparent);
+  border-color: color-mix(in srgb, var(--danger) 30%, transparent);
+  background: var(--danger-soft);
 }
 
 .status-text {
@@ -29,153 +29,92 @@
   gap: 6px;
   max-width: 100%;
   color: var(--fg);
-  font-size: inherit;
+  font-size: var(--text-xs);
+  font-weight: var(--weight-medium);
   vertical-align: middle;
   white-space: nowrap;
 }
 
-.status-mark {
-  --status-color: var(--neutral);
-  --status-tint: var(--neutral-soft);
+.status-dot {
   flex: 0 0 auto;
-  display: grid;
-  place-items: center;
-  width: 16px;
-  height: 16px;
+  width: 6px;
+  height: 6px;
   border-radius: 50%;
-  background: var(--status-tint);
-  color: var(--status-color);
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--status-color) 38%, transparent);
+  background: var(--neutral);
 }
 
-.status-mark > svg {
-  width: 10px;
-  height: 10px;
-  fill: none;
-  stroke: currentColor;
-  stroke-width: 1.7;
-  stroke-linecap: round;
-  stroke-linejoin: round;
-}
-
-.status-text.good .status-mark {
-  --status-color: var(--good);
-  --status-tint: var(--good-soft);
-}
-
-.status-text.info .status-mark {
-  --status-color: var(--info);
-  --status-tint: var(--info-soft);
-}
-
-.status-text.warn .status-mark {
-  --status-color: var(--warning);
-  --status-tint: var(--warning-soft);
-}
-
-.status-text.danger .status-mark {
-  --status-color: var(--danger);
-  --status-tint: var(--danger-soft);
-}
+.status-text.good .status-dot { background: var(--good); }
+.status-text.info .status-dot { background: var(--info); }
+.status-text.warn .status-dot { background: var(--warning); }
+.status-text.danger .status-dot { background: var(--danger); }
 
 .status-text.muted {
   color: var(--muted);
 }
 
 .state-band {
-  display: grid;
-  grid-template-columns: auto minmax(0, 1fr) auto;
+  display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 10px;
-  min-height: 46px;
-  padding: 10px 12px;
+  justify-content: space-between;
+  gap: 8px 16px;
+  padding: 10px 14px;
   border: 1px solid var(--border);
-  border-radius: var(--radius-panel);
-  background: var(--surface-1);
-  animation: drop-in var(--motion-base) var(--ease-out);
-}
-
-.state-band.no-tag {
-  grid-template-columns: auto minmax(0, 1fr);
+  border-left-width: 3px;
+  border-radius: var(--radius);
+  background: var(--panel);
+  font-size: var(--text-sm);
 }
 
 .state-band.danger {
-  border-color: color-mix(in srgb, var(--danger) 26%, transparent);
-  background: color-mix(in srgb, var(--danger) 5.5%, transparent);
+  border-color: color-mix(in srgb, var(--danger) 28%, transparent);
+  border-left-color: var(--danger);
+  background: var(--danger-soft);
 }
 
 .state-band.warn {
   border-color: color-mix(in srgb, var(--warning) 30%, transparent);
-  background: color-mix(in srgb, var(--warning) 6.5%, transparent);
+  border-left-color: var(--warning);
+  background: var(--warning-soft);
 }
 
 .state-band.good {
   border-color: color-mix(in srgb, var(--good) 28%, transparent);
-  background: color-mix(in srgb, var(--good) 5.5%, transparent);
+  border-left-color: var(--good);
+  background: var(--good-soft);
 }
 
 .state-band.info {
-  border-color: color-mix(in srgb, var(--info) 26%, transparent);
-  background: color-mix(in srgb, var(--info) 5.5%, transparent);
-}
-
-.state-icon {
-  width: 24px;
-  height: 24px;
-  display: grid;
-  place-items: center;
-  border: 1px solid currentColor;
-  border-radius: 999px;
-}
-
-.state-band.danger .state-icon { color: var(--danger-text); }
-.state-band.warn .state-icon { color: var(--warning); }
-.state-band.good .state-icon { color: var(--good); }
-.state-band.info .state-icon { color: var(--info); }
-
-.state-band-label {
-  color: var(--muted);
-  font-size: var(--text-2xs);
-  font-weight: var(--weight-semibold);
-  letter-spacing: .04em;
-  text-transform: uppercase;
-  white-space: nowrap;
+  border-color: color-mix(in srgb, var(--info) 28%, transparent);
+  border-left-color: var(--info);
+  background: var(--info-soft);
 }
 
 .empty-state {
-  display: grid;
-  justify-items: center;
-  align-content: center;
-  gap: 6px;
-  padding: 36px 24px;
-  border: 1px dashed var(--border-strong);
-  border-radius: var(--radius-panel);
-  text-align: center;
-  animation: rise-in var(--motion-slow) var(--ease-out);
-}
-
-.empty-state-icon {
-  display: grid;
-  place-items: center;
-  margin-bottom: 4px;
-  color: var(--muted);
-}
-
-.empty-state-title {
-  margin: 0;
-  color: var(--fg-strong);
-  font-size: var(--text-md);
-  font-weight: var(--weight-semibold);
-}
-
-.empty-state-copy {
-  max-width: 46ch;
-  margin: 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 16px;
   color: var(--muted);
   font-size: var(--text-sm);
 }
 
-.empty-state > .action-row {
-  justify-content: center;
-  margin-top: 8px;
+.empty-state-body {
+  display: grid;
+  gap: 2px;
+}
+
+.empty-state-title {
+  margin: 0;
+  color: var(--fg);
+  font-size: var(--text-sm);
+  font-weight: var(--weight-medium);
+}
+
+.empty-state-copy {
+  margin: 0;
+  color: var(--muted);
+  font-size: var(--text-xs);
 }

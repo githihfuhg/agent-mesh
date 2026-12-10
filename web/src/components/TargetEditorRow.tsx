@@ -11,8 +11,13 @@ import {
   type VariantLevel,
 } from '../api/types';
 import { cx } from '../shared/lib/cn';
-import { ModelPickerDialog, providerLabel, providerTone } from '../shared/ui/model-picker';
-import { IconButton, SegmentedControl, Select, StatusText } from '../shared/ui/ui';
+import {
+  ModelPickerDialog,
+  providerLabel,
+  providerTone,
+  splitModelId,
+} from '../shared/ui/model-picker';
+import { IconButton, Select, StatusText } from '../shared/ui/ui';
 
 export function TargetControlRow({
   target,
@@ -49,6 +54,8 @@ export function TargetControlRow({
 }) {
   const [pickerOpen, setPickerOpen] = React.useState(false);
   const providerStatus = providers.find((p) => p.runner === target.runner);
+  const statusTone = providerTone(providerStatus);
+  const hasIssue = providerStatus && providerStatus.authStatus !== 'ok';
 
   const runnerOptions = React.useMemo(
     () =>
@@ -60,6 +67,7 @@ export function TargetControlRow({
   );
 
   const hasActions = Boolean(trailing || showReorder || onRemove);
+  const parts = target.model ? splitModelId(target.model) : null;
 
   return (
     <div
@@ -81,7 +89,7 @@ export function TargetControlRow({
           aria-label="Drag to reorder"
           {...dragHandleProps}
         >
-          <GripVertical size={15} aria-hidden="true" />
+          <GripVertical size={14} aria-hidden="true" />
         </button>
       ) : null}
 
@@ -102,17 +110,36 @@ export function TargetControlRow({
       <button
         type="button"
         className="model-trigger"
-        title={target.model || 'Use runner default model'}
+        title={target.model || 'Runner default model'}
         onClick={() => setPickerOpen(true)}
       >
-        <span className={cx('model-trigger-name', !target.model && 'is-default')}>
-          {target.model || 'Default model'}
+        <span className="model-trigger-main">
+          {!hasIssue ? (
+            <span
+              className={cx('status-dot', `tone-${statusTone}`)}
+              title={providerLabel(providerStatus)}
+              aria-hidden="true"
+            />
+          ) : null}
+          <span className={cx('model-trigger-name', !parts && 'is-default')}>
+            {parts ? (
+              <>
+                {parts.prefix ? <span className="model-prefix">{parts.prefix}</span> : null}
+                <span className="model-id">{parts.name}</span>
+              </>
+            ) : (
+              'Default model'
+            )}
+          </span>
         </span>
-        <StatusText tone={providerTone(providerStatus)}>{providerLabel(providerStatus)}</StatusText>
+        {hasIssue ? (
+          <StatusText tone={statusTone}>{providerLabel(providerStatus)}</StatusText>
+        ) : null}
       </button>
 
-      <SegmentedControl
+      <Select
         aria-label="Reasoning effort"
+        title="Reasoning effort"
         value={target.variant ?? ''}
         options={VARIANTS}
         onValueChange={(next) =>
@@ -124,11 +151,12 @@ export function TargetControlRow({
       />
 
       {hasActions ? (
-        <div className="action-row" style={{ justifyContent: 'flex-end', flexWrap: 'nowrap' }}>
+        <div className="chain-actions">
           {trailing}
           {showReorder ? (
             <>
               <IconButton
+                ghost
                 icon={ArrowUp}
                 aria-label="Move up"
                 title="Move up"
@@ -136,6 +164,7 @@ export function TargetControlRow({
                 onClick={onMoveUp}
               />
               <IconButton
+                ghost
                 icon={ArrowDown}
                 aria-label="Move down"
                 title="Move down"
@@ -146,8 +175,9 @@ export function TargetControlRow({
           ) : null}
           {onRemove ? (
             <IconButton
-              icon={Trash2}
+              ghost
               danger
+              icon={Trash2}
               aria-label="Remove target"
               title="Remove target"
               onClick={onRemove}
@@ -210,7 +240,7 @@ export function SortableChainRow({
       providers={providers}
       onChange={onChange}
       leading={
-        <div className="flex items-center gap-1.5">
+        <div className="flex items-center gap-0.5">
           <button
             type="button"
             className="drag-handle"
@@ -218,7 +248,7 @@ export function SortableChainRow({
             {...attributes}
             {...listeners}
           >
-            <GripVertical size={15} aria-hidden="true" />
+            <GripVertical size={14} aria-hidden="true" />
           </button>
           <span className="rank-num">{index + 1}</span>
         </div>

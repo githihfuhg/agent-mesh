@@ -1,4 +1,8 @@
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname } from "node:path";
 import { deduplicateTargets, resolveRouterConfig } from "./config.ts";
+import { hookJudgeCachePath } from "./paths.ts";
 import type {
   JudgeSummary,
   ProfilesConfig,
@@ -21,7 +25,82 @@ export interface ParsedJudge {
   reason: string;
 }
 
+export interface CachedJudgeEntry {
+  key: string;
+  ts: number;
+  delegate?: boolean;
+  intent?: string;
+  parsed: ParsedJudge;
+}
+
 const MAX_JUDGE_TASK_CHARS = 10_000;
+const JUDGE_CACHE_TTL_MS = 3 * 60_000;
+const JUDGE_CACHE_MAX_ENTRIES = 32;
+
+export function judgeCacheKey(text: string): string {
+  const normalized = text.trim().replace(/\s+/g, " ").toLowerCase();
+  return createHash("sha256").update(normalized).digest("hex").slice(0, 24);
+}
+
+export function lookupCachedJudge(
+  text: string,
+  opts?: { cachePath?: string; now?: number; ttlMs?: number },
+): CachedJudgeEntry | null {
+  const path = opts?.cachePath ?? hookJudgeCachePath();
+  if (!existsSync(path)) return null;
+  const now = opts?.now ?? Date.now();
+  const ttlMs = opts?.ttlMs ?? JUDGE_CACHE_TTL_MS;
+  const key = judgeCacheKey(text);
+  try {
+    const raw = JSON.parse(readFileSync(path, "utf8")) as unknown;
+    if (!Array.isArray(raw)) return null;
+    for (const item of raw) {
+      if (!item || typeof item !== "object") continue;
+      const rec = item as CachedJudgeEntry;
+      if (rec.key === key && typeof rec.ts === "number" && now - rec.ts <= ttlMs && rec.parsed) {
+        return rec;
+      }
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+export function saveCachedJudge(
+  text: string,
+  entry: Omit<CachedJudgeEntry, "key" | "ts">,
+  opts?: { cachePath?: string; now?: number },
+): void {
+  const path = opts?.cachePath ?? hookJudgeCachePath();
+  const now = opts?.now ?? Date.now();
+  const key = judgeCacheKey(text);
+  let existing: CachedJudgeEntry[] = [];
+  if (existsSync(path)) {
+    try {
+      const raw = JSON.parse(readFileSync(path, "utf8")) as unknown;
+      if (Array.isArray(raw)) {
+        existing = raw.filter(
+          (item): item is CachedJudgeEntry =>
+            Boolean(item && typeof item === "object") &&
+            typeof (item as CachedJudgeEntry).ts === "number" &&
+            now - (item as CachedJudgeEntry).ts <= JUDGE_CACHE_TTL_MS &&
+            (item as CachedJudgeEntry).key !== key,
+        );
+      }
+    } catch {
+      existing = [];
+    }
+  }
+  existing.unshift({ key, ts: now, ...entry });
+  const trimmed = existing.slice(0, JUDGE_CACHE_MAX_ENTRIES);
+  try {
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, `${JSON.stringify(trimmed, null, 2)}\n`, "utf8");
+  } catch {
+    // Non-fatal cache write failure.
+  }
+}
 
 export function buildJudgePrompt(
   task: string,
@@ -238,6 +317,8 @@ export async function classifyTask(opts: {
   cwd: string;
   config: ProfilesConfig;
   runTargetFn: (req: RunRequest) => Promise<RunResult>;
+  cachePath?: string;
+  useCache?: boolean;
 }): Promise<{ judge: JudgeSummary; chain: RunnerTarget[] }> {
   const routerConfig = resolveRouterConfig(opts.config);
   const roleConfig =
@@ -259,6 +340,17 @@ export async function classifyTask(opts: {
     };
   }
 
+  if (opts.useCache) {
+    const cached = lookupCachedJudge(opts.task, {
+      ...(opts.cachePath ? { cachePath: opts.cachePath } : {}),
+    });
+    if (cached) {
+      const applied = applyRouterPolicy(cached.parsed, roleConfig, opts.role, routerConfig);
+      applied.judge.policyNote = `${applied.judge.policyNote} (reused hook judge verdict)`;
+      return applied;
+    }
+  }
+
   const prompt = buildJudgePrompt(opts.task, opts.role, routerConfig.scoreMap, routerConfig.uiRoute);
   const judgeResult = await opts.runTargetFn({
     prompt,
@@ -269,5 +361,12 @@ export async function classifyTask(opts: {
   });
 
   const parsed = judgeResult.ok ? parseJudgeOutput(judgeResult.output) : null;
+  if (parsed && opts.useCache) {
+    saveCachedJudge(
+      opts.task,
+      { parsed },
+      { ...(opts.cachePath ? { cachePath: opts.cachePath } : {}) },
+    );
+  }
   return applyRouterPolicy(parsed, roleConfig, opts.role, routerConfig);
 }

@@ -3,7 +3,8 @@ import { mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { loadProfiles, resolveRouterConfig } from "../src/config.ts";
-import { parseCodexModelsCache } from "../src/providers.ts";
+import { exampleProfilesPath } from "../src/paths.ts";
+import { parseCodexModelsCache, probeAntigravity } from "../src/providers.ts";
 import {
   authFixCommandFor,
   isAuthError,
@@ -71,7 +72,7 @@ describe("providers, auth errors & complexity router", () => {
   });
 
   it("parses judge JSON and enforces router guardrails (risk escalation, coding floor, checker floor, confidence)", () => {
-    const { config } = loadProfiles();
+    const { config } = loadProfiles(exampleProfilesPath());
     const router = resolveRouterConfig(config);
     const coderRole = config.roles.coder_routine!;
     const checkerRole = config.roles.checker!;
@@ -140,7 +141,7 @@ describe("providers, auth errors & complexity router", () => {
   });
 
   it("auto-routes via judge, skips auth_error target, and records judge + errorKind in ledger", async () => {
-    const { config } = loadProfiles();
+    const { config } = loadProfiles(exampleProfilesPath());
     const quotaFile = join(tempHome, "quota.json");
     const ledgerFile = join(tempHome, "ledger.jsonl");
 
@@ -221,6 +222,11 @@ Available models:
 `);
     expect(parsedModels).toEqual(["gemini-3.8-flash", "gemini-4-pro", "flash_lite"]);
 
+    const parsedWithSpinner = parseAgyModelsOutput(
+      "\r⠋ Fetching available models...\r⠙ Fetching available models...\rgemini-4-neon-high\tGemini 4 Neon (High)\nclaude-opus-5-5-high\tClaude Opus 5.5 (High)\n",
+    );
+    expect(parsedWithSpinner).toEqual(["gemini-4-neon-high", "claude-opus-5-5-high"]);
+
     const parsedJson = parseAgyJsonOutput(
       JSON.stringify({
         result: "Checked src/app.ts:12",
@@ -234,7 +240,68 @@ Available models:
     expect(parsedJson.usage).toEqual({
       inputTokens: 150,
       outputTokens: 30,
+      totalTokens: 180,
       costUsd: 0,
     });
+  });
+
+  it("handles slow agy models without 8s cap and never surfaces spinner text on timeout", async () => {
+    let seenTimeoutMs = 0;
+
+    const timedOut = await probeAntigravity(tempHome, {}, 25_000, {
+      resolveBinaryFn: () => "/opt/homebrew/bin/agy",
+      runSubprocessFn: async (_cmd, opts) => {
+        seenTimeoutMs = opts.timeoutMs;
+        return {
+          exitCode: 124,
+          stdout: "",
+          stderr: "Fetching available models...\n",
+          durationMs: 25_000,
+          timedOut: true,
+        };
+      },
+    });
+
+    expect(seenTimeoutMs).toBe(25_000);
+    expect(timedOut.authStatus).toBe("unknown");
+    expect(timedOut.authenticated).toBe(false);
+    expect(timedOut.models).toEqual(["pro", "flash", "flash_lite"]);
+    expect(timedOut.authDetail).not.toContain("Fetching available models");
+    expect(timedOut.authDetail).toMatch(/timed out/i);
+
+    const ok = await probeAntigravity(tempHome, {}, 25_000, {
+      resolveBinaryFn: () => "/opt/homebrew/bin/agy",
+      runSubprocessFn: async () => ({
+        exitCode: 0,
+        stdout: "gemini-4-neon-high\tGemini 4 Neon (High)\nclaude-opus-5-5-high\tClaude Opus 5.5 (High)\n",
+        stderr: "Fetching available models...\n",
+        durationMs: 9_800,
+        timedOut: false,
+      }),
+    });
+
+    expect(ok.authStatus).toBe("ok");
+    expect(ok.authenticated).toBe(true);
+    expect(ok.models).toEqual([
+      "gemini-4-neon-high",
+      "claude-opus-5-5-high",
+      "pro",
+      "flash",
+      "flash_lite",
+    ]);
+
+    const authErr = await probeAntigravity(tempHome, {}, 25_000, {
+      resolveBinaryFn: () => "/opt/homebrew/bin/agy",
+      runSubprocessFn: async () => ({
+        exitCode: 1,
+        stdout: "",
+        stderr: "Fetching available models...\nPlease sign in with agy\n",
+        durationMs: 1_200,
+        timedOut: false,
+      }),
+    });
+
+    expect(authErr.authStatus).toBe("auth_error");
+    expect(authErr.authDetail).toBe("Please sign in with agy");
   });
 });

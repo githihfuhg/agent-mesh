@@ -1,0 +1,298 @@
+import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { buildHookAdviceFromVerdict, evaluateHookPayloadAsync } from "../src/hooks.ts";
+import { installAdapters } from "../src/installer.ts";
+import { syncOpenCodeNativeSetup } from "../src/opencode-sync.ts";
+import { applyPreset, getPreset } from "../src/presets.ts";
+import { detectOpenCodeGoogleUltra, resolveOpenCodeGoogleModel } from "../src/providers.ts";
+
+describe("OpenCode native subagents, Google AI Ultra, and Desktop support", () => {
+  let tempDir = "";
+
+  beforeEach(() => {
+    tempDir = mkdtempSync(join(tmpdir(), "agent-mesh-oc-native-"));
+  });
+
+  afterEach(() => {
+    if (tempDir) rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  it("ships valid opencode-ultra preset with Google AI Ultra Gemini 4, 0 free models, and Codex strictly read-only", () => {
+    const preset = getPreset("opencode-ultra");
+    expect(preset).not.toBeNull();
+    const cfg = preset!.config;
+
+    // Collect every target across roles and router
+    const allTargets = [
+      ...Object.values(cfg.roles).flatMap((r) => r.chain),
+      cfg.router!.judge,
+      ...Object.values(cfg.router!.scoreMap).flatMap((s) => [s.target, ...(s.fallback ?? [])]),
+      cfg.router!.uiRoute!.target,
+      ...(cfg.router!.uiRoute!.fallback ?? []),
+    ];
+
+    for (const t of allTargets) {
+      expect(t.model ?? "").not.toMatch(/-free\b/i);
+    }
+
+    // No OpenAI/Codex in any non-checker coding role or score tier
+    for (const [roleName, role] of Object.entries(cfg.roles)) {
+      if (roleName === "checker") continue;
+      for (const t of role.chain) {
+        expect(t.runner).not.toBe("codex");
+      }
+    }
+    for (const tier of Object.values(cfg.router!.scoreMap)) {
+      for (const t of [tier.target, ...(tier.fallback ?? [])]) {
+        expect(t.runner).not.toBe("codex");
+      }
+    }
+
+    // Primary models use OpenCode Google AI Ultra Gemini 4 + OpenCode Go DeepSeek Flash
+    expect(cfg.roles.research!.chain[0]!.model).toBe("opencode-go/deepseek-v4.1-flash");
+    expect(cfg.router!.scoreMap["2"].target.model).toBe("google/gemini-4-hydrogen");
+    expect(cfg.router!.scoreMap["3"].target.model).toBe("google/gemini-4-neon");
+    expect(cfg.router!.scoreMap["4"].target.model).toBe("google/gemini-4-neon");
+    expect(cfg.router!.uiRoute!.target.model).toBe("google/gemini-4-neon");
+    expect(cfg.roles.checker!.chain[0]!.runner).toBe("opencode");
+    expect(cfg.roles.checker!.chain[1]!.runner).toBe("codex");
+  });
+
+  it("detects Google AI Ultra version/connection and resolves dynamic provider prefixes", () => {
+    const oldCli = detectOpenCodeGoogleUltra(["opencode-go/deepseek-v4.1-flash"], "opencode 2.4.6");
+    expect(oldCli.connected).toBe(false);
+    expect(oldCli.meetsMinVersion).toBe(false);
+    expect(oldCli.note).toContain("2.5.1");
+
+    const disconnected = detectOpenCodeGoogleUltra(
+      ["opencode-go/deepseek-v4.1-flash"],
+      "opencode 2.5.2",
+    );
+    expect(disconnected.connected).toBe(false);
+    expect(disconnected.meetsMinVersion).toBe(true);
+    expect(disconnected.note).toContain("/connect");
+
+    const connectedGoogle = detectOpenCodeGoogleUltra(
+      ["opencode-go/deepseek-v4.1-flash", "google/gemini-4-neon", "google/gemini-4-hydrogen"],
+      "opencode 2.5.1",
+    );
+    expect(connectedGoogle.connected).toBe(true);
+    expect(connectedGoogle.providerPrefix).toBe("google");
+
+    const connectedAltPrefix = detectOpenCodeGoogleUltra(
+      ["opencode-go/deepseek-v4.1-flash", "google-ultra/gemini-4-neon", "google-ultra/gemini-4-hydrogen"],
+      "opencode 2.5.3",
+    );
+    expect(connectedAltPrefix.connected).toBe(true);
+    expect(connectedAltPrefix.providerPrefix).toBe("google-ultra");
+
+    expect(
+      resolveOpenCodeGoogleModel("google/gemini-4-neon", [
+        "opencode-go/deepseek-v4.1-flash",
+        "google-ultra/gemini-4-neon",
+      ]),
+    ).toBe("google-ultra/gemini-4-neon");
+  });
+
+  it("syncs native @mesh-* subagents with pinned models and merges opencode.jsonc safely for CLI + Desktop", () => {
+    const fakeHome = join(tempDir, "home");
+    const ocDir = join(fakeHome, ".config", "opencode");
+    mkdirSync(join(ocDir, "agents"), { recursive: true });
+
+    // Pre-existing user config with comments & other MCP servers (must be preserved!)
+    writeFileSync(
+      join(ocDir, "opencode.jsonc"),
+      `{
+        // existing user config
+        "$schema": "https://opencode.ai/config.json",
+        "mcp": {
+          "jetbrains": { "type": "remote", "url": "http://127.0.0.1:64342/stream", "enabled": true }
+        },
+        "plugin": ["superpowers@git+https://github.com/obra/superpowers.git"],
+        "shell": "zsh"
+      }\n`,
+      "utf8",
+    );
+
+    // Pre-existing custom user agent (must NOT be overwritten!)
+    const customAgentPath = join(ocDir, "agents", "my-custom.md");
+    writeFileSync(customAgentPath, "---\ndescription: Custom\nmode: subagent\n---\nKeep me.\n", "utf8");
+
+    const preset = getPreset("opencode-ultra")!;
+    const synced = syncOpenCodeNativeSetup(
+      { ...preset.config, activePreset: "opencode-ultra" },
+      {
+        homeDir: fakeHome,
+        discoveredModels: [
+          "opencode-go/deepseek-v4.1-flash",
+          "google-ultra/gemini-4-neon",
+          "google-ultra/gemini-4-hydrogen",
+        ],
+        mergeConfig: true,
+      },
+    );
+
+    expect(synced.agents.map((a) => a.name)).toEqual([
+      "mesh-research",
+      "mesh-coder",
+      "mesh-ui",
+      "mesh-checker",
+      "mesh-coder-s2",
+      "mesh-coder-s3",
+      "mesh-coder-s4",
+      "mesh-coder-s5",
+    ]);
+
+    // Prefix auto-resolved from google/* -> google-ultra/*
+    const s4Md = readFileSync(join(ocDir, "agents", "mesh-coder-s4.md"), "utf8");
+    expect(s4Md).toContain("mode: subagent");
+    expect(s4Md).toContain("model: google-ultra/gemini-4-neon#high");
+    expect(s4Md).toContain("<!-- managed-by: agent-mesh -->");
+
+    const researchMd = readFileSync(join(ocDir, "agents", "mesh-research.md"), "utf8");
+    expect(researchMd).toContain("model: opencode-go/deepseek-v4.1-flash#high");
+    expect(researchMd).toContain("effect: deny");
+
+    // User's custom agent untouched
+    expect(readFileSync(customAgentPath, "utf8")).toContain("Keep me.");
+
+    // opencode.jsonc preserved jetbrains + superpowers and added Desktop-safe PATH + instructions
+    const mergedCfg = JSON.parse(readFileSync(join(ocDir, "opencode.jsonc"), "utf8")) as {
+      mcp: Record<string, { command?: string[]; environment?: { PATH?: string }; url?: string }>;
+      plugin: string[];
+      instructions: string[];
+      shell: string;
+    };
+    expect(mergedCfg.mcp.jetbrains?.url).toBe("http://127.0.0.1:64342/stream");
+    expect(mergedCfg.mcp["agent-mesh"]?.environment?.PATH).toContain("/opt/homebrew/bin");
+    expect(mergedCfg.plugin).toContain("superpowers@git+https://github.com/obra/superpowers.git");
+    expect(mergedCfg.instructions).toContain(synced.instructionsPath);
+    expect(mergedCfg.shell).toBe("zsh");
+    expect(existsSync(synced.instructionsPath)).toBe(true);
+  });
+
+  it("routes OpenCode hooks natively to OpenCode task subagents on opencode-ultra and to MCP only for external harnesses", async () => {
+    const profilesFile = join(tempDir, "profiles.json");
+    const quotaFile = join(tempDir, "quota.json");
+    const cacheFile = join(tempDir, "cache.json");
+
+    const applied = applyPreset("opencode-ultra", {
+      profilesPath: profilesFile,
+      userDir: join(tempDir, "presets"),
+    });
+
+    // Coding score 4 in OpenCode -> native `task` subagent `mesh-coder-s4` (NOT mesh_delegate!)
+    const codingAdvice = buildHookAdviceFromVerdict(
+      {
+        delegate: true,
+        intent: "coding",
+        score: 4,
+        category: "general",
+        confidence: 0.9,
+        risky: 0.2,
+        reason: "Multi-file backend refactor",
+        source: "judge",
+      },
+      applied.config,
+      {},
+      Date.now(),
+      "opencode",
+    );
+    expect(codingAdvice.recommendedRole).toBe("mesh-coder-s4");
+    expect(codingAdvice.directive).toContain('subagent_type: "mesh-coder-s4"');
+    expect(codingAdvice.directive).toContain("google/gemini-4-neon#high");
+    expect(codingAdvice.directive).not.toContain("mesh_delegate");
+
+    // UI task in OpenCode -> native `mesh-ui`
+    const uiAdvice = buildHookAdviceFromVerdict(
+      {
+        delegate: true,
+        intent: "ui",
+        score: 3,
+        category: "ui",
+        confidence: 0.92,
+        risky: 0.1,
+        reason: "Redesign settings layout",
+        source: "judge",
+      },
+      applied.config,
+      {},
+      Date.now(),
+      "opencode",
+    );
+    expect(uiAdvice.recommendedRole).toBe("mesh-ui");
+    expect(uiAdvice.directive).toContain('subagent_type: "mesh-ui"');
+
+    // Switch to antigravity-20 where checker primary is external Codex CLI -> OpenCode routes checker to MCP mesh_delegate
+    const agyApplied = applyPreset("antigravity-20", {
+      profilesPath: profilesFile,
+      userDir: join(tempDir, "presets"),
+    });
+    const externalReview = buildHookAdviceFromVerdict(
+      {
+        delegate: true,
+        intent: "review",
+        score: 4,
+        category: "general",
+        confidence: 0.9,
+        risky: 0.3,
+        reason: "Independent Codex security audit",
+        source: "judge",
+      },
+      agyApplied.config,
+      {},
+      Date.now(),
+      "opencode",
+    );
+    expect(externalReview.recommendedTool).toBe("mesh_delegate");
+    expect(externalReview.directive).toContain('role: "checker"');
+
+    // End-to-end hook plugin install includes Desktop-safe PATH + ctx.directory
+    const fakeHome = join(tempDir, "install-home");
+    installAdapters({ opencode: true, homeDir: fakeHome, force: true });
+    const pluginSrc = readFileSync(
+      join(fakeHome, ".config", "opencode", "plugins", "agent-mesh-hook.js"),
+      "utf8",
+    );
+    expect(pluginSrc).toContain("DESKTOP_SAFE_PATH");
+    expect(pluginSrc).toContain("/opt/homebrew/bin");
+    expect(pluginSrc).toContain("ctx.directory");
+
+    // Also verify evaluateHookPayloadAsync works with opencode-ultra
+    applyPreset("opencode-ultra", {
+      profilesPath: profilesFile,
+      userDir: join(tempDir, "presets"),
+    });
+    const out = await evaluateHookPayloadAsync(
+      "opencode",
+      { prompt: "Найди где настраиваются права доступа и собери краткий отчёт" },
+      {
+        env: { AGENT_MESH_SUBAGENT: undefined },
+        profilesPath: profilesFile,
+        quotaPath: quotaFile,
+        cachePath: cacheFile,
+        runJudgeFn: async () => ({
+          ok: true,
+          runner: "opencode",
+          output: JSON.stringify({
+            delegate: true,
+            intent: "research",
+            score: 2,
+            category: "general",
+            confidence: 0.95,
+            risky: 0.05,
+            reason: "Locate permissions logic",
+          }),
+          durationMs: 20,
+          exitCode: 0,
+          rateLimited: false,
+          errorKind: "none",
+        }),
+      },
+    );
+    expect(out.intent).toBe("research");
+    expect(out.systemPrompt).toContain('subagent_type: "mesh-research"');
+  });
+});

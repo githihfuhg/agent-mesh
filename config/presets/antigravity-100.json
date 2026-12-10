@@ -1,0 +1,250 @@
+{
+  "id": "antigravity-100",
+  "name": "Antigravity $100 + OpenCode Go + Codex",
+  "description": "Max code quality ladder on Gemini 4 & Claude Opus 5.5: OpenCode Go DeepSeek V4.1 Flash stays strictly read-only (research, judge, Score 1); Gemini 4 Hydrogen High handles Score 2; Neon Medium/High/Xhigh + Opus 5.5 handle Score 3-5 & UI; Codex GPT-6.2 Sol is strictly read-only for checker.",
+  "config": {
+    "version": 1,
+    "defaultTimeoutMs": 180000,
+    "roles": {
+      "research": {
+        "description": "Fast read-only codebase research, dependency tracing, and concise factual summaries.",
+        "readOnly": true,
+        "maxConcurrency": 4,
+        "chain": [
+          {
+            "runner": "opencode",
+            "agent": "research",
+            "model": "opencode-go/deepseek-v4.1-flash",
+            "variant": "high"
+          },
+          {
+            "runner": "antigravity",
+            "model": "gemini-4-hydrogen-high"
+          },
+          {
+            "runner": "opencode",
+            "agent": "research",
+            "model": "opencode-go/step-5",
+            "variant": "medium"
+          }
+        ]
+      },
+      "coder_routine": {
+        "description": "Implementation tasks, ports, refactors, and tests against a written specification.",
+        "readOnly": false,
+        "maxConcurrency": 3,
+        "chain": [
+          {
+            "runner": "antigravity",
+            "model": "gemini-4-neon-medium"
+          },
+          {
+            "runner": "antigravity",
+            "model": "gemini-4-hydrogen-high"
+          },
+          {
+            "runner": "antigravity",
+            "model": "claude-opus-5-5-high"
+          },
+          {
+            "runner": "opencode",
+            "agent": "coder",
+            "model": "opencode-go/glm-5.3",
+            "variant": "high"
+          }
+        ]
+      },
+      "ui_design": {
+        "description": "UI layout, design systems, CSS/Tailwind styling, typography, and frontend visual components.",
+        "readOnly": false,
+        "maxConcurrency": 3,
+        "chain": [
+          {
+            "runner": "antigravity",
+            "model": "gemini-4-neon-high"
+          },
+          {
+            "runner": "antigravity",
+            "model": "claude-opus-5-5-high"
+          },
+          {
+            "runner": "opencode",
+            "agent": "coder",
+            "model": "opencode-go/glm-5.3",
+            "variant": "high"
+          }
+        ]
+      },
+      "checker": {
+        "description": "Independent read-only code review, test verification, race/security audit. Never downgraded.",
+        "readOnly": true,
+        "neverDowngrade": true,
+        "maxConcurrency": 2,
+        "chain": [
+          {
+            "runner": "codex",
+            "model": "gpt-6.2-sol",
+            "variant": "max"
+          },
+          {
+            "runner": "antigravity",
+            "model": "claude-opus-5-5-high"
+          },
+          {
+            "runner": "antigravity",
+            "model": "gemini-4-neon-high"
+          },
+          {
+            "runner": "opencode",
+            "agent": "checker",
+            "model": "opencode-go/kimi-k3.1-pro",
+            "variant": "high"
+          }
+        ]
+      }
+    },
+    "router": {
+      "enabled": true,
+      "judge": {
+        "runner": "opencode",
+        "agent": "research",
+        "model": "opencode-go/deepseek-v4.1-flash",
+        "variant": "high",
+        "timeoutMs": 25000
+      },
+      "minDowngradeConfidence": 0.7,
+      "minCodingScore": 2,
+      "minCheckerScore": 4,
+      "riskEscalationThreshold": 0.7,
+      "scoreMap": {
+        "1": {
+          "label": "Trivial / Lookup",
+          "description": "Read-only search, summarize a file, rename a symbol, single small lookup.",
+          "target": {
+            "runner": "opencode",
+            "agent": "research",
+            "model": "opencode-go/deepseek-v4.1-flash",
+            "variant": "high"
+          },
+          "fallback": [
+            {
+              "runner": "antigravity",
+              "model": "gemini-4-hydrogen-high"
+            },
+            {
+              "runner": "opencode",
+              "agent": "research",
+              "model": "opencode-go/step-5",
+              "variant": "low"
+            }
+          ]
+        },
+        "2": {
+          "label": "Simple Edit / Tests",
+          "description": "Small isolated bugfix, add unit tests, straightforward edit in 1-2 files.",
+          "target": {
+            "runner": "antigravity",
+            "model": "gemini-4-hydrogen-high"
+          },
+          "fallback": [
+            {
+              "runner": "antigravity",
+              "model": "gemini-4-neon-medium"
+            },
+            {
+              "runner": "opencode",
+              "agent": "coder",
+              "model": "opencode-go/glm-5.3",
+              "variant": "high"
+            }
+          ]
+        },
+        "3": {
+          "label": "Routine Engineering",
+          "description": "Well-specified feature or refactor across a few files with clear acceptance criteria.",
+          "target": {
+            "runner": "antigravity",
+            "model": "gemini-4-neon-medium"
+          },
+          "fallback": [
+            {
+              "runner": "antigravity",
+              "model": "gemini-4-hydrogen-high"
+            },
+            {
+              "runner": "antigravity",
+              "model": "claude-opus-5-5-high"
+            },
+            {
+              "runner": "opencode",
+              "agent": "coder",
+              "model": "opencode-go/glm-5.3",
+              "variant": "high"
+            }
+          ]
+        },
+        "4": {
+          "label": "Complex Logic / Multi-File",
+          "description": "Cross-module changes, non-trivial debugging, careful spec or quality review.",
+          "target": {
+            "runner": "antigravity",
+            "model": "gemini-4-neon-high"
+          },
+          "fallback": [
+            {
+              "runner": "antigravity",
+              "model": "claude-opus-5-5-high"
+            },
+            {
+              "runner": "opencode",
+              "agent": "coder",
+              "model": "opencode-go/kimi-k3.1-pro",
+              "variant": "high"
+            }
+          ]
+        },
+        "5": {
+          "label": "Architecture / Security / Critical",
+          "description": "Undecided design, race conditions, security audit, irreversible data/migrations.",
+          "target": {
+            "runner": "antigravity",
+            "model": "gemini-4-neon-xhigh"
+          },
+          "fallback": [
+            {
+              "runner": "antigravity",
+              "model": "claude-opus-5-5-high"
+            },
+            {
+              "runner": "opencode",
+              "agent": "coder",
+              "model": "opencode-go/kimi-k3.1-pro",
+              "variant": "high"
+            }
+          ]
+        }
+      },
+      "uiRoute": {
+        "enabled": true,
+        "label": "UI / Design",
+        "description": "Visual design, frontend layout, CSS/Tailwind styling, typography, animations, design systems, and UI components.",
+        "target": {
+          "runner": "antigravity",
+          "model": "gemini-4-neon-high"
+        },
+        "fallback": [
+          {
+            "runner": "antigravity",
+            "model": "claude-opus-5-5-high"
+          },
+          {
+            "runner": "opencode",
+            "agent": "coder",
+            "model": "opencode-go/glm-5.3",
+            "variant": "high"
+          }
+        ]
+      }
+    }
+  }
+}

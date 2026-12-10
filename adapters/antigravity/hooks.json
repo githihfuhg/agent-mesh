@@ -1,0 +1,11 @@
+{
+  "agent-mesh-router": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "agent-mesh hook antigravity",
+        "timeout": 15
+      }
+    ]
+  }
+}

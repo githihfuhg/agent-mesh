@@ -1,3 +1,5 @@
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
@@ -10,9 +12,12 @@ import {
   VariantLevelSchema,
 } from "../config.ts";
 import { captureContextSnapshot } from "../context.ts";
+import { repoRoot } from "../paths.ts";
+import { applyPreset, deleteUserPreset, listPresets, saveUserPreset } from "../presets.ts";
 import { discoverProviders } from "../providers.ts";
 import { isCoolingDown, loadQuotaState } from "../quota.ts";
 import { executeWithFallback } from "../runners/index.ts";
+import { listLiveRuns, readRunLog, updateLiveRun } from "../runs.ts";
 import type { ProviderStatus } from "../types.ts";
 import {
   createIsolatedWorktree,
@@ -60,11 +65,106 @@ function errorResponse(message: string) {
   };
 }
 
+export const SUBAGENTS_APP_URI = "ui://agent-mesh/subagents.html";
+export const MCP_APP_MIME_TYPE = "text/html;profile=mcp-app";
+
+const INLINE_UI_META = {
+  ui: { resourceUri: SUBAGENTS_APP_URI },
+};
+
+const MONITOR_PANE_META = {
+  ui: { resourceUri: SUBAGENTS_APP_URI },
+  "com.google.antigravity/ui": {
+    entrypoints: [
+      { type: "aux_pane", title: "Agent Mesh" },
+      { type: "global", title: "Agent Mesh" },
+    ],
+  },
+};
+
+const APP_ONLY_META = {
+  ui: { visibility: ["app"] },
+};
+
+export function loadSubagentsAppHtml(): string {
+  const override = process.env.AGENT_MESH_APP_HTML?.trim();
+  const candidates = [
+    ...(override ? [override] : []),
+    join(repoRoot(), "dist", "mcp-app", "subagents.html"),
+  ];
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) {
+      return readFileSync(candidate, "utf8");
+    }
+  }
+  return `<!doctype html><html><body style="font-family:system-ui;padding:16px">Agent Mesh UI bundle not built yet. Run <code>bun run build:mcp-app</code>.</body></html>`;
+}
+
+function buildMonitorSnapshot(focusedRunId?: string) {
+  let activePreset: string | null = null;
+  let presets: Array<{ id: string; name: string; active: boolean }> = [];
+  try {
+    const { config } = loadProfiles();
+    activePreset = config.activePreset ?? null;
+    presets = listPresets({ activePreset: config.activePreset }).map((p) => ({
+      id: p.id,
+      name: p.name,
+      active: p.active,
+    }));
+  } catch {
+    // Fallback if profiles unreadable.
+  }
+  const runs = listLiveRuns();
+  return {
+    runs,
+    activePreset,
+    presets,
+    ...(focusedRunId ? { focusedRunId } : {}),
+  };
+}
+
+function parseChangedFilesFromDiffStat(diffStat: string | undefined, cwd: string): string[] {
+  if (!diffStat) return [];
+  const files: string[] = [];
+  for (const line of diffStat.split(/\r?\n/)) {
+    const m = /^\s*([^|]+?)\s*\|\s*\d+/.exec(line);
+    if (m?.[1]) {
+      const rel = m[1].trim();
+      if (rel && !rel.includes("=>")) {
+        files.push(rel.startsWith("/") ? rel : join(cwd, rel));
+      }
+    }
+  }
+  return files.slice(0, 20);
+}
+
 export function createAgentMeshServer(): McpServer {
   const server = new McpServer({
     name: "agent-mesh",
-    version: "0.2.0",
+    version: "0.3.0",
   });
+
+  server.registerResource(
+    "agent_mesh_subagents_app",
+    SUBAGENTS_APP_URI,
+    {
+      title: "Agent Mesh Subagents",
+      description: "Live subagent execution monitor, streaming logs, and preset switcher.",
+      mimeType: MCP_APP_MIME_TYPE,
+      _meta: {
+        ui: { prefersBorder: false },
+      },
+    },
+    async () => ({
+      contents: [
+        {
+          uri: SUBAGENTS_APP_URI,
+          mimeType: MCP_APP_MIME_TYPE,
+          text: loadSubagentsAppHtml(),
+        },
+      ],
+    }),
+  );
 
   server.registerTool(
     "mesh_list_models",
@@ -91,6 +191,8 @@ export function createAgentMeshServer(): McpServer {
 
         const payload = {
           profilesSource: source,
+          activePreset: config.activePreset ?? null,
+          presets: listPresets({ activePreset: config.activePreset }),
           defaultTimeoutMs: config.defaultTimeoutMs,
           roles: config.roles,
           router: resolveRouterConfig(config),
@@ -137,6 +239,7 @@ export function createAgentMeshServer(): McpServer {
   server.registerTool(
     "mesh_research",
     {
+      title: "Research Subagent",
       description:
         "Run read-only codebase research using the configured research role (or an explicit OpenCode/Codex/Antigravity/Claude/Ollama model and variant) and return concise findings with file:line citations.",
       inputSchema: {
@@ -150,6 +253,7 @@ export function createAgentMeshServer(): McpServer {
         skills: z.array(z.string()).optional().describe("Optional skill names to inline from host skills."),
         inheritContext: z.boolean().optional().describe("Inherit host skills, project rules, and portable MCP servers (default: config inheritance.enabled)."),
       },
+      _meta: INLINE_UI_META,
     },
     async ({ query, cwd, paths, role, runner, model, variant, skills, inheritContext }) => {
       try {
@@ -171,7 +275,7 @@ export function createAgentMeshServer(): McpServer {
           config,
         });
 
-        const { result, fallbackUsed, attempts } = execResult;
+        const { result, fallbackUsed, attempts, runId } = execResult;
         const meta = [
           `runner=${result.runner}`,
           result.model ? `model=${result.model}` : null,
@@ -185,18 +289,42 @@ export function createAgentMeshServer(): McpServer {
 
         if (!result.ok) {
           const authHint = result.authFixCommand ? `\nFix: ${result.authFixCommand}` : "";
-          return errorResponse(
-            `[agent-mesh research failed] ${meta}\nError (${result.errorKind ?? "error"}): ${result.error ?? "unknown error"}${authHint}\n\n${result.output}`,
-          );
+          return {
+            isError: true,
+            content: [
+              {
+                type: "text" as const,
+                text: `[agent-mesh research failed] ${meta}\nError (${result.errorKind ?? "error"}): ${result.error ?? "unknown error"}${authHint}\n\n${result.output}`,
+              },
+            ],
+            structuredContent: {
+              ...(runId ? { runId } : {}),
+              ok: false,
+              role: targetRole,
+              runner: result.runner,
+              ...(result.model ? { model: result.model } : {}),
+              durationMs: result.durationMs,
+              error: result.error ?? "unknown error",
+            },
+          };
         }
 
         return {
           content: [
             {
-              type: "text",
+              type: "text" as const,
               text: `[agent-mesh research] ${meta}\n\n${result.output}`,
             },
           ],
+          structuredContent: {
+            ...(runId ? { runId } : {}),
+            ok: true,
+            role: targetRole,
+            runner: result.runner,
+            ...(result.model ? { model: result.model } : {}),
+            durationMs: result.durationMs,
+            ...(result.usage ? { usage: result.usage } : {}),
+          },
         };
       } catch (error) {
         return errorResponse(error instanceof Error ? error.message : String(error));
@@ -207,6 +335,7 @@ export function createAgentMeshServer(): McpServer {
   server.registerTool(
     "mesh_delegate",
     {
+      title: "Delegate Subagent",
       description:
         "Delegate a coding, UI/design, review, or verification task to a configured role (e.g. coder_routine, ui_design, checker, auto), with complexity + UI routing, inherited host skills/MCP, and automatic worktree cleanup.",
       inputSchema: {
@@ -234,6 +363,7 @@ export function createAgentMeshServer(): McpServer {
           .optional()
           .describe("Keep the checked-out worktree directory on disk after finishing (overrides alwaysCleanupDirectory)."),
       },
+      _meta: INLINE_UI_META,
     },
     async ({ task, cwd, role, autoRoute, runner, model, variant, skills, inheritContext, worktree, keepWorktree }) => {
       let wtInfo: Awaited<ReturnType<typeof createIsolatedWorktree>> | null = null;
@@ -258,6 +388,7 @@ export function createAgentMeshServer(): McpServer {
           autoRoute: Boolean(autoRoute || targetRole === "auto"),
           skills,
           inheritContext,
+          ...(wtInfo ? { worktreeBranch: wtInfo.branch } : {}),
           override: {
             ...(runner ? { runner } : {}),
             ...(model ? { model } : {}),
@@ -274,8 +405,17 @@ export function createAgentMeshServer(): McpServer {
             })
           : undefined;
 
-        const { result, fallbackUsed, attempts, judge } = execResult;
+        if (execResult.runId && worktreeSummary) {
+          const changedFiles = parseChangedFilesFromDiffStat(worktreeSummary.diffStat, cwd);
+          updateLiveRun(execResult.runId, {
+            worktreeBranch: worktreeSummary.branch,
+            ...(changedFiles.length > 0 ? { changedFiles } : {}),
+          });
+        }
+
+        const { result, fallbackUsed, attempts, judge, runId } = execResult;
         const summary = {
+          ...(runId ? { runId } : {}),
           ok: result.ok,
           role: targetRole,
           runner: result.runner,
@@ -297,7 +437,17 @@ export function createAgentMeshServer(): McpServer {
 
         return {
           ...(result.ok ? {} : { isError: true }),
-          content: [{ type: "text", text: JSON.stringify(summary, null, 2) }],
+          content: [{ type: "text" as const, text: JSON.stringify(summary, null, 2) }],
+          structuredContent: {
+            ...(runId ? { runId } : {}),
+            ok: result.ok,
+            role: targetRole,
+            runner: result.runner,
+            ...(result.model ? { model: result.model } : {}),
+            durationMs: result.durationMs,
+            ...(judge ? { judge } : {}),
+            ...(result.usage ? { usage: result.usage } : {}),
+          },
         };
       } catch (error) {
         if (wtInfo) {
@@ -305,6 +455,209 @@ export function createAgentMeshServer(): McpServer {
             () => undefined,
           );
         }
+        return errorResponse(error instanceof Error ? error.message : String(error));
+      }
+    },
+  );
+
+  server.registerTool(
+    "mesh_monitor",
+    {
+      title: "Agent Mesh",
+      description:
+        "Open the live Agent Mesh subagent monitor panel showing running and recent subagents, streaming logs, final outputs, token usage, and active preset switching.",
+      inputSchema: {
+        runId: z.string().optional().describe("Optional run ID to focus in the monitor."),
+      },
+      _meta: MONITOR_PANE_META,
+    },
+    async ({ runId }) => {
+      const snapshot = buildMonitorSnapshot(runId);
+      const running = snapshot.runs.filter((r) => r.status === "running").length;
+      const lines = [
+        `Agent Mesh monitor — active preset: ${snapshot.activePreset ?? "custom"}, ${running} running, ${snapshot.runs.length} recent runs.`,
+        ...snapshot.runs.slice(0, 8).map(
+          (r) =>
+            `- [${r.status}] ${r.role} (${r.runner}:${r.model ?? "default"}) ${r.task.slice(0, 80)}`,
+        ),
+      ];
+      return {
+        content: [{ type: "text" as const, text: lines.join("\n") }],
+        structuredContent: snapshot,
+      };
+    },
+  );
+
+  server.registerTool(
+    "mesh_app_snapshot",
+    {
+      title: "Agent Mesh Live Snapshot",
+      description: "App-only live snapshot of running and recent subagent runs.",
+      inputSchema: {},
+      _meta: APP_ONLY_META,
+    },
+    async () => {
+      const snapshot = buildMonitorSnapshot();
+      return {
+        content: [{ type: "text" as const, text: JSON.stringify(snapshot) }],
+        structuredContent: snapshot,
+      };
+    },
+  );
+
+  server.registerTool(
+    "mesh_app_run_log",
+    {
+      title: "Agent Mesh Run Log",
+      description: "App-only tool to fetch full log output for a subagent run.",
+      inputSchema: {
+        runId: z.string().min(1),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async ({ runId }) => {
+      const log = readRunLog(runId) ?? "No log file found for this run.";
+      return {
+        content: [{ type: "text" as const, text: log.slice(-100_000) }],
+        structuredContent: { runId, log: log.slice(-100_000) },
+      };
+    },
+  );
+
+  server.registerTool(
+    "mesh_app_apply_preset",
+    {
+      title: "Agent Mesh Apply Preset (App)",
+      description: "App-only tool to switch active agent-mesh preset from the monitor UI.",
+      inputSchema: {
+        preset: z.string().min(1),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async ({ preset }) => {
+      try {
+        applyPreset(preset.trim());
+        const snapshot = buildMonitorSnapshot();
+        return {
+          content: [{ type: "text" as const, text: JSON.stringify(snapshot) }],
+          structuredContent: snapshot,
+        };
+      } catch (error) {
+        return errorResponse(error instanceof Error ? error.message : String(error));
+      }
+    },
+  );
+
+  server.registerTool(
+    "mesh_presets",
+    {
+      description:
+        "List, apply, or save agent-mesh model/role presets (e.g. antigravity-20, antigravity-100) for one-step switching between subscription tiers.",
+      inputSchema: {
+        action: z
+          .enum(["list", "apply", "save", "delete"])
+          .optional()
+          .describe('Action to perform: "list" (default), "apply" (switch active preset), "save" (snapshot current profiles.json as a custom preset), or "delete" (remove a custom user preset).'),
+        preset: z
+          .string()
+          .optional()
+          .describe('Preset ID for "apply", "save", or "delete" (e.g. "antigravity-20", "antigravity-100").'),
+        name: z.string().optional().describe('Human-readable label when action="save".'),
+        description: z.string().optional().describe('Short description when action="save".'),
+      },
+    },
+    async ({ action, preset, name, description }) => {
+      try {
+        const op = action ?? "list";
+        if (op === "list") {
+          const { config, source } = loadProfiles();
+          const presets = listPresets({ activePreset: config.activePreset });
+          return {
+            content: [
+              {
+                type: "text",
+                text: JSON.stringify(
+                  {
+                    profilesSource: source,
+                    activePreset: config.activePreset ?? null,
+                    presets,
+                  },
+                  null,
+                  2,
+                ),
+              },
+            ],
+          };
+        }
+
+        if (!preset?.trim()) {
+          return errorResponse(`Missing required parameter "preset" for action="${op}".`);
+        }
+
+        if (op === "apply") {
+          const applied = applyPreset(preset.trim());
+          return {
+            content: [
+              {
+                type: "text",
+                text: JSON.stringify(
+                  {
+                    ok: true,
+                    activePreset: applied.preset.id,
+                    savedTo: applied.savedTo,
+                    preset: applied.preset,
+                    presets: applied.presets,
+                  },
+                  null,
+                  2,
+                ),
+              },
+            ],
+          };
+        }
+
+        if (op === "delete") {
+          const deleted = deleteUserPreset(preset.trim());
+          return {
+            content: [
+              {
+                type: "text",
+                text: JSON.stringify(
+                  {
+                    ok: true,
+                    deleted: deleted.deleted,
+                    resetToBuiltin: deleted.resetToBuiltin,
+                    activePreset: deleted.config.activePreset ?? null,
+                    presets: deleted.presets,
+                  },
+                  null,
+                  2,
+                ),
+              },
+            ],
+          };
+        }
+
+        const saved = saveUserPreset(preset.trim(), { name, description });
+        return {
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify(
+                {
+                  ok: true,
+                  activePreset: saved.preset.id,
+                  savedTo: saved.savedTo,
+                  preset: saved.preset,
+                  presets: saved.presets,
+                },
+                null,
+                2,
+              ),
+            },
+          ],
+        };
+      } catch (error) {
         return errorResponse(error instanceof Error ? error.message : String(error));
       }
     },
