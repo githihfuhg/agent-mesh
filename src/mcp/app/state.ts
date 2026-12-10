@@ -87,6 +87,7 @@ export interface PendingToolInput {
 export interface MonitorUiState {
   scope: MonitorScope;
   scopeLocked: boolean;
+  scopeGeneration: number;
   chatId: string | null;
   selectedChatFilter: string | null;
   chats: ChatSummary[];
@@ -99,6 +100,7 @@ export interface MonitorUiState {
   detailTab: "result" | "log";
   fullLogs: Record<string, string>;
   loadingLog: boolean;
+  loadingFilter: boolean;
   switchingPreset: boolean;
   bindingChat: boolean;
   pendingToolInput: PendingToolInput | null;
@@ -116,6 +118,7 @@ export function createInitialUiState(
   return {
     scope: "chat",
     scopeLocked: false,
+    scopeGeneration: 0,
     chatId: null,
     selectedChatFilter: null,
     chats: [],
@@ -128,6 +131,7 @@ export function createInitialUiState(
     detailTab: "log",
     fullLogs: {},
     loadingLog: false,
+    loadingFilter: false,
     switchingPreset: false,
     bindingChat: false,
     pendingToolInput: null,
@@ -216,12 +220,81 @@ export function canAttachRunToChat(
   return Boolean(state.canUpdateContext) && state.scope !== "global";
 }
 
+export function statusClass(status: string): "running" | "ok" | "failed" {
+  if (status === "running") return "running";
+  if (status === "ok") return "ok";
+  return "failed";
+}
+
+export function isUnboundChatView(
+  state: Pick<MonitorUiState, "scope" | "chatId" | "pendingToolInput">,
+): boolean {
+  return state.scope === "chat" && !normalizeChatId(state.chatId) && !state.pendingToolInput;
+}
+
+export function shouldApplyResponse(
+  state: Pick<MonitorUiState, "scopeGeneration">,
+  requestGeneration: number,
+): boolean {
+  return state.scopeGeneration === requestGeneration;
+}
+
+function resetScopedData(state: MonitorUiState): void {
+  state.scopeGeneration += 1;
+  state.runs = [];
+  state.selectedRunId = null;
+  state.fullLogs = {};
+  state.loadingLog = false;
+  state.loadingFilter = false;
+}
+
+export function selectGlobalChatFilter(
+  state: MonitorUiState,
+  nextFilter: string | null | undefined,
+): boolean {
+  if (state.scope !== "global") return false;
+  const normalized = normalizeChatId(nextFilter);
+  if (state.selectedChatFilter === normalized) return false;
+  state.selectedChatFilter = normalized;
+  resetScopedData(state);
+  state.loadingFilter = true;
+  return true;
+}
+
 export function applySnapshot(state: MonitorUiState, snap: Partial<SnapshotPayload>): void {
   const incomingChatId = normalizeChatId(snap.chatId);
+  let nextScope = state.scope;
+  let nextChatId = state.chatId;
+  let nextSelectedFilter = state.selectedChatFilter;
+
+  if (snap.scope === "global") {
+    nextScope = "global";
+    nextChatId = null;
+    if (snap.selectedChatId !== undefined) {
+      nextSelectedFilter = normalizeChatId(snap.selectedChatId);
+    }
+  } else if (snap.scope === "chat" || incomingChatId) {
+    nextScope = "chat";
+    nextSelectedFilter = null;
+    if (incomingChatId) {
+      nextChatId = incomingChatId;
+    } else if (snap.chatId === null || snap.needsChatId) {
+      nextChatId = null;
+    }
+  }
+
+  if (
+    nextScope !== state.scope ||
+    nextChatId !== state.chatId ||
+    nextSelectedFilter !== state.selectedChatFilter
+  ) {
+    resetScopedData(state);
+  }
 
   if (snap.scope === "global") {
     state.scope = "global";
     state.scopeLocked = true;
+    state.chatId = null;
     state.needsChatId = false;
     state.bindingChat = false;
     if (Array.isArray(snap.chats)) {
@@ -238,12 +311,17 @@ export function applySnapshot(state: MonitorUiState, snap: Partial<SnapshotPaylo
       state.chatId = incomingChatId;
       state.needsChatId = false;
       state.bindingChat = false;
+    } else if (snap.chatId === null || snap.needsChatId) {
+      state.chatId = null;
+      state.needsChatId = Boolean(snap.needsChatId);
     } else if (!state.chatId) {
       state.needsChatId = Boolean(snap.needsChatId);
     } else {
       state.needsChatId = false;
     }
   }
+
+  state.loadingFilter = false;
 
   if (Array.isArray(snap.runs)) {
     state.runs = snap.runs;
@@ -269,6 +347,18 @@ export function applySnapshot(state: MonitorUiState, snap: Partial<SnapshotPaylo
   }
 }
 
+export function applySnapshotIfCurrent(
+  state: MonitorUiState,
+  snap: Partial<SnapshotPayload>,
+  requestGeneration: number,
+): boolean {
+  if (!shouldApplyResponse(state, requestGeneration)) {
+    return false;
+  }
+  applySnapshot(state, snap);
+  return true;
+}
+
 export function applyToolInput(
   state: MonitorUiState,
   args: unknown,
@@ -281,6 +371,13 @@ export function applyToolInput(
 
   const incomingChatId = normalizeChatId(rec.chatId);
   if (incomingChatId) {
+    if (
+      state.scope !== "chat" ||
+      state.chatId !== incomingChatId ||
+      state.selectedChatFilter !== null
+    ) {
+      resetScopedData(state);
+    }
     state.scope = "chat";
     state.scopeLocked = true;
     state.chatId = incomingChatId;
@@ -326,6 +423,13 @@ export function applyToolResult(
 
   const incomingChatId = normalizeChatId(data.chatId);
   if (incomingChatId) {
+    if (
+      state.scope !== "chat" ||
+      state.chatId !== incomingChatId ||
+      state.selectedChatFilter !== null
+    ) {
+      resetScopedData(state);
+    }
     state.scope = "chat";
     state.scopeLocked = true;
     state.chatId = incomingChatId;

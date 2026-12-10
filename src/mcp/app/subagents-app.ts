@@ -4,7 +4,7 @@ import {
   applyHostStyleVariables,
 } from "@modelcontextprotocol/ext-apps/app-with-deps";
 import {
-  applySnapshot,
+  applySnapshotIfCurrent,
   applyToolInput,
   applyToolResult,
   BIND_CHAT_MESSAGE,
@@ -16,6 +16,10 @@ import {
   detectInitialScope,
   formatChatBadge,
   formatChatOptionLabel,
+  isUnboundChatView,
+  selectGlobalChatFilter,
+  shouldApplyResponse,
+  statusClass,
   UNASSIGNED_CHAT_FILTER,
   type LiveRunRecord,
   type RunUsage,
@@ -24,6 +28,8 @@ import {
 
 const state = createInitialUiState();
 let snapshotSeq = 0;
+let activeFetchSeq = 0;
+let inFlightGeneration: number | null = null;
 let pendingRefetch = false;
 
 const app = new App({ name: "Agent Mesh", version: "0.3.0" }, {});
@@ -127,34 +133,47 @@ async function fetchSnapshot(force = false) {
     scheduleNextPoll();
     return;
   }
-  if (state.inFlightSnapshot) {
+  const gen = state.scopeGeneration;
+  if (state.inFlightSnapshot && inFlightGeneration === gen) {
     if (force) {
       pendingRefetch = true;
     }
     return;
   }
   const seq = ++snapshotSeq;
+  activeFetchSeq = seq;
+  inFlightGeneration = gen;
   state.inFlightSnapshot = true;
+  pendingRefetch = false;
   try {
     const res = await app.callServerTool({
       name: "mesh_app_snapshot",
       arguments: args,
     });
-    if (seq !== snapshotSeq) return;
+    if (seq !== snapshotSeq || !shouldApplyResponse(state, gen)) return;
     const data = extractStructured(res);
-    if (data) {
-      applySnapshot(state, data as Partial<SnapshotPayload>);
+    if (data && applySnapshotIfCurrent(state, data as Partial<SnapshotPayload>, gen)) {
+      render();
+    } else if (state.loadingFilter) {
+      state.loadingFilter = false;
       render();
     }
   } catch {
     // Polling failures are non-fatal; retry on next tick.
+    if (seq === activeFetchSeq && shouldApplyResponse(state, gen) && state.loadingFilter) {
+      state.loadingFilter = false;
+      render();
+    }
   } finally {
-    state.inFlightSnapshot = false;
-    if (pendingRefetch) {
-      pendingRefetch = false;
-      void fetchSnapshot();
-    } else {
-      scheduleNextPoll();
+    if (seq === activeFetchSeq) {
+      state.inFlightSnapshot = false;
+      inFlightGeneration = null;
+      if (pendingRefetch) {
+        pendingRefetch = false;
+        void fetchSnapshot();
+      } else {
+        scheduleNextPoll();
+      }
     }
   }
 }
@@ -166,6 +185,7 @@ async function loadFullLog(runId: string) {
     render();
     return;
   }
+  const gen = state.scopeGeneration;
   state.loadingLog = true;
   render();
   try {
@@ -173,6 +193,7 @@ async function loadFullLog(runId: string) {
       name: "mesh_app_run_log",
       arguments: args,
     });
+    if (!shouldApplyResponse(state, gen)) return;
     const isErr = Boolean(res && typeof res === "object" && (res as { isError?: boolean }).isError);
     const data = extractStructured(res);
     if (isErr) {
@@ -181,15 +202,19 @@ async function loadFullLog(runId: string) {
       state.fullLogs[runId] = data.log;
     }
   } catch {
+    if (!shouldApplyResponse(state, gen)) return;
     state.statusMessage = "Failed to load log file.";
   } finally {
-    state.loadingLog = false;
-    render();
+    if (shouldApplyResponse(state, gen)) {
+      state.loadingLog = false;
+      render();
+    }
   }
 }
 
 async function switchPreset(presetId: string) {
   if (!presetId || presetId === state.activePreset) return;
+  const gen = state.scopeGeneration;
   state.switchingPreset = true;
   state.statusMessage = null;
   render();
@@ -198,14 +223,15 @@ async function switchPreset(presetId: string) {
       name: "mesh_app_apply_preset",
       arguments: buildPresetArgs(presetId, state),
     });
+    if (!shouldApplyResponse(state, gen)) return;
     const data = extractStructured(res);
-    if (data) {
+    if (data && applySnapshotIfCurrent(state, data as Partial<SnapshotPayload>, gen)) {
       snapshotSeq++;
-      applySnapshot(state, data as Partial<SnapshotPayload>);
       scheduleNextPoll();
       state.statusMessage = `Preset switched to ${presetId}`;
     }
   } catch {
+    if (!shouldApplyResponse(state, gen)) return;
     state.statusMessage = `Failed to switch preset to ${presetId}`;
   } finally {
     state.switchingPreset = false;
@@ -324,7 +350,7 @@ function render() {
   if (!root) return;
 
   const canPoll = buildSnapshotArgs(state) !== null;
-  const isUnboundChat = state.scope === "chat" && !state.chatId && state.needsChatId;
+  const isUnboundChat = isUnboundChatView(state);
   const runningCount = state.runs.filter((r) => r.status === "running").length;
   const filtered = getFilteredRuns();
   const selected =
@@ -342,9 +368,11 @@ function render() {
 
   const countText = isUnboundChat
     ? "Unbound"
-    : runningCount > 0
-      ? `${runningCount} running`
-      : `${state.runs.length} runs`;
+    : state.loadingFilter
+      ? "Loading…"
+      : runningCount > 0
+        ? `${runningCount} running`
+        : `${state.runs.length} runs`;
 
   const pendingBanner =
     state.pendingToolInput && runningCount === 0
@@ -374,8 +402,9 @@ function render() {
   } else {
     const showChatBadgeOnCards = state.scope === "global" && state.selectedChatFilter === null;
 
-    const listHtml =
-      filtered.length === 0
+    const listHtml = state.loadingFilter
+      ? `<div class="empty"><span class="spinner" aria-hidden="true"></span> Loading runs…</div>`
+      : filtered.length === 0
         ? `<div class="empty">${
             state.runs.length === 0
               ? state.scope === "global"
@@ -403,7 +432,7 @@ function render() {
               );
               return `<button type="button" class="run-row${isSelected ? " selected" : ""}" data-run-id="${esc(run.id)}">
                 <div class="run-row-top">
-                  <span class="status status-${run.status}">${
+                  <span class="status status-${statusClass(run.status)}">${
                     run.status === "running" ? '<span class="spinner-sm"></span>' : ""
                   }${statusLabel(run.status)}</span>
                   <span class="role-name">${esc(run.role)}</span>
@@ -476,7 +505,7 @@ function render() {
           <div class="detail-title-wrap">
             <div class="detail-title">${esc(selected.task)}</div>
             <div class="detail-sub">
-              <span class="status status-${selected.status}">${statusLabel(selected.status)}</span>
+              <span class="status status-${statusClass(selected.status)}">${statusLabel(selected.status)}</span>
               ${detailChatBadge}
               <span>${esc(selected.runner)} / ${esc(shortModel(selected))}</span>
               <span>${
@@ -618,11 +647,11 @@ function render() {
 
   const chatFilterSelect = document.getElementById("chat-filter") as HTMLSelectElement | null;
   chatFilterSelect?.addEventListener("change", () => {
-    state.selectedChatFilter = chatFilterSelect.value ? chatFilterSelect.value : null;
-    state.selectedRunId = null;
-    snapshotSeq++;
-    render();
-    void fetchSnapshot(true);
+    if (selectGlobalChatFilter(state, chatFilterSelect.value)) {
+      snapshotSeq++;
+      render();
+      void fetchSnapshot(true);
+    }
   });
 
   const bindChatBtn = document.getElementById("bind-chat-btn");
@@ -633,7 +662,11 @@ function render() {
 
 // Register handlers BEFORE connect() so no host notification is missed.
 app.ontoolinput = ({ arguments: args }) => {
+  const prevGen = state.scopeGeneration;
   const { changed, shouldFetch } = applyToolInput(state, args);
+  if (state.scopeGeneration !== prevGen) {
+    snapshotSeq++;
+  }
   if (changed) {
     if (state.chatId && state.statusMessage?.startsWith("Requested chat binding")) {
       state.statusMessage = null;
@@ -647,9 +680,10 @@ app.ontoolinput = ({ arguments: args }) => {
 };
 
 app.ontoolresult = (result) => {
+  const prevGen = state.scopeGeneration;
   const data = extractStructured(result);
   const { appliedSnapshot, shouldFetch } = applyToolResult(state, data);
-  if (appliedSnapshot) {
+  if (appliedSnapshot || state.scopeGeneration !== prevGen) {
     snapshotSeq++;
   }
   if (state.chatId && state.statusMessage?.startsWith("Requested chat binding")) {
@@ -684,7 +718,11 @@ async function init() {
   state.canUpdateContext = Boolean(caps?.updateModelContext);
   state.canSendMessage = Boolean(caps?.message);
   if (!state.scopeLocked) {
-    state.scope = detectInitialScope(caps);
+    const nextScope = detectInitialScope(caps);
+    if (nextScope !== state.scope) {
+      state.scope = nextScope;
+      state.scopeGeneration += 1;
+    }
   }
 
   // Live 1s elapsed timer while any run is active.

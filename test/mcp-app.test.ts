@@ -12,6 +12,7 @@ import {
 import { appendLiveRunChunk, createLiveRun, type LiveRunsStoreOptions } from "../src/runs.ts";
 import type { ChatSummary, LiveRunRecord } from "../src/types.ts";
 import {
+  applySnapshotIfCurrent,
   applyToolInput,
   applyToolResult,
   BIND_CHAT_MESSAGE,
@@ -23,6 +24,10 @@ import {
   detectInitialScope,
   formatChatBadge,
   formatChatOptionLabel,
+  isUnboundChatView,
+  selectGlobalChatFilter,
+  shouldApplyResponse,
+  statusClass,
   UNASSIGNED_CHAT_FILTER,
   type ChatSummary as UiChatSummary,
   type LiveRunRecord as UiLiveRunRecord,
@@ -619,5 +624,247 @@ describe("MCP App UI scope state helpers", () => {
     expect(canAttachRunToChat({ scope: "chat", canUpdateContext: false })).toBe(false);
     expect(canAttachRunToChat({ scope: "global", canUpdateContext: true })).toBe(false);
     expect(canAttachRunToChat({ scope: "global", canUpdateContext: false })).toBe(false);
+  });
+
+  it("clears prior chat state on rebind, increments scopeGeneration, and discards late responses", () => {
+    const state = createInitialUiState({
+      scope: "chat",
+      scopeLocked: true,
+      chatId: "chat-a",
+      runs: [sampleRunA],
+      selectedRunId: "run_a",
+      fullLogs: { run_a: "Chat A secret log" },
+      loadingLog: true,
+    });
+    const chatAGen = state.scopeGeneration;
+    expect(chatAGen).toBe(0);
+
+    // Same-chat tool input must keep existing runs and generation
+    applyToolInput(state, { chatId: "chat-a", task: "Follow-up in A" });
+    expect(state.scopeGeneration).toBe(chatAGen);
+    expect(state.runs).toEqual([sampleRunA]);
+    expect(state.fullLogs).toEqual({ run_a: "Chat A secret log" });
+
+    // Rebinding via applyToolInput to Chat B clears Chat A runs/selection/logs and bumps generation
+    applyToolInput(state, { chatId: "chat-b", task: "New task in B" });
+    expect(state.scope).toBe("chat");
+    expect(state.chatId).toBe("chat-b");
+    expect(state.scopeGeneration).toBe(chatAGen + 1);
+    expect(state.runs).toEqual([]);
+    expect(state.selectedRunId).toBeNull();
+    expect(state.fullLogs).toEqual({});
+    expect(state.loadingLog).toBe(false);
+
+    // Late snapshot from Chat A's generation (or global) is discarded without overwriting Chat B
+    expect(shouldApplyResponse(state, chatAGen)).toBe(false);
+    const appliedLateChatA = applySnapshotIfCurrent(
+      state,
+      {
+        scope: "chat",
+        chatId: "chat-a",
+        runs: [sampleRunA],
+        activePreset: "antigravity-20",
+        presets: [],
+      },
+      chatAGen,
+    );
+    expect(appliedLateChatA).toBe(false);
+    expect(state.scope).toBe("chat");
+    expect(state.chatId).toBe("chat-b");
+    expect(state.runs).toEqual([]);
+
+    const appliedLateGlobal = applySnapshotIfCurrent(
+      state,
+      {
+        scope: "global",
+        runs: [sampleRunA, sampleRunB],
+        chats: sampleChats,
+        activePreset: "antigravity-20",
+        presets: [],
+      },
+      chatAGen,
+    );
+    expect(appliedLateGlobal).toBe(false);
+    expect(state.scope).toBe("chat");
+    expect(state.chatId).toBe("chat-b");
+    expect(state.runs).toEqual([]);
+
+    // Current-generation snapshot for Chat B applies cleanly
+    const chatBGen = state.scopeGeneration;
+    expect(shouldApplyResponse(state, chatBGen)).toBe(true);
+    const appliedChatB = applySnapshotIfCurrent(
+      state,
+      {
+        scope: "chat",
+        chatId: "chat-b",
+        runs: [sampleRunB],
+        activePreset: "antigravity-20",
+        presets: [],
+      },
+      chatBGen,
+    );
+    expect(appliedChatB).toBe(true);
+    expect(state.runs.map((r) => r.id)).toEqual(["run_b"]);
+    state.fullLogs.run_b = "Chat B secret log";
+
+    // Non-snapshot applyToolResult rebinding from Chat B to Chat C clears Chat B runs/logs
+    const resC = applyToolResult(state, {
+      runId: "run_c",
+      chatId: "chat-c",
+      ok: true,
+    });
+    expect(resC.appliedSnapshot).toBe(false);
+    expect(resC.shouldFetch).toBe(true);
+    expect(state.chatId).toBe("chat-c");
+    expect(state.scopeGeneration).toBe(chatBGen + 1);
+    expect(state.runs).toEqual([]);
+    expect(state.fullLogs).toEqual({});
+    expect(state.selectedRunId).toBe("run_c");
+
+    // Late Chat B response is discarded after non-snapshot rebind to Chat C
+    expect(
+      applySnapshotIfCurrent(
+        state,
+        { scope: "chat", chatId: "chat-b", runs: [sampleRunB] },
+        chatBGen,
+      ),
+    ).toBe(false);
+    expect(state.chatId).toBe("chat-c");
+    expect(state.runs).toEqual([]);
+  });
+
+  it("clears stale runs on global chat filter change and discards late preset/snapshot responses", () => {
+    const state = createInitialUiState({
+      scope: "global",
+      scopeLocked: true,
+      selectedChatFilter: null,
+      runs: [sampleRunA, sampleRunB],
+      chats: sampleChats,
+      selectedRunId: "run_a",
+      fullLogs: { run_a: "log-a" },
+      activePreset: "antigravity-20",
+    });
+    const prevGen = state.scopeGeneration;
+
+    // Selecting the same filter is a no-op
+    expect(selectGlobalChatFilter(state, "")).toBe(false);
+    expect(state.scopeGeneration).toBe(prevGen);
+    expect(state.runs).toHaveLength(2);
+
+    // Switching global filter to chat-b increments generation, clears runs/selection/logs, sets loadingFilter
+    expect(selectGlobalChatFilter(state, "chat-b")).toBe(true);
+    expect(state.selectedChatFilter).toBe("chat-b");
+    expect(state.scopeGeneration).toBe(prevGen + 1);
+    expect(state.runs).toEqual([]);
+    expect(state.selectedRunId).toBeNull();
+    expect(state.fullLogs).toEqual({});
+    expect(state.loadingFilter).toBe(true);
+
+    // Late preset response from prior filter generation cannot revert selectedChatFilter or restore stale runs
+    const appliedStalePreset = applySnapshotIfCurrent(
+      state,
+      {
+        scope: "global",
+        selectedChatId: null,
+        runs: [sampleRunA, sampleRunB],
+        chats: sampleChats,
+        activePreset: "antigravity-100",
+        presets: [],
+      },
+      prevGen,
+    );
+    expect(appliedStalePreset).toBe(false);
+    expect(state.selectedChatFilter).toBe("chat-b");
+    expect(state.runs).toEqual([]);
+    expect(state.loadingFilter).toBe(true);
+    expect(state.activePreset).toBe("antigravity-20");
+
+    // Current-generation filtered snapshot applies cleanly and clears loadingFilter
+    const nextGen = state.scopeGeneration;
+    const appliedFiltered = applySnapshotIfCurrent(
+      state,
+      {
+        scope: "global",
+        selectedChatId: "chat-b",
+        runs: [sampleRunB],
+        chats: sampleChats,
+        activePreset: "antigravity-100",
+        presets: [],
+      },
+      nextGen,
+    );
+    expect(appliedFiltered).toBe(true);
+    expect(state.selectedChatFilter).toBe("chat-b");
+    expect(state.runs.map((r) => r.id)).toEqual(["run_b"]);
+    expect(state.loadingFilter).toBe(false);
+    expect(state.activePreset).toBe("antigravity-100");
+  });
+
+  it("treats chat view without chatId and pendingToolInput as unbound even when needsChatId is false", () => {
+    expect(
+      isUnboundChatView(
+        createInitialUiState({
+          scope: "chat",
+          chatId: null,
+          needsChatId: false,
+          pendingToolInput: null,
+        }),
+      ),
+    ).toBe(true);
+
+    expect(
+      isUnboundChatView(
+        createInitialUiState({
+          scope: "chat",
+          chatId: "   ",
+          needsChatId: false,
+          pendingToolInput: null,
+        }),
+      ),
+    ).toBe(true);
+
+    expect(
+      isUnboundChatView(
+        createInitialUiState({
+          scope: "chat",
+          chatId: null,
+          needsChatId: true,
+          pendingToolInput: { task: "starting" },
+        }),
+      ),
+    ).toBe(false);
+
+    expect(
+      isUnboundChatView(
+        createInitialUiState({
+          scope: "chat",
+          chatId: "chat-a",
+          needsChatId: false,
+          pendingToolInput: null,
+        }),
+      ),
+    ).toBe(false);
+
+    expect(
+      isUnboundChatView(
+        createInitialUiState({
+          scope: "global",
+          chatId: null,
+          needsChatId: false,
+          pendingToolInput: null,
+        }),
+      ),
+    ).toBe(false);
+  });
+
+  it("maps run status strings safely to allowed CSS status classes", () => {
+    expect(statusClass("running")).toBe("running");
+    expect(statusClass("ok")).toBe("ok");
+    expect(statusClass("failed")).toBe("failed");
+    expect(statusClass("")).toBe("failed");
+    expect(statusClass("unknown")).toBe("failed");
+    expect(statusClass('ok" onclick="alert(1)')).toBe("failed");
+    expect(statusClass("running extra-class")).toBe("failed");
+    expect(statusClass("<script>alert(1)</script>")).toBe("failed");
   });
 });
