@@ -90,6 +90,7 @@ export interface MonitorUiState {
   scopeGeneration: number;
   chatId: string | null;
   selectedChatFilter: string | null;
+  hasUserSelectedChatFilter: boolean;
   chats: ChatSummary[];
   needsChatId: boolean;
   runs: LiveRunRecord[];
@@ -121,6 +122,7 @@ export function createInitialUiState(
     scopeGeneration: 0,
     chatId: null,
     selectedChatFilter: null,
+    hasUserSelectedChatFilter: false,
     chats: [],
     needsChatId: false,
     runs: [],
@@ -256,6 +258,7 @@ export function selectGlobalChatFilter(
   const normalized = normalizeChatId(nextFilter);
   if (state.selectedChatFilter === normalized) return false;
   state.selectedChatFilter = normalized;
+  state.hasUserSelectedChatFilter = true;
   resetScopedData(state);
   state.loadingFilter = true;
   return true;
@@ -307,6 +310,7 @@ export function applySnapshot(state: MonitorUiState, snap: Partial<SnapshotPaylo
     state.scope = "chat";
     state.scopeLocked = true;
     state.selectedChatFilter = null;
+    state.hasUserSelectedChatFilter = false;
     if (incomingChatId) {
       state.chatId = incomingChatId;
       state.needsChatId = false;
@@ -384,6 +388,7 @@ export function applyToolInput(
     state.needsChatId = false;
     state.bindingChat = false;
     state.selectedChatFilter = null;
+    state.hasUserSelectedChatFilter = false;
     changed = true;
   }
 
@@ -422,7 +427,7 @@ export function applyToolResult(
     if (
       state.scope === "global" &&
       snap.scope === "global" &&
-      state.scopeGeneration > 0 &&
+      state.hasUserSelectedChatFilter &&
       incomingSelectedFilter !== state.selectedChatFilter
     ) {
       state.scopeLocked = true;
@@ -456,6 +461,7 @@ export function applyToolResult(
     state.needsChatId = false;
     state.bindingChat = false;
     state.selectedChatFilter = null;
+    state.hasUserSelectedChatFilter = false;
   }
 
   if (typeof data.runId === "string" && data.runId) {

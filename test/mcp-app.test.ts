@@ -863,6 +863,44 @@ describe("MCP App UI scope state helpers", () => {
     expect(state.runs.map((r) => r.id)).toEqual(["run_b"]);
   });
 
+  it("applies initial host-filtered global ontoolresult when init bumped scopeGeneration before user filter selection", () => {
+    const state = createInitialUiState({
+      scope: "global",
+      scopeGeneration: 1,
+      hasUserSelectedChatFilter: false,
+      selectedChatFilter: null,
+    });
+
+    // Initial host-delivered mesh_global_monitor({ chatId: "chat-b" }) result MUST be applied
+    const initialRes = applyToolResult(state, {
+      scope: "global",
+      selectedChatId: "chat-b",
+      runs: [sampleRunB],
+      chats: sampleChats,
+      focusedRunId: sampleRunB.id,
+      activePreset: "antigravity-20",
+      presets: [],
+    });
+    expect(initialRes.appliedSnapshot).toBe(true);
+    expect(state.selectedChatFilter).toBe("chat-b");
+    expect(state.runs.map((r) => r.id)).toEqual(["run_b"]);
+    expect(state.selectedRunId).toBe(sampleRunB.id);
+    expect(state.hasUserSelectedChatFilter).toBe(false);
+
+    // Once user explicitly changes #chat-filter to chat-a, delayed global snapshot with selectedChatId: null IS ignored
+    expect(selectGlobalChatFilter(state, "chat-a")).toBe(true);
+    expect(state.hasUserSelectedChatFilter).toBe(true);
+    const delayedRes = applyToolResult(state, {
+      scope: "global",
+      selectedChatId: null,
+      runs: [sampleRunA, sampleRunB],
+      chats: sampleChats,
+    });
+    expect(delayedRes.appliedSnapshot).toBe(false);
+    expect(state.selectedChatFilter).toBe("chat-a");
+    expect(state.runs).toEqual([]);
+  });
+
   it("treats chat view without chatId and pendingToolInput as unbound even when needsChatId is false", () => {
     expect(
       isUnboundChatView(
