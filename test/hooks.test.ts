@@ -882,7 +882,7 @@ describe("LLM-judge hooks across 4 harnesses (antigravity, codex, claude, openco
       reason: "Refactor auth module",
     });
 
-    // Antigravity non-skip includes conv-9 in injected system message
+    // Antigravity non-skip includes conv-9 AND parallel mesh_monitor auto-bind hint in injected system message
     const agyOut = await evaluateHookPayloadAsync(
       "antigravity",
       {
@@ -895,8 +895,9 @@ describe("LLM-judge hooks across 4 harnesses (antigravity, codex, claude, openco
     const agySteps = agyOut.injectSteps as Array<{ systemMessage: { systemMessage: string } }>;
     expect(agySteps).toHaveLength(1);
     expect(agySteps[0]!.systemMessage.systemMessage).toContain("conv-9");
+    expect(agySteps[0]!.systemMessage.systemMessage).toContain("mesh_monitor");
 
-    // Claude Code non-skip includes sess-9 in additionalContext (even when judge verdict hits cache!)
+    // Claude Code non-skip includes sess-9 in additionalContext without Antigravity side-pane hint
     const claudeOut = await evaluateHookPayloadAsync(
       "claude",
       {
@@ -911,6 +912,9 @@ describe("LLM-judge hooks across 4 harnesses (antigravity, codex, claude, openco
         additionalContext: expect.stringContaining("sess-9"),
       },
     });
+    expect(
+      (claudeOut.hookSpecificOutput as { additionalContext: string }).additionalContext,
+    ).not.toContain("mesh_monitor");
 
     // Skip turns STILL return {} even when chatId is present
     expect(

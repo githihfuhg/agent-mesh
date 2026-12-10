@@ -16,15 +16,20 @@ import {
   applyToolInput,
   applyToolResult,
   BIND_CHAT_MESSAGE,
+  BIND_FAST_POLL_WINDOW_MS,
   buildLogArgs,
   buildPresetArgs,
   buildSnapshotArgs,
   canAttachRunToChat,
+  computePollDelayMs,
   createInitialUiState,
   detectInitialScope,
+  FAST_POLL_DELAY_MS,
   formatChatBadge,
   formatChatOptionLabel,
+  IDLE_POLL_DELAY_MS,
   isUnboundChatView,
+  RUNNING_POLL_DELAY_MS,
   selectGlobalChatFilter,
   shouldApplyResponse,
   statusClass,
@@ -1015,5 +1020,33 @@ describe("MCP App UI scope state helpers", () => {
     expect(state.chatId).toBe("chat-a");
     expect(state.pendingToolInput?.task).toBe("Legit follow-up in Chat A");
     expect(state.runs.map((r) => r.id)).toEqual(["run_a"]);
+  });
+
+  it("uses fast polling right after chat binding so parallel subagent runs appear immediately", () => {
+    const baseNow = 1_700_000_000_000;
+
+    // Unbound chat view does not poll
+    expect(computePollDelayMs(createInitialUiState(), baseNow)).toBeNull();
+
+    // Freshly bound chat view with no runs yet polls fast during the burst window
+    const boundIdle = createInitialUiState({
+      scope: "chat",
+      chatId: "chat-a",
+      runs: [],
+      fastPollUntil: baseNow + BIND_FAST_POLL_WINDOW_MS,
+    });
+    expect(computePollDelayMs(boundIdle, baseNow + 100)).toBe(FAST_POLL_DELAY_MS);
+    expect(computePollDelayMs(boundIdle, baseNow + BIND_FAST_POLL_WINDOW_MS + 1)).toBe(
+      IDLE_POLL_DELAY_MS,
+    );
+
+    // Running subagent always polls at running cadence
+    const running = createInitialUiState({
+      scope: "chat",
+      chatId: "chat-a",
+      runs: [{ ...sampleRunA, status: "running" }],
+      fastPollUntil: 0,
+    });
+    expect(computePollDelayMs(running, baseNow)).toBe(RUNNING_POLL_DELAY_MS);
   });
 });

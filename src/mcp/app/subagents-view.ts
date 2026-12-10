@@ -215,7 +215,7 @@ export function createSubagentsView(
   unboundTitle.textContent = "This side pane isn't bound to the current chat yet.";
   const unboundDesc = el("p", "unbound-desc");
   unboundDesc.textContent =
-    "Each chat monitor is locked to its own conversation and never shows subagents from other chats.";
+    "Binds automatically as soon as this chat starts a subagent, or bind it manually now.";
   const unboundActions = el("div", "unbound-actions");
   const bindChatBtn = el("button", "btn btn-primary");
   bindChatBtn.type = "button";

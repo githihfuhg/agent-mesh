@@ -18,7 +18,7 @@ Use the `agent-mesh` MCP tools whenever offloading work to external/cheaper mode
 ## Rules
 
 1. Call `mesh_list_models` if you need to check which OpenCode models are configured or currently cooling down from a rate limit.
-2. Always pass `chatId` (your `Conversation ID` / session ID) on `mesh_research`, `mesh_delegate`, and `mesh_monitor`. Each chat only sees its own subagents; use the global left-sidebar Agent Mesh panel to view all chats.
+2. Always pass `chatId` (your `Conversation ID` / session ID) on `mesh_research`, `mesh_delegate`, and `mesh_monitor`. Each chat only sees its own subagents; use the global left-sidebar Agent Mesh panel to view all chats. On your first `mesh_research` or `mesh_delegate` call in an Antigravity chat, also call `mesh_monitor` in parallel (with the same `chatId`) so the side pane binds automatically.
 3. Prefer `mesh_research` for broad repository searches or multi-file tracing so raw file noise stays out of the main context.
 4. For parallel code changes, pass `worktree: true` to `mesh_delegate` so each worker edits an isolated branch under `~/.agent-mesh/worktrees`.
 5. Never downgrade `role: "checker"` to a fast/cheap tier; keep verification on strong models.

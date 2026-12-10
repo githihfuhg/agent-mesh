@@ -547,7 +547,9 @@ function formatHarnessHookOutput(
   if (!advice.directive) return {};
 
   const directive = chatId
-    ? `${advice.directive} Pass \`chatId: "${chatId}"\` on mesh_* tool calls.`
+    ? harness === "antigravity"
+      ? `${advice.directive} Pass \`chatId: "${chatId}"\` on mesh_* tool calls, and call \`mesh_monitor\` in parallel with your first \`mesh_research\`/\`mesh_delegate\` in this chat so the Agent Mesh side pane binds automatically.`
+      : `${advice.directive} Pass \`chatId: "${chatId}"\` on mesh_* tool calls.`
     : advice.directive;
 
   if (harness === "antigravity") {

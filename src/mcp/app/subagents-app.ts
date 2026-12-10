@@ -8,10 +8,12 @@ import {
   applyToolInput,
   applyToolResult,
   BIND_CHAT_MESSAGE,
+  BIND_FAST_POLL_WINDOW_MS,
   buildLogArgs,
   buildPresetArgs,
   buildSnapshotArgs,
   canAttachRunToChat,
+  computePollDelayMs,
   createInitialUiState,
   detectInitialScope,
   selectGlobalChatFilter,
@@ -75,12 +77,10 @@ function scheduleNextPoll() {
     window.clearTimeout(state.pollTimer);
     state.pollTimer = null;
   }
-  if (!buildSnapshotArgs(state)) {
+  const delay = computePollDelayMs(state);
+  if (delay === null) {
     return;
   }
-  const hasRunning =
-    Boolean(state.pendingToolInput) || state.runs.some((r) => r.status === "running");
-  const delay = hasRunning ? 1200 : 5000;
   state.pollTimer = window.setTimeout(() => {
     void fetchSnapshot();
   }, delay);
@@ -342,6 +342,9 @@ app.ontoolinput = ({ arguments: args }) => {
     snapshotSeq++;
   }
   if (changed) {
+    if (state.scope === "chat" && state.chatId) {
+      state.fastPollUntil = Date.now() + BIND_FAST_POLL_WINDOW_MS;
+    }
     if (state.chatId && state.statusMessage?.startsWith("Requested chat binding")) {
       state.statusMessage = null;
     }
@@ -359,6 +362,9 @@ app.ontoolresult = (result) => {
   const { appliedSnapshot, shouldFetch } = applyToolResult(state, data);
   if (appliedSnapshot || state.scopeGeneration !== prevGen) {
     snapshotSeq++;
+  }
+  if (state.scope === "chat" && state.chatId && !state.needsChatId) {
+    state.fastPollUntil = Date.now() + BIND_FAST_POLL_WINDOW_MS;
   }
   if (state.chatId && state.statusMessage?.startsWith("Requested chat binding")) {
     state.statusMessage = null;

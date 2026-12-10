@@ -2,6 +2,10 @@ export type MonitorScope = "chat" | "global";
 
 export const UNASSIGNED_CHAT_FILTER = "__unassigned__";
 export const BIND_CHAT_MESSAGE = "Open Agent Mesh monitor for this chat (call mesh_monitor).";
+export const BIND_FAST_POLL_WINDOW_MS = 8_000;
+export const FAST_POLL_DELAY_MS = 600;
+export const RUNNING_POLL_DELAY_MS = 1_200;
+export const IDLE_POLL_DELAY_MS = 5_000;
 
 export interface JudgeSummary {
   rawScore?: number;
@@ -112,6 +116,7 @@ export interface MonitorUiState {
   statusMessage: string | null;
   pollTimer: number | null;
   tickTimer: number | null;
+  fastPollUntil: number;
   inFlightSnapshot: boolean;
 }
 
@@ -146,6 +151,7 @@ export function createInitialUiState(
     statusMessage: null,
     pollTimer: null,
     tickTimer: null,
+    fastPollUntil: 0,
     inFlightSnapshot: false,
     ...overrides,
   };
@@ -236,6 +242,27 @@ export function isUnboundChatView(
   state: Pick<MonitorUiState, "scope" | "chatId" | "pendingToolInput">,
 ): boolean {
   return state.scope === "chat" && !normalizeChatId(state.chatId) && !state.pendingToolInput;
+}
+
+export function computePollDelayMs(
+  state: Pick<
+    MonitorUiState,
+    "scope" | "chatId" | "selectedChatFilter" | "pendingToolInput" | "runs" | "fastPollUntil"
+  >,
+  now = Date.now(),
+): number | null {
+  if (!buildSnapshotArgs(state)) {
+    return null;
+  }
+  const hasRunning =
+    Boolean(state.pendingToolInput) || state.runs.some((r) => r.status === "running");
+  if (hasRunning) {
+    return RUNNING_POLL_DELAY_MS;
+  }
+  if (now < state.fastPollUntil) {
+    return FAST_POLL_DELAY_MS;
+  }
+  return IDLE_POLL_DELAY_MS;
 }
 
 export function shouldApplyResponse(
