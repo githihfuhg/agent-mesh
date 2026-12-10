@@ -3,106 +3,38 @@ import {
   applyDocumentTheme,
   applyHostStyleVariables,
 } from "@modelcontextprotocol/ext-apps/app-with-deps";
+import {
+  applySnapshot,
+  applyToolInput,
+  applyToolResult,
+  BIND_CHAT_MESSAGE,
+  buildLogArgs,
+  buildPresetArgs,
+  buildSnapshotArgs,
+  canAttachRunToChat,
+  createInitialUiState,
+  detectInitialScope,
+  formatChatBadge,
+  formatChatOptionLabel,
+  UNASSIGNED_CHAT_FILTER,
+  type LiveRunRecord,
+  type RunUsage,
+  type SnapshotPayload,
+} from "./state.ts";
 
-interface JudgeSummary {
-  rawScore?: number;
-  effectiveScore?: number;
-  reason?: string;
-  policyNote?: string;
-  category?: string;
-  matchedRoute?: string;
-}
+const state = createInitialUiState();
+let snapshotSeq = 0;
+let pendingRefetch = false;
 
-interface RunUsage {
-  inputTokens?: number;
-  outputTokens?: number;
-  reasoningTokens?: number;
-  cacheReadTokens?: number;
-  totalTokens?: number;
-  costUsd?: number;
-}
-
-interface LiveRunRecord {
-  id: string;
-  status: "running" | "ok" | "failed";
-  op: "research" | "delegate";
-  role: string;
-  runner: string;
-  model?: string;
-  variant?: string;
-  task: string;
-  cwd: string;
-  startedAt: string;
-  updatedAt: string;
-  finishedAt?: string;
-  durationMs?: number;
-  attempt: number;
-  fallbackUsed: boolean;
-  judge?: JudgeSummary;
-  usage?: RunUsage;
-  worktreeBranch?: string;
-  changedFiles?: string[];
-  error?: string;
-  errorKind?: string;
-  logTail: string;
-  resultPreview?: string;
-}
-
-interface PresetOption {
-  id: string;
-  name: string;
-  active: boolean;
-}
-
-interface SnapshotPayload {
-  runs: LiveRunRecord[];
-  activePreset: string | null;
-  presets: PresetOption[];
-  focusedRunId?: string;
-}
-
-const state: {
-  runs: LiveRunRecord[];
-  activePreset: string | null;
-  presets: PresetOption[];
-  selectedRunId: string | null;
-  filter: "all" | "running" | "ok" | "failed";
-  detailTab: "result" | "log";
-  fullLogs: Record<string, string>;
-  loadingLog: boolean;
-  switchingPreset: boolean;
-  pendingToolInput: { task?: string; query?: string; role?: string; cwd?: string } | null;
-  canUpdateContext: boolean;
-  statusMessage: string | null;
-  pollTimer: number | null;
-  tickTimer: number | null;
-  inFlightSnapshot: boolean;
-} = {
-  runs: [],
-  activePreset: null,
-  presets: [],
-  selectedRunId: null,
-  filter: "all",
-  detailTab: "log",
-  fullLogs: {},
-  loadingLog: false,
-  switchingPreset: false,
-  pendingToolInput: null,
-  canUpdateContext: false,
-  statusMessage: null,
-  pollTimer: null,
-  tickTimer: null,
-  inFlightSnapshot: false,
-};
-
-const app = new App({ name: "Agent Mesh", version: "0.2.0" }, {});
+const app = new App({ name: "Agent Mesh", version: "0.3.0" }, {});
 
 function esc(value: string): string {
   return value
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
 }
 
 function formatDuration(ms?: number): string {
@@ -155,7 +87,11 @@ function extractStructured(result: unknown): Record<string, unknown> | null {
   const content = rec.content;
   if (Array.isArray(content)) {
     for (const block of content) {
-      if (block && typeof block === "object" && typeof (block as Record<string, unknown>).text === "string") {
+      if (
+        block &&
+        typeof block === "object" &&
+        typeof (block as Record<string, unknown>).text === "string"
+      ) {
         const text = (block as Record<string, unknown>).text as string;
         try {
           const parsed = JSON.parse(text);
@@ -169,57 +105,13 @@ function extractStructured(result: unknown): Record<string, unknown> | null {
   return null;
 }
 
-function applySnapshot(snap: Partial<SnapshotPayload>) {
-  if (Array.isArray(snap.runs)) {
-    state.runs = snap.runs;
-  }
-  if (snap.activePreset !== undefined) {
-    state.activePreset = snap.activePreset;
-  }
-  if (Array.isArray(snap.presets)) {
-    state.presets = snap.presets;
-  }
-  if (typeof snap.focusedRunId === "string" && snap.focusedRunId) {
-    state.selectedRunId = snap.focusedRunId;
-  }
-
-  // Ensure a valid selection.
-  if (state.selectedRunId && !state.runs.some((r) => r.id === state.selectedRunId)) {
-    state.selectedRunId = null;
-  }
-  if (!state.selectedRunId && state.runs.length > 0) {
-    const running = state.runs.find((r) => r.status === "running");
-    state.selectedRunId = (running ?? state.runs[0]!).id;
-    state.detailTab = running ? "log" : "result";
-  }
-
-  scheduleNextPoll();
-  render();
-}
-
-async function fetchSnapshot() {
-  if (state.inFlightSnapshot) return;
-  state.inFlightSnapshot = true;
-  try {
-    const res = await app.callServerTool({
-      name: "mesh_app_snapshot",
-      arguments: {},
-    });
-    const data = extractStructured(res);
-    if (data) {
-      applySnapshot(data as Partial<SnapshotPayload>);
-    }
-  } catch {
-    // Polling failures are non-fatal; retry on next tick.
-  } finally {
-    state.inFlightSnapshot = false;
-  }
-}
-
 function scheduleNextPoll() {
   if (state.pollTimer !== null) {
     window.clearTimeout(state.pollTimer);
     state.pollTimer = null;
+  }
+  if (!buildSnapshotArgs(state)) {
+    return;
   }
   const hasRunning =
     Boolean(state.pendingToolInput) || state.runs.some((r) => r.status === "running");
@@ -229,16 +121,63 @@ function scheduleNextPoll() {
   }, delay);
 }
 
+async function fetchSnapshot(force = false) {
+  const args = buildSnapshotArgs(state);
+  if (!args) {
+    scheduleNextPoll();
+    return;
+  }
+  if (state.inFlightSnapshot) {
+    if (force) {
+      pendingRefetch = true;
+    }
+    return;
+  }
+  const seq = ++snapshotSeq;
+  state.inFlightSnapshot = true;
+  try {
+    const res = await app.callServerTool({
+      name: "mesh_app_snapshot",
+      arguments: args,
+    });
+    if (seq !== snapshotSeq) return;
+    const data = extractStructured(res);
+    if (data) {
+      applySnapshot(state, data as Partial<SnapshotPayload>);
+      render();
+    }
+  } catch {
+    // Polling failures are non-fatal; retry on next tick.
+  } finally {
+    state.inFlightSnapshot = false;
+    if (pendingRefetch) {
+      pendingRefetch = false;
+      void fetchSnapshot();
+    } else {
+      scheduleNextPoll();
+    }
+  }
+}
+
 async function loadFullLog(runId: string) {
+  const args = buildLogArgs(runId, state);
+  if (!args) {
+    state.statusMessage = "Bind this pane to a chat before loading logs.";
+    render();
+    return;
+  }
   state.loadingLog = true;
   render();
   try {
     const res = await app.callServerTool({
       name: "mesh_app_run_log",
-      arguments: { runId },
+      arguments: args,
     });
+    const isErr = Boolean(res && typeof res === "object" && (res as { isError?: boolean }).isError);
     const data = extractStructured(res);
-    if (data && typeof data.log === "string") {
+    if (isErr) {
+      state.statusMessage = "Could not load log for this run.";
+    } else if (data && typeof data.log === "string") {
       state.fullLogs[runId] = data.log;
     }
   } catch {
@@ -257,17 +196,44 @@ async function switchPreset(presetId: string) {
   try {
     const res = await app.callServerTool({
       name: "mesh_app_apply_preset",
-      arguments: { preset: presetId },
+      arguments: buildPresetArgs(presetId, state),
     });
     const data = extractStructured(res);
     if (data) {
-      applySnapshot(data as Partial<SnapshotPayload>);
+      snapshotSeq++;
+      applySnapshot(state, data as Partial<SnapshotPayload>);
+      scheduleNextPoll();
       state.statusMessage = `Preset switched to ${presetId}`;
     }
   } catch {
     state.statusMessage = `Failed to switch preset to ${presetId}`;
   } finally {
     state.switchingPreset = false;
+    render();
+  }
+}
+
+async function bindToCurrentChat() {
+  if (!state.canSendMessage || state.bindingChat) return;
+  state.bindingChat = true;
+  state.statusMessage = null;
+  render();
+  try {
+    const res = await app.sendMessage({
+      role: "user",
+      content: [{ type: "text", text: BIND_CHAT_MESSAGE }],
+    });
+    if (res?.isError) {
+      state.statusMessage =
+        "Could not bind pane automatically. Ask the chat to call mesh_monitor.";
+    } else {
+      state.statusMessage = "Requested chat binding — waiting for mesh_monitor…";
+    }
+  } catch {
+    state.statusMessage =
+      "Could not bind pane automatically. Ask the chat to call mesh_monitor.";
+  } finally {
+    state.bindingChat = false;
     render();
   }
 }
@@ -288,7 +254,7 @@ async function openFileInSidePane(filePath: string) {
 }
 
 async function attachRunToChat(run: LiveRunRecord) {
-  if (!state.canUpdateContext) return;
+  if (!canAttachRunToChat(state)) return;
   const body = run.resultPreview || run.logTail || run.error || "(no output)";
   const header = `[agent-mesh ${run.role} | ${run.runner}:${shortModel(run)} | ${run.status}] ${run.task}`;
   try {
@@ -318,10 +284,47 @@ function getFilteredRuns(): LiveRunRecord[] {
   return state.runs.filter((r) => r.status === state.filter);
 }
 
+function renderGlobalChatFilter(): string {
+  if (state.scope !== "global") return "";
+  const totalGlobalRuns =
+    state.chats.length > 0
+      ? state.chats.reduce((acc, chat) => acc + chat.totalCount, 0)
+      : state.runs.length;
+  const options: string[] = [
+    `<option value=""${state.selectedChatFilter === null ? " selected" : ""}>${esc(
+      `All chats (${totalGlobalRuns})`,
+    )}</option>`,
+  ];
+
+  let matchedSelected = state.selectedChatFilter === null;
+  for (const chat of state.chats) {
+    const optVal = chat.chatId ?? UNASSIGNED_CHAT_FILTER;
+    const isSel = state.selectedChatFilter === optVal;
+    if (isSel) matchedSelected = true;
+    options.push(
+      `<option value="${esc(optVal)}"${isSel ? " selected" : ""}>${esc(
+        formatChatOptionLabel(chat),
+      )}</option>`,
+    );
+  }
+
+  if (!matchedSelected && state.selectedChatFilter) {
+    options.push(
+      `<option value="${esc(state.selectedChatFilter)}" selected>${esc(
+        formatChatBadge(state.selectedChatFilter),
+      )}</option>`,
+    );
+  }
+
+  return `<select id="chat-filter" class="select chat-filter-select" aria-label="Filter by chat">${options.join("")}</select>`;
+}
+
 function render() {
   const root = document.getElementById("root");
   if (!root) return;
 
+  const canPoll = buildSnapshotArgs(state) !== null;
+  const isUnboundChat = state.scope === "chat" && !state.chatId && state.needsChatId;
   const runningCount = state.runs.filter((r) => r.status === "running").length;
   const filtered = getFilteredRuns();
   const selected =
@@ -337,6 +340,12 @@ function render() {
     )
     .join("");
 
+  const countText = isUnboundChat
+    ? "Unbound"
+    : runningCount > 0
+      ? `${runningCount} running`
+      : `${state.runs.length} runs`;
+
   const pendingBanner =
     state.pendingToolInput && runningCount === 0
       ? `<div class="pending-banner">
@@ -347,151 +356,165 @@ function render() {
         </div>`
       : "";
 
-  const listHtml =
-    filtered.length === 0
-      ? `<div class="empty">${
-          state.runs.length === 0
-            ? "No subagent runs yet. Runs started via mesh_research or mesh_delegate appear here live."
-            : "No runs match this filter."
-        }</div>`
-      : filtered
-          .map((run) => {
-            const isSelected = selected?.id === run.id;
-            const timeText =
-              run.status === "running"
-                ? formatElapsed(run.startedAt)
-                : formatDuration(run.durationMs);
-            const tokText = formatTokens(run.usage);
-            const scoreBadge =
-              run.judge && run.judge.effectiveScore
-                ? `<span class="badge">S${run.judge.effectiveScore}</span>`
+  let mainBodyHtml = "";
+  if (isUnboundChat) {
+    mainBodyHtml = `<section class="unbound-card">
+      <div class="unbound-title">This side pane isn't bound to the current chat yet.</div>
+      <p class="unbound-desc">Each chat monitor is locked to its own conversation and never shows subagents from other chats.</p>
+      ${
+        state.canSendMessage
+          ? `<div class="unbound-actions">
+              <button type="button" id="bind-chat-btn" class="btn btn-primary"${
+                state.bindingChat ? " disabled" : ""
+              }>${state.bindingChat ? "Binding…" : "Bind to this chat"}</button>
+            </div>`
+          : `<div class="muted">Run <code>mesh_monitor</code> from the active chat to bind this pane.</div>`
+      }
+    </section>`;
+  } else {
+    const showChatBadgeOnCards = state.scope === "global" && state.selectedChatFilter === null;
+
+    const listHtml =
+      filtered.length === 0
+        ? `<div class="empty">${
+            state.runs.length === 0
+              ? state.scope === "global"
+                ? "No subagent runs recorded yet across chats."
+                : "No subagent runs in this chat yet. Runs started via mesh_research or mesh_delegate appear here live."
+              : "No runs match this filter."
+          }</div>`
+        : filtered
+            .map((run) => {
+              const isSelected = selected?.id === run.id;
+              const timeText =
+                run.status === "running"
+                  ? formatElapsed(run.startedAt)
+                  : formatDuration(run.durationMs);
+              const tokText = formatTokens(run.usage);
+              const scoreBadge =
+                run.judge && run.judge.effectiveScore
+                  ? `<span class="badge">S${esc(String(run.judge.effectiveScore))}</span>`
+                  : "";
+              const chatBadge = showChatBadgeOnCards
+                ? `<span class="chat-badge">${esc(formatChatBadge(run.chatId, state.chats))}</span>`
                 : "";
-            return `<button type="button" class="run-row${isSelected ? " selected" : ""}" data-run-id="${esc(run.id)}">
-              <div class="run-row-top">
-                <span class="status status-${run.status}">${
-                  run.status === "running" ? '<span class="spinner-sm"></span>' : ""
-                }${statusLabel(run.status)}</span>
-                <span class="role-name">${esc(run.role)}</span>
-                ${scoreBadge}
-                <span class="model-chip">${esc(shortModel(run))}</span>
-                <span class="spacer"></span>
-                <span class="mono-meta">${esc(timeText)}</span>
-              </div>
-              <div class="run-row-task">${esc(run.task)}</div>
-              ${
-                tokText || run.worktreeBranch
-                  ? `<div class="run-row-meta">
-                      ${tokText ? `<span>${esc(tokText)}</span>` : ""}
-                      ${run.worktreeBranch ? `<span>branch ${esc(run.worktreeBranch)}</span>` : ""}
-                      ${run.fallbackUsed ? `<span>fallback #${run.attempt}</span>` : ""}
-                    </div>`
-                  : ""
-              }
-            </button>`;
-          })
-          .join("");
+              const hasMetaRow = Boolean(
+                chatBadge || tokText || run.worktreeBranch || run.fallbackUsed,
+              );
+              return `<button type="button" class="run-row${isSelected ? " selected" : ""}" data-run-id="${esc(run.id)}">
+                <div class="run-row-top">
+                  <span class="status status-${run.status}">${
+                    run.status === "running" ? '<span class="spinner-sm"></span>' : ""
+                  }${statusLabel(run.status)}</span>
+                  <span class="role-name">${esc(run.role)}</span>
+                  ${scoreBadge}
+                  <span class="model-chip">${esc(shortModel(run))}</span>
+                  <span class="spacer"></span>
+                  <span class="mono-meta">${esc(timeText)}</span>
+                </div>
+                <div class="run-row-task">${esc(run.task)}</div>
+                ${
+                  hasMetaRow
+                    ? `<div class="run-row-meta">
+                        ${chatBadge}
+                        ${tokText ? `<span>${esc(tokText)}</span>` : ""}
+                        ${run.worktreeBranch ? `<span>branch ${esc(run.worktreeBranch)}</span>` : ""}
+                        ${run.fallbackUsed ? `<span>fallback #${esc(String(run.attempt))}</span>` : ""}
+                      </div>`
+                    : ""
+                }
+              </button>`;
+            })
+            .join("");
 
-  let detailHtml = "";
-  if (selected) {
-    const activeTab =
-      selected.status === "running" && state.detailTab === "result" && !selected.resultPreview
-        ? "log"
-        : state.detailTab;
+    let detailHtml = "";
+    if (selected) {
+      const activeTab =
+        selected.status === "running" && state.detailTab === "result" && !selected.resultPreview
+          ? "log"
+          : state.detailTab;
 
-    const fullLog = state.fullLogs[selected.id];
-    const logContent = fullLog ?? (selected.logTail || "Waiting for output…");
-    const resultContent =
-      selected.resultPreview ||
-      selected.error ||
-      (selected.status === "running" ? "Subagent is still running…" : "No text output returned.");
+      const fullLog = state.fullLogs[selected.id];
+      const logContent = fullLog ?? (selected.logTail || "Waiting for output…");
+      const resultContent =
+        selected.resultPreview ||
+        selected.error ||
+        (selected.status === "running" ? "Subagent is still running…" : "No text output returned.");
 
-    const filesHtml =
-      selected.changedFiles && selected.changedFiles.length > 0
-        ? `<div class="files-bar">
-            <span class="files-label">Files</span>
-            ${selected.changedFiles
-              .map(
-                (file) =>
-                  `<button type="button" class="file-link" data-open-file="${esc(file)}">${esc(
-                    file.split("/").slice(-2).join("/"),
-                  )}</button>`,
-              )
-              .join("")}
-          </div>`
-        : "";
+      const filesHtml =
+        selected.changedFiles && selected.changedFiles.length > 0
+          ? `<div class="files-bar">
+              <span class="files-label">Files</span>
+              ${selected.changedFiles
+                .map(
+                  (file) =>
+                    `<button type="button" class="file-link" data-open-file="${esc(file)}">${esc(
+                      file.split("/").slice(-2).join("/"),
+                    )}</button>`,
+                )
+                .join("")}
+            </div>`
+          : "";
 
-    const judgeLine =
-      selected.judge && (selected.judge.reason || selected.judge.policyNote)
-        ? `<div class="judge-bar">
-            <span>Judge: score ${selected.judge.rawScore ?? "—"} → ${selected.judge.effectiveScore ?? "—"}</span>
-            ${selected.judge.policyNote ? `<span>${esc(selected.judge.policyNote)}</span>` : ""}
-            ${selected.judge.reason ? `<span class="muted">${esc(selected.judge.reason)}</span>` : ""}
-          </div>`
-        : "";
+      const judgeLine =
+        selected.judge && (selected.judge.reason || selected.judge.policyNote)
+          ? `<div class="judge-bar">
+              <span>Judge: score ${esc(String(selected.judge.rawScore ?? "—"))} → ${esc(String(selected.judge.effectiveScore ?? "—"))}</span>
+              ${selected.judge.policyNote ? `<span>${esc(selected.judge.policyNote)}</span>` : ""}
+              ${selected.judge.reason ? `<span class="muted">${esc(selected.judge.reason)}</span>` : ""}
+            </div>`
+          : "";
 
-    detailHtml = `<section class="detail-pane">
-      <div class="detail-head">
-        <div class="detail-title-wrap">
-          <div class="detail-title">${esc(selected.task)}</div>
-          <div class="detail-sub">
-            <span class="status status-${selected.status}">${statusLabel(selected.status)}</span>
-            <span>${esc(selected.runner)} / ${esc(shortModel(selected))}</span>
-            <span>${
-              selected.status === "running"
-                ? formatElapsed(selected.startedAt)
-                : formatDuration(selected.durationMs)
-            }</span>
-            ${formatTokens(selected.usage) ? `<span>${esc(formatTokens(selected.usage))}</span>` : ""}
-            ${selected.worktreeBranch ? `<span>${esc(selected.worktreeBranch)}</span>` : ""}
+      const showAttach = canAttachRunToChat(state) && selected.status !== "running";
+      const detailChatBadge =
+        state.scope === "global"
+          ? `<span class="chat-badge">${esc(formatChatBadge(selected.chatId, state.chats))}</span>`
+          : "";
+
+      detailHtml = `<section class="detail-pane">
+        <div class="detail-head">
+          <div class="detail-title-wrap">
+            <div class="detail-title">${esc(selected.task)}</div>
+            <div class="detail-sub">
+              <span class="status status-${selected.status}">${statusLabel(selected.status)}</span>
+              ${detailChatBadge}
+              <span>${esc(selected.runner)} / ${esc(shortModel(selected))}</span>
+              <span>${
+                selected.status === "running"
+                  ? formatElapsed(selected.startedAt)
+                  : formatDuration(selected.durationMs)
+              }</span>
+              ${formatTokens(selected.usage) ? `<span>${esc(formatTokens(selected.usage))}</span>` : ""}
+              ${selected.worktreeBranch ? `<span>${esc(selected.worktreeBranch)}</span>` : ""}
+            </div>
+          </div>
+          <div class="detail-actions">
+            ${
+              showAttach
+                ? `<button type="button" class="btn" data-attach-run="${esc(selected.id)}">Attach to chat</button>`
+                : ""
+            }
+            ${
+              activeTab === "log"
+                ? `<button type="button" class="btn" data-load-log="${esc(selected.id)}"${
+                    state.loadingLog ? " disabled" : ""
+                  }>${state.loadingLog ? "Loading…" : "Full log"}</button>`
+                : ""
+            }
           </div>
         </div>
-        <div class="detail-actions">
-          ${
-            state.canUpdateContext && selected.status !== "running"
-              ? `<button type="button" class="btn" data-attach-run="${esc(selected.id)}">Attach to chat</button>`
-              : ""
-          }
-          ${
-            activeTab === "log"
-              ? `<button type="button" class="btn" data-load-log="${esc(selected.id)}"${
-                  state.loadingLog ? " disabled" : ""
-                }>${state.loadingLog ? "Loading…" : "Full log"}</button>`
-              : ""
-          }
+        ${judgeLine}
+        ${filesHtml}
+        <div class="detail-tabs">
+          <button type="button" class="tab${activeTab === "result" ? " active" : ""}" data-tab="result">Result</button>
+          <button type="button" class="tab${activeTab === "log" ? " active" : ""}" data-tab="log">Live log</button>
         </div>
-      </div>
-      ${judgeLine}
-      ${filesHtml}
-      <div class="detail-tabs">
-        <button type="button" class="tab${activeTab === "result" ? " active" : ""}" data-tab="result">Result</button>
-        <button type="button" class="tab${activeTab === "log" ? " active" : ""}" data-tab="log">Live log</button>
-      </div>
-      <pre class="output-pre">${esc(activeTab === "log" ? logContent : resultContent)}</pre>
-    </section>`;
-  }
+        <pre class="output-pre">${esc(activeTab === "log" ? logContent : resultContent)}</pre>
+      </section>`;
+    }
 
-  root.innerHTML = `<div class="shell">
-    <header class="topbar">
-      <div class="topbar-left">
-        <h1 class="title">Agent Mesh</h1>
-        <span class="count-pill">${
-          runningCount > 0 ? `${runningCount} running` : `${state.runs.length} runs`
-        }</span>
-      </div>
-      <div class="topbar-right">
-        ${
-          state.presets.length > 0
-            ? `<select id="preset-select" class="select" aria-label="Active preset"${
-                state.switchingPreset ? " disabled" : ""
-              }>${presetOptionsHtml}</select>`
-            : ""
-        }
-        <button type="button" id="refresh-btn" class="btn">Refresh</button>
-      </div>
-    </header>
-    ${state.statusMessage ? `<div class="notice">${esc(state.statusMessage)}</div>` : ""}
-    ${pendingBanner}
-    <nav class="filters" aria-label="Filter subagent runs">
+    mainBodyHtml = `<nav class="filters" aria-label="Filter subagent runs">
+      ${renderGlobalChatFilter()}
       ${(["all", "running", "ok", "failed"] as const)
         .map(
           (f) =>
@@ -504,7 +527,29 @@ function render() {
     <div class="workspace">
       <aside class="run-list">${listHtml}</aside>
       ${detailHtml}
-    </div>
+    </div>`;
+  }
+
+  root.innerHTML = `<div class="shell">
+    <header class="topbar">
+      <div class="topbar-left">
+        <h1 class="title">Agent Mesh</h1>
+        <span class="count-pill">${esc(countText)}</span>
+      </div>
+      <div class="topbar-right">
+        ${
+          state.presets.length > 0
+            ? `<select id="preset-select" class="select" aria-label="Active preset"${
+                state.switchingPreset ? " disabled" : ""
+              }>${presetOptionsHtml}</select>`
+            : ""
+        }
+        <button type="button" id="refresh-btn" class="btn"${canPoll ? "" : " disabled"}>Refresh</button>
+      </div>
+    </header>
+    ${state.statusMessage ? `<div class="notice">${esc(state.statusMessage)}</div>` : ""}
+    ${pendingBanner}
+    ${mainBodyHtml}
   </div>`;
 
   // Wire listeners cleanly after render.
@@ -563,51 +608,63 @@ function render() {
 
   const refreshBtn = document.getElementById("refresh-btn");
   refreshBtn?.addEventListener("click", () => {
-    void fetchSnapshot();
+    void fetchSnapshot(true);
   });
 
   const presetSelect = document.getElementById("preset-select") as HTMLSelectElement | null;
   presetSelect?.addEventListener("change", () => {
     if (presetSelect.value) void switchPreset(presetSelect.value);
   });
+
+  const chatFilterSelect = document.getElementById("chat-filter") as HTMLSelectElement | null;
+  chatFilterSelect?.addEventListener("change", () => {
+    state.selectedChatFilter = chatFilterSelect.value ? chatFilterSelect.value : null;
+    state.selectedRunId = null;
+    snapshotSeq++;
+    render();
+    void fetchSnapshot(true);
+  });
+
+  const bindChatBtn = document.getElementById("bind-chat-btn");
+  bindChatBtn?.addEventListener("click", () => {
+    void bindToCurrentChat();
+  });
 }
 
 // Register handlers BEFORE connect() so no host notification is missed.
 app.ontoolinput = ({ arguments: args }) => {
-  if (args && typeof args === "object") {
-    const rec = args as Record<string, unknown>;
-    if (typeof rec.task === "string" || typeof rec.query === "string") {
-      state.pendingToolInput = {
-        task: typeof rec.task === "string" ? rec.task : undefined,
-        query: typeof rec.query === "string" ? rec.query : undefined,
-        role: typeof rec.role === "string" ? rec.role : undefined,
-        cwd: typeof rec.cwd === "string" ? rec.cwd : undefined,
-      };
-      state.detailTab = "log";
-      render();
-      void fetchSnapshot();
+  const { changed, shouldFetch } = applyToolInput(state, args);
+  if (changed) {
+    if (state.chatId && state.statusMessage?.startsWith("Requested chat binding")) {
+      state.statusMessage = null;
     }
+    scheduleNextPoll();
+    render();
+  }
+  if (shouldFetch) {
+    void fetchSnapshot(true);
   }
 };
 
 app.ontoolresult = (result) => {
-  state.pendingToolInput = null;
   const data = extractStructured(result);
-  if (data) {
-    if (Array.isArray(data.runs)) {
-      applySnapshot(data as Partial<SnapshotPayload>);
-      return;
-    }
-    if (typeof data.runId === "string" && data.runId) {
-      state.selectedRunId = data.runId;
-      state.detailTab = "result";
-    }
+  const { appliedSnapshot, shouldFetch } = applyToolResult(state, data);
+  if (appliedSnapshot) {
+    snapshotSeq++;
   }
-  void fetchSnapshot();
+  if (state.chatId && state.statusMessage?.startsWith("Requested chat binding")) {
+    state.statusMessage = null;
+  }
+  scheduleNextPoll();
+  render();
+  if (shouldFetch) {
+    void fetchSnapshot(true);
+  }
 };
 
 app.ontoolcancelled = () => {
   state.pendingToolInput = null;
+  render();
   void fetchSnapshot();
 };
 
@@ -625,6 +682,10 @@ async function init() {
 
   const caps = app.getHostCapabilities();
   state.canUpdateContext = Boolean(caps?.updateModelContext);
+  state.canSendMessage = Boolean(caps?.message);
+  if (!state.scopeLocked) {
+    state.scope = detectInitialScope(caps);
+  }
 
   // Live 1s elapsed timer while any run is active.
   state.tickTimer = window.setInterval(() => {
@@ -633,6 +694,7 @@ async function init() {
     }
   }, 1000);
 
+  render();
   await fetchSnapshot();
 }
 

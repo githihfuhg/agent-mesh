@@ -11,6 +11,22 @@ import {
 } from "../src/mcp/server.ts";
 import { appendLiveRunChunk, createLiveRun, type LiveRunsStoreOptions } from "../src/runs.ts";
 import type { ChatSummary, LiveRunRecord } from "../src/types.ts";
+import {
+  applyToolInput,
+  applyToolResult,
+  BIND_CHAT_MESSAGE,
+  buildLogArgs,
+  buildPresetArgs,
+  buildSnapshotArgs,
+  canAttachRunToChat,
+  createInitialUiState,
+  detectInitialScope,
+  formatChatBadge,
+  formatChatOptionLabel,
+  UNASSIGNED_CHAT_FILTER,
+  type ChatSummary as UiChatSummary,
+  type LiveRunRecord as UiLiveRunRecord,
+} from "../src/mcp/app/state.ts";
 
 interface ToolResult {
   isError?: boolean;
@@ -42,10 +58,15 @@ function callTool(
 }
 
 describe("MCP App native harness integration", () => {
-  it("loads the single-file bundled MCP App HTML document", () => {
+  it("loads the single-file bundled MCP App HTML document with chat-binding and global filter UI", () => {
     const html = loadSubagentsAppHtml();
     expect(html).toContain("<!doctype html>");
     expect(html).toContain("<script type=\"module\">");
+    expect(html).toContain("Bind to this chat");
+    expect(html).toContain("All chats");
+    expect(html).toContain("chat-filter");
+    expect(html).toContain(UNASSIGNED_CHAT_FILTER);
+    expect(html).toContain(BIND_CHAT_MESSAGE);
     expect(html.length).toBeGreaterThan(10_000);
     expect(html.length).toBeLessThan(10 * 1024 * 1024);
   });
@@ -374,5 +395,229 @@ describe("MCP server per-chat isolation and global dashboard", () => {
     };
     expect(inspectServer._registeredTools.mesh_research?.inputSchema?.shape?.chatId).toBeDefined();
     expect(inspectServer._registeredTools.mesh_delegate?.inputSchema?.shape?.chatId).toBeDefined();
+  });
+});
+
+describe("MCP App UI scope state helpers", () => {
+  const sampleRunA: UiLiveRunRecord = {
+    id: "run_a",
+    status: "ok",
+    op: "delegate",
+    role: "coder_routine",
+    runner: "codex",
+    model: "gpt-5.4",
+    task: "Task A",
+    cwd: "/tmp/repo-a",
+    chatId: "chat-a",
+    startedAt: "2026-12-10T10:00:00.000Z",
+    updatedAt: "2026-12-10T10:01:00.000Z",
+    attempt: 1,
+    fallbackUsed: false,
+    logTail: "done",
+  };
+
+  const sampleRunB: UiLiveRunRecord = {
+    id: "run_b",
+    status: "running",
+    op: "research",
+    role: "research",
+    runner: "opencode",
+    model: "opencode/big-pickle",
+    task: "Task B",
+    cwd: "/tmp/repo-b",
+    chatId: "chat-b",
+    startedAt: "2026-12-10T10:02:00.000Z",
+    updatedAt: "2026-12-10T10:02:30.000Z",
+    attempt: 1,
+    fallbackUsed: false,
+    logTail: "working",
+  };
+
+  const sampleChats: UiChatSummary[] = [
+    {
+      chatId: "chat-b",
+      label: "repo-b · chat-b",
+      cwd: "/tmp/repo-b",
+      runningCount: 1,
+      totalCount: 2,
+      lastActivityAt: "2026-12-10T10:02:30.000Z",
+    },
+    {
+      chatId: "chat-a",
+      label: "repo-a · chat-a",
+      cwd: "/tmp/repo-a",
+      runningCount: 0,
+      totalCount: 1,
+      lastActivityAt: "2026-12-10T10:01:00.000Z",
+    },
+    {
+      chatId: null,
+      label: "Unassigned / CLI",
+      runningCount: 0,
+      totalCount: 3,
+      lastActivityAt: "2026-12-10T09:00:00.000Z",
+    },
+  ];
+
+  it("detects initial scope from host capabilities", () => {
+    expect(detectInitialScope({ updateModelContext: false, message: false })).toBe("global");
+    expect(detectInitialScope({ updateModelContext: true, message: true })).toBe("chat");
+    expect(detectInitialScope({ updateModelContext: {}, message: {} })).toBe("chat");
+    expect(detectInitialScope({ updateModelContext: false, message: {} })).toBe("chat");
+    expect(detectInitialScope({ updateModelContext: {}, message: false })).toBe("chat");
+    expect(detectInitialScope(undefined)).toBe("global");
+    expect(detectInitialScope({})).toBe("global");
+  });
+
+  it("builds scoped snapshot, log, and preset request arguments", () => {
+    const chatBound = {
+      ...createInitialUiState(),
+      scope: "chat" as const,
+      chatId: "chat-a",
+    };
+    expect(buildSnapshotArgs(chatBound)).toEqual({ scope: "chat", chatId: "chat-a" });
+    expect(buildLogArgs("run_a", chatBound)).toEqual({
+      runId: "run_a",
+      scope: "chat",
+      chatId: "chat-a",
+    });
+    expect(buildPresetArgs("antigravity-20", chatBound)).toEqual({
+      preset: "antigravity-20",
+      scope: "chat",
+      chatId: "chat-a",
+    });
+
+    const chatUnbound = {
+      ...createInitialUiState(),
+      scope: "chat" as const,
+      chatId: null,
+    };
+    expect(buildSnapshotArgs(chatUnbound)).toBeNull();
+    expect(buildLogArgs("run_a", chatUnbound)).toBeNull();
+    expect(buildPresetArgs("antigravity-20", chatUnbound)).toEqual({
+      preset: "antigravity-20",
+      scope: "chat",
+    });
+
+    const globalAll = {
+      ...createInitialUiState(),
+      scope: "global" as const,
+      selectedChatFilter: null,
+    };
+    expect(buildSnapshotArgs(globalAll)).toEqual({ scope: "global" });
+    expect(buildLogArgs("run_b", globalAll)).toEqual({ runId: "run_b", scope: "global" });
+    expect(buildPresetArgs("antigravity-100", globalAll)).toEqual({
+      preset: "antigravity-100",
+      scope: "global",
+    });
+
+    const globalFiltered = {
+      ...createInitialUiState(),
+      scope: "global" as const,
+      selectedChatFilter: "chat-b",
+    };
+    expect(buildSnapshotArgs(globalFiltered)).toEqual({ scope: "global", chatId: "chat-b" });
+    expect(buildPresetArgs("antigravity-100", globalFiltered)).toEqual({
+      preset: "antigravity-100",
+      scope: "global",
+      chatId: "chat-b",
+    });
+
+    const globalUnassigned = {
+      ...createInitialUiState(),
+      scope: "global" as const,
+      selectedChatFilter: UNASSIGNED_CHAT_FILTER,
+    };
+    expect(buildSnapshotArgs(globalUnassigned)).toEqual({
+      scope: "global",
+      chatId: "__unassigned__",
+    });
+  });
+
+  it("handles applyToolInput and applyToolResult state transitions cleanly", () => {
+    const state = createInitialUiState({ scope: "global", needsChatId: true });
+
+    const inputRes = applyToolInput(state, { chatId: "chat-a", task: "x", role: "coder_routine" });
+    expect(state.scope).toBe("chat");
+    expect(state.chatId).toBe("chat-a");
+    expect(state.needsChatId).toBe(false);
+    expect(state.scopeLocked).toBe(true);
+    expect(state.pendingToolInput?.task).toBe("x");
+    expect(inputRes.shouldFetch).toBe(true);
+
+    // Tool input without chatId while unbound sets pending input without triggering poll
+    const unboundInputState = createInitialUiState({ scope: "chat", chatId: null });
+    const unboundInputRes = applyToolInput(unboundInputState, { task: "pending work" });
+    expect(unboundInputState.pendingToolInput?.task).toBe("pending work");
+    expect(unboundInputRes.changed).toBe(true);
+    expect(unboundInputRes.shouldFetch).toBe(false);
+
+    // Unbound chat tool result sets needsChatId and stops polling
+    const unboundState = createInitialUiState();
+    const unboundRes = applyToolResult(unboundState, {
+      scope: "chat",
+      chatId: null,
+      needsChatId: true,
+      runs: [],
+      activePreset: "antigravity-20",
+      presets: [],
+    });
+    expect(unboundRes.appliedSnapshot).toBe(true);
+    expect(unboundRes.shouldFetch).toBe(false);
+    expect(unboundState.scope).toBe("chat");
+    expect(unboundState.chatId).toBeNull();
+    expect(unboundState.needsChatId).toBe(true);
+    expect(unboundState.runs).toEqual([]);
+    expect(buildSnapshotArgs(unboundState)).toBeNull();
+
+    // Global monitor tool result sets global scope and populates chats
+    const globalState = createInitialUiState();
+    const globalRes = applyToolResult(globalState, {
+      scope: "global",
+      runs: [sampleRunA, sampleRunB],
+      chats: sampleChats,
+      selectedChatId: null,
+      activePreset: "antigravity-20",
+      presets: [],
+    });
+    expect(globalRes.appliedSnapshot).toBe(true);
+    expect(globalState.scope).toBe("global");
+    expect(globalState.needsChatId).toBe(false);
+    expect(globalState.chats).toHaveLength(3);
+    expect(globalState.runs).toHaveLength(2);
+    expect(globalState.selectedRunId).toBe("run_b");
+
+    // Inline delegate/research tool result binds chatId and requests snapshot fetch
+    const inlineState = createInitialUiState();
+    const inlineRes = applyToolResult(inlineState, {
+      runId: "run_a",
+      chatId: "chat-a",
+      ok: true,
+    });
+    expect(inlineRes.appliedSnapshot).toBe(false);
+    expect(inlineRes.shouldFetch).toBe(true);
+    expect(inlineState.scope).toBe("chat");
+    expect(inlineState.chatId).toBe("chat-a");
+    expect(inlineState.needsChatId).toBe(false);
+    expect(inlineState.selectedRunId).toBe("run_a");
+    expect(inlineState.detailTab).toBe("result");
+  });
+
+  it("formats chat badges, option labels, and attach-to-chat visibility", () => {
+    expect(formatChatBadge(null)).toBe("Unassigned / CLI");
+    expect(formatChatBadge(undefined)).toBe("Unassigned / CLI");
+    expect(formatChatBadge("   ")).toBe("Unassigned / CLI");
+    expect(formatChatBadge("2ab9148b-07af-40f7-804e-7538843e9a7a")).toBe("2ab9148b");
+    expect(formatChatBadge("chat-a")).toBe("chat-a");
+    expect(formatChatBadge("chat-a", sampleChats)).toBe("repo-a · chat-a");
+
+    expect(formatChatOptionLabel(sampleChats[0]!)).toBe("repo-b · chat-b (2 · 1 running)");
+    expect(formatChatOptionLabel(sampleChats[1]!)).toBe("repo-a · chat-a (1)");
+    expect(formatChatOptionLabel(sampleChats[2]!)).toBe("Unassigned / CLI (3)");
+
+    expect(canAttachRunToChat({ scope: "chat", canUpdateContext: true })).toBe(true);
+    expect(canAttachRunToChat({ scope: "chat", canUpdateContext: false })).toBe(false);
+    expect(canAttachRunToChat({ scope: "global", canUpdateContext: true })).toBe(false);
+    expect(canAttachRunToChat({ scope: "global", canUpdateContext: false })).toBe(false);
   });
 });

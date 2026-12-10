@@ -1,0 +1,343 @@
+export type MonitorScope = "chat" | "global";
+
+export const UNASSIGNED_CHAT_FILTER = "__unassigned__";
+export const BIND_CHAT_MESSAGE = "Open Agent Mesh monitor for this chat (call mesh_monitor).";
+
+export interface JudgeSummary {
+  rawScore?: number;
+  effectiveScore?: number;
+  reason?: string;
+  policyNote?: string;
+  category?: string;
+  matchedRoute?: string;
+}
+
+export interface RunUsage {
+  inputTokens?: number;
+  outputTokens?: number;
+  reasoningTokens?: number;
+  cacheReadTokens?: number;
+  totalTokens?: number;
+  costUsd?: number;
+}
+
+export interface LiveRunRecord {
+  id: string;
+  status: "running" | "ok" | "failed";
+  op: "research" | "delegate";
+  role: string;
+  runner: string;
+  model?: string;
+  variant?: string;
+  task: string;
+  cwd: string;
+  chatId?: string;
+  harness?: string;
+  startedAt: string;
+  updatedAt: string;
+  finishedAt?: string;
+  durationMs?: number;
+  attempt: number;
+  fallbackUsed: boolean;
+  judge?: JudgeSummary;
+  usage?: RunUsage;
+  worktreeBranch?: string;
+  changedFiles?: string[];
+  error?: string;
+  errorKind?: string;
+  logTail: string;
+  resultPreview?: string;
+}
+
+export interface PresetOption {
+  id: string;
+  name: string;
+  active: boolean;
+}
+
+export interface ChatSummary {
+  chatId: string | null;
+  label: string;
+  cwd?: string;
+  runningCount: number;
+  totalCount: number;
+  lastActivityAt: string;
+  latestTask?: string;
+}
+
+export interface SnapshotPayload {
+  scope?: MonitorScope;
+  chatId?: string | null;
+  needsChatId?: boolean;
+  runs: LiveRunRecord[];
+  chats?: ChatSummary[];
+  selectedChatId?: string | null;
+  activePreset: string | null;
+  presets: PresetOption[];
+  focusedRunId?: string;
+}
+
+export interface PendingToolInput {
+  task?: string;
+  query?: string;
+  role?: string;
+  cwd?: string;
+}
+
+export interface MonitorUiState {
+  scope: MonitorScope;
+  scopeLocked: boolean;
+  chatId: string | null;
+  selectedChatFilter: string | null;
+  chats: ChatSummary[];
+  needsChatId: boolean;
+  runs: LiveRunRecord[];
+  activePreset: string | null;
+  presets: PresetOption[];
+  selectedRunId: string | null;
+  filter: "all" | "running" | "ok" | "failed";
+  detailTab: "result" | "log";
+  fullLogs: Record<string, string>;
+  loadingLog: boolean;
+  switchingPreset: boolean;
+  bindingChat: boolean;
+  pendingToolInput: PendingToolInput | null;
+  canUpdateContext: boolean;
+  canSendMessage: boolean;
+  statusMessage: string | null;
+  pollTimer: number | null;
+  tickTimer: number | null;
+  inFlightSnapshot: boolean;
+}
+
+export function createInitialUiState(
+  overrides?: Partial<MonitorUiState>,
+): MonitorUiState {
+  return {
+    scope: "chat",
+    scopeLocked: false,
+    chatId: null,
+    selectedChatFilter: null,
+    chats: [],
+    needsChatId: false,
+    runs: [],
+    activePreset: null,
+    presets: [],
+    selectedRunId: null,
+    filter: "all",
+    detailTab: "log",
+    fullLogs: {},
+    loadingLog: false,
+    switchingPreset: false,
+    bindingChat: false,
+    pendingToolInput: null,
+    canUpdateContext: false,
+    canSendMessage: false,
+    statusMessage: null,
+    pollTimer: null,
+    tickTimer: null,
+    inFlightSnapshot: false,
+    ...overrides,
+  };
+}
+
+export function normalizeChatId(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  return trimmed ? trimmed : null;
+}
+
+export function detectInitialScope(
+  caps?: { updateModelContext?: unknown; message?: unknown } | null,
+): MonitorScope {
+  const canUpdateContext = Boolean(caps?.updateModelContext);
+  const canSendMessage = Boolean(caps?.message);
+  return !canUpdateContext && !canSendMessage ? "global" : "chat";
+}
+
+export function buildSnapshotArgs(
+  state: Pick<MonitorUiState, "scope" | "chatId" | "selectedChatFilter">,
+): { scope: MonitorScope; chatId?: string } | null {
+  if (state.scope === "global") {
+    const selected = normalizeChatId(state.selectedChatFilter);
+    return selected ? { scope: "global", chatId: selected } : { scope: "global" };
+  }
+  const chatId = normalizeChatId(state.chatId);
+  if (!chatId) return null;
+  return { scope: "chat", chatId };
+}
+
+export function buildLogArgs(
+  runId: string,
+  state: Pick<MonitorUiState, "scope" | "chatId">,
+): { runId: string; scope: MonitorScope; chatId?: string } | null {
+  if (state.scope === "global") {
+    return { runId, scope: "global" };
+  }
+  const chatId = normalizeChatId(state.chatId);
+  if (!chatId) return null;
+  return { runId, scope: "chat", chatId };
+}
+
+export function buildPresetArgs(
+  preset: string,
+  state: Pick<MonitorUiState, "scope" | "chatId" | "selectedChatFilter">,
+): { preset: string; scope: MonitorScope; chatId?: string } {
+  if (state.scope === "global") {
+    const selected = normalizeChatId(state.selectedChatFilter);
+    return selected
+      ? { preset, scope: "global", chatId: selected }
+      : { preset, scope: "global" };
+  }
+  const chatId = normalizeChatId(state.chatId);
+  return chatId ? { preset, scope: "chat", chatId } : { preset, scope: "chat" };
+}
+
+export function formatChatBadge(chatId?: string | null, chats?: ChatSummary[]): string {
+  const id = normalizeChatId(chatId);
+  if (!id || id === UNASSIGNED_CHAT_FILTER) return "Unassigned / CLI";
+  if (chats) {
+    const match = chats.find((c) => c.chatId === id);
+    if (match?.label) return match.label;
+  }
+  return id.length > 12 ? id.slice(0, 8) : id;
+}
+
+export function formatChatOptionLabel(chat: ChatSummary): string {
+  if (chat.runningCount > 0) {
+    return `${chat.label} (${chat.totalCount} · ${chat.runningCount} running)`;
+  }
+  return `${chat.label} (${chat.totalCount})`;
+}
+
+export function canAttachRunToChat(
+  state: Pick<MonitorUiState, "scope" | "canUpdateContext">,
+): boolean {
+  return Boolean(state.canUpdateContext) && state.scope !== "global";
+}
+
+export function applySnapshot(state: MonitorUiState, snap: Partial<SnapshotPayload>): void {
+  const incomingChatId = normalizeChatId(snap.chatId);
+
+  if (snap.scope === "global") {
+    state.scope = "global";
+    state.scopeLocked = true;
+    state.needsChatId = false;
+    state.bindingChat = false;
+    if (Array.isArray(snap.chats)) {
+      state.chats = snap.chats;
+    }
+    if (snap.selectedChatId !== undefined) {
+      state.selectedChatFilter = normalizeChatId(snap.selectedChatId);
+    }
+  } else if (snap.scope === "chat" || incomingChatId) {
+    state.scope = "chat";
+    state.scopeLocked = true;
+    state.selectedChatFilter = null;
+    if (incomingChatId) {
+      state.chatId = incomingChatId;
+      state.needsChatId = false;
+      state.bindingChat = false;
+    } else if (!state.chatId) {
+      state.needsChatId = Boolean(snap.needsChatId);
+    } else {
+      state.needsChatId = false;
+    }
+  }
+
+  if (Array.isArray(snap.runs)) {
+    state.runs = snap.runs;
+  }
+  if (snap.activePreset !== undefined) {
+    state.activePreset = snap.activePreset;
+  }
+  if (Array.isArray(snap.presets)) {
+    state.presets = snap.presets;
+  }
+  if (typeof snap.focusedRunId === "string" && snap.focusedRunId) {
+    state.selectedRunId = snap.focusedRunId;
+  }
+
+  // Ensure a valid selection.
+  if (state.selectedRunId && !state.runs.some((r) => r.id === state.selectedRunId)) {
+    state.selectedRunId = null;
+  }
+  if (!state.selectedRunId && state.runs.length > 0) {
+    const running = state.runs.find((r) => r.status === "running");
+    state.selectedRunId = (running ?? state.runs[0]!).id;
+    state.detailTab = running ? "log" : "result";
+  }
+}
+
+export function applyToolInput(
+  state: MonitorUiState,
+  args: unknown,
+): { changed: boolean; shouldFetch: boolean } {
+  if (!args || typeof args !== "object") {
+    return { changed: false, shouldFetch: false };
+  }
+  const rec = args as Record<string, unknown>;
+  let changed = false;
+
+  const incomingChatId = normalizeChatId(rec.chatId);
+  if (incomingChatId) {
+    state.scope = "chat";
+    state.scopeLocked = true;
+    state.chatId = incomingChatId;
+    state.needsChatId = false;
+    state.bindingChat = false;
+    state.selectedChatFilter = null;
+    changed = true;
+  }
+
+  if (typeof rec.task === "string" || typeof rec.query === "string") {
+    state.pendingToolInput = {
+      task: typeof rec.task === "string" ? rec.task : undefined,
+      query: typeof rec.query === "string" ? rec.query : undefined,
+      role: typeof rec.role === "string" ? rec.role : undefined,
+      cwd: typeof rec.cwd === "string" ? rec.cwd : undefined,
+    };
+    state.detailTab = "log";
+    changed = true;
+  }
+
+  return {
+    changed,
+    shouldFetch: changed && Boolean(buildSnapshotArgs(state)),
+  };
+}
+
+export function applyToolResult(
+  state: MonitorUiState,
+  data: Record<string, unknown> | null,
+): { appliedSnapshot: boolean; shouldFetch: boolean } {
+  state.pendingToolInput = null;
+
+  if (!data) {
+    return { appliedSnapshot: false, shouldFetch: Boolean(buildSnapshotArgs(state)) };
+  }
+
+  const isSnapshot =
+    Array.isArray(data.runs) || data.scope === "global" || data.scope === "chat";
+  if (isSnapshot) {
+    applySnapshot(state, data as Partial<SnapshotPayload>);
+    return { appliedSnapshot: true, shouldFetch: false };
+  }
+
+  const incomingChatId = normalizeChatId(data.chatId);
+  if (incomingChatId) {
+    state.scope = "chat";
+    state.scopeLocked = true;
+    state.chatId = incomingChatId;
+    state.needsChatId = false;
+    state.bindingChat = false;
+    state.selectedChatFilter = null;
+  }
+
+  if (typeof data.runId === "string" && data.runId) {
+    state.selectedRunId = data.runId;
+    state.detailTab = "result";
+  }
+
+  return { appliedSnapshot: false, shouldFetch: Boolean(buildSnapshotArgs(state)) };
+}
