@@ -417,7 +417,27 @@ export function applyToolResult(
   const isSnapshot =
     Array.isArray(data.runs) || data.scope === "global" || data.scope === "chat";
   if (isSnapshot) {
-    applySnapshot(state, data as Partial<SnapshotPayload>);
+    const snap = data as Partial<SnapshotPayload>;
+    const incomingSelectedFilter = normalizeChatId(snap.selectedChatId);
+    if (
+      state.scope === "global" &&
+      snap.scope === "global" &&
+      state.scopeGeneration > 0 &&
+      incomingSelectedFilter !== state.selectedChatFilter
+    ) {
+      state.scopeLocked = true;
+      if (Array.isArray(snap.chats)) {
+        state.chats = snap.chats;
+      }
+      if (snap.activePreset !== undefined) {
+        state.activePreset = snap.activePreset;
+      }
+      if (Array.isArray(snap.presets)) {
+        state.presets = snap.presets;
+      }
+      return { appliedSnapshot: false, shouldFetch: false };
+    }
+    applySnapshot(state, snap);
     return { appliedSnapshot: true, shouldFetch: false };
   }
 

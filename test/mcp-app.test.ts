@@ -800,6 +800,69 @@ describe("MCP App UI scope state helpers", () => {
     expect(state.activePreset).toBe("antigravity-100");
   });
 
+  it("ignores delayed unfiltered global ontoolresult after user selects a global chat filter", () => {
+    const state = createInitialUiState({
+      scope: "global",
+      scopeLocked: true,
+      selectedChatFilter: null,
+      runs: [sampleRunA, sampleRunB],
+      chats: sampleChats,
+      selectedRunId: "run_a",
+    });
+
+    // User switches global filter to chat-b (bumps scopeGeneration > 0, clears runs, sets loadingFilter)
+    expect(selectGlobalChatFilter(state, "chat-b")).toBe(true);
+    expect(state.scopeGeneration).toBeGreaterThan(0);
+    expect(state.selectedChatFilter).toBe("chat-b");
+    expect(state.runs).toEqual([]);
+    expect(state.loadingFilter).toBe(true);
+
+    // Delayed initial global ontoolresult arrives with selectedChatId: null and unfiltered runs
+    const delayedRes = applyToolResult(state, {
+      scope: "global",
+      selectedChatId: null,
+      runs: [sampleRunA, sampleRunB],
+      chats: sampleChats,
+      activePreset: "antigravity-20",
+      presets: [{ id: "antigravity-20", name: "Antigravity 20", active: true }],
+    });
+    expect(delayedRes.appliedSnapshot).toBe(false);
+    expect(delayedRes.shouldFetch).toBe(false);
+    expect(state.selectedChatFilter).toBe("chat-b");
+    expect(state.runs).toEqual([]);
+    expect(state.selectedRunId).toBeNull();
+    expect(state.loadingFilter).toBe(true);
+    expect(state.activePreset).toBe("antigravity-20");
+
+    // Once chat-b runs load, another delayed unfiltered global ontoolresult still cannot restore chat-a runs
+    expect(
+      applySnapshotIfCurrent(
+        state,
+        {
+          scope: "global",
+          selectedChatId: "chat-b",
+          runs: [sampleRunB],
+          chats: sampleChats,
+          activePreset: "antigravity-20",
+          presets: [],
+        },
+        state.scopeGeneration,
+      ),
+    ).toBe(true);
+    expect(state.runs.map((r) => r.id)).toEqual(["run_b"]);
+    expect(state.loadingFilter).toBe(false);
+
+    const lateRes2 = applyToolResult(state, {
+      scope: "global",
+      selectedChatId: null,
+      runs: [sampleRunA, sampleRunB],
+      chats: sampleChats,
+    });
+    expect(lateRes2.appliedSnapshot).toBe(false);
+    expect(state.selectedChatFilter).toBe("chat-b");
+    expect(state.runs.map((r) => r.id)).toEqual(["run_b"]);
+  });
+
   it("treats chat view without chatId and pendingToolInput as unbound even when needsChatId is false", () => {
     expect(
       isUnboundChatView(
