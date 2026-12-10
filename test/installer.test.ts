@@ -99,7 +99,7 @@ describe("installer & vendored superpowers", () => {
     const agyPreTool = agyHooks["agent-mesh-router"].PreToolUse;
     expect(agyPreTool).toHaveLength(1);
     expect(agyPreTool[0]?.matcher).toBe(
-      "call_mcp_tool|.*mesh_(research|delegate|monitor|global_monitor|app_.*)",
+      "call_mcp_tool|mcp_tool|.*mesh_(research|delegate|monitor|global_monitor|app_.*)",
     );
     expect(agyPreTool[0]?.hooks).toEqual([
       {

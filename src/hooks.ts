@@ -189,7 +189,7 @@ export function evaluatePreToolUseHook(
       return { decision: "allow" };
     }
 
-    if (toolName === "call_mcp_tool") {
+    if (toolName === "call_mcp_tool" || toolName === "mcp_tool") {
       const callArgs = isPlainObject(toolCall.args) ? toolCall.args : null;
       if (!callArgs) return { decision: "allow" };
       const serverName = callArgs.ServerName ?? callArgs.serverName;
@@ -207,6 +207,7 @@ export function evaluatePreToolUseHook(
       if (!chatId) {
         return {};
       }
+      const argsKey = "arguments" in callArgs && !("Arguments" in callArgs) ? "arguments" : "Arguments";
       const parsedArgs = parseArgumentsObject(callArgs.Arguments ?? callArgs.arguments);
       if (!parsedArgs.ok) {
         return { decision: "allow" };
@@ -217,7 +218,7 @@ export function evaluatePreToolUseHook(
       return {
         decision: "allow",
         overwrite: {
-          Arguments: { ...parsedArgs.value, chatId },
+          [argsKey]: { ...parsedArgs.value, chatId },
         },
       };
     }
