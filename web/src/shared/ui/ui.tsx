@@ -271,13 +271,15 @@ export function EmptyState({
   title,
   children,
   actions,
+  compact,
 }: {
   title: React.ReactNode;
   children?: React.ReactNode;
   actions?: React.ReactNode;
+  compact?: boolean;
 }) {
   return (
-    <div className="empty-state">
+    <div className={cx('empty-state', compact && 'is-compact')}>
       <div className="empty-state-body">
         <p className="empty-state-title">{title}</p>
         {children ? <p className="empty-state-copy">{children}</p> : null}

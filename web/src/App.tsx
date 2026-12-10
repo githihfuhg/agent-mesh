@@ -16,9 +16,10 @@ import type { ProfilesConfig } from './api/types';
 import { AppShell, type NavTab } from './components/layout/AppShell';
 import { SavePresetDialog } from './components/SavePresetDialog';
 import { Button, EmptyState, StateBand } from './shared/ui/ui';
+import { ActivityView } from './views/ActivityView';
 import { ContextView } from './views/ContextView';
 import { OverviewView } from './views/OverviewView';
-import { QuotaLedgerView } from './views/QuotaLedgerView';
+import { QuotaView } from './views/QuotaView';
 import { RolesView } from './views/RolesView';
 import { RouterView } from './views/RouterView';
 
@@ -49,7 +50,7 @@ export function App() {
   const usageQuery = useQuery({
     queryKey: ['harness-usage'],
     queryFn: () => fetchHarnessUsage(false),
-    enabled: activeTab === 'activity',
+    enabled: activeTab === 'quota',
     staleTime: 60_000,
     refetchOnWindowFocus: false,
   });
@@ -384,18 +385,21 @@ export function App() {
           onSync={handleSyncContext}
           onUpdateConfig={updateConfig}
         />
-      ) : (
-        <QuotaLedgerView
-          config={effectiveConfig}
+      ) : activeTab === 'quota' ? (
+        <QuotaView
           quotaState={quotaState}
-          ledgerSummary={ledgerSummary}
           harnessQuotas={usageQuery.data?.harnesses ?? []}
           loadingQuotas={usageQuery.isLoading || refreshingUsage}
-          onRefreshQuotas={handleRefreshUsage}
-          worktrees={worktrees}
           clearing={clearing}
-          cleaningWorktrees={cleaningWorktrees}
+          onRefreshQuotas={handleRefreshUsage}
           onClearQuota={handleClearQuota}
+        />
+      ) : (
+        <ActivityView
+          config={effectiveConfig}
+          ledgerSummary={ledgerSummary}
+          worktrees={worktrees}
+          cleaningWorktrees={cleaningWorktrees}
           onCleanWorktrees={handleCleanWorktrees}
           onUpdateConfig={updateConfig}
         />

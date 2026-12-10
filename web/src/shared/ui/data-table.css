@@ -17,6 +17,17 @@
   overflow-wrap: break-word;
 }
 
+.data-table.is-compact th,
+.data-table.is-compact td {
+  padding: 8px 12px;
+  vertical-align: middle;
+}
+
+.data-table th.col-num,
+.data-table td.col-num {
+  text-align: end;
+}
+
 .data-table th {
   background: var(--table-head-bg);
   color: var(--muted);
@@ -52,6 +63,44 @@
 
 .data-table tbody tr:hover td {
   background: var(--surface-1);
+}
+
+.data-table tbody tr.row-clickable {
+  cursor: pointer;
+}
+
+.data-table tbody tr.row-clickable.is-selected td {
+  background: var(--surface-hover);
+}
+
+.data-table tbody tr.row-clickable.is-selected td:first-child {
+  box-shadow: inset 2px 0 0 var(--fg-strong);
+}
+
+.cell-xs {
+  font-size: var(--text-xs);
+}
+
+.cell-strong {
+  color: var(--fg-strong);
+  font-weight: var(--weight-medium);
+}
+
+.cell-task {
+  max-width: 320px;
+}
+
+.cell-ellipsis {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.role-cell {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
 }
 
 .table-actions {

@@ -8,7 +8,7 @@ import {
 } from '../../shared/theme';
 import { Button, IconButton } from '../../shared/ui/ui';
 
-export type NavTab = 'providers' | 'roles' | 'router' | 'context' | 'activity';
+export type NavTab = 'providers' | 'roles' | 'router' | 'context' | 'quota' | 'activity';
 
 const themes: Record<ThemePreference, { label: string; icon: LucideIcon }> = {
   system: { label: 'Theme: system', icon: Monitor },
@@ -63,11 +63,12 @@ export function AppShell({
     { id: 'router', label: 'Router' },
     { id: 'context', label: 'Context' },
     {
-      id: 'activity',
-      label: 'Activity',
+      id: 'quota',
+      label: 'Quota',
       alertCount: activeBlocksCount > 0 ? activeBlocksCount : undefined,
       alertTone: 'warn',
     },
+    { id: 'activity', label: 'Activity' },
   ];
 
   return (
