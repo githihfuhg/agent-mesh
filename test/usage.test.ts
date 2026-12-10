@@ -1,10 +1,17 @@
+import { Database } from "bun:sqlite";
 import { describe, expect, it } from "bun:test";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { summarizeLedger } from "../src/ledger.ts";
 import { parseCodexJsonOutput } from "../src/runners/codex.ts";
 import {
+  collectOpenCodeGoQuota,
   parseAgyUsageJson,
   parseCodexRateLimitsLine,
+  parseOpenCodeGoUsageJson,
   parseOpenCodeStatsJson,
+  readOpenCodeGoApiKeys,
 } from "../src/usage.ts";
 
 describe("harness quotas and per-task token telemetry", () => {
@@ -157,5 +164,130 @@ describe("harness quotas and per-task token telemetry", () => {
     expect(summary.byRole.research?.totalTokens).toBe(13725);
     expect(summary.byRunner.codex?.totalTokens).toBe(20500);
     expect(summary.recent[0]?.task).toBe("Audit auth token refresh");
+  });
+
+  it("parses OpenCode Go usage JSON into 5h, weekly, and monthly quota buckets", () => {
+    const raw = JSON.stringify({
+      usage: {
+        rolling: { status: "ok", percent: 2, resetsAt: "2026-12-10T19:44:36.000Z" },
+        weekly: { status: "ok", percent: 20, resetsAt: "2026-12-14T00:00:00.000Z" },
+        monthly: { status: "ok", percent: 34, resetsAt: "2026-12-26T01:00:38.000Z" },
+      },
+    });
+
+    const parsed = parseOpenCodeGoUsageJson(raw);
+    expect(parsed.ok).toBe(true);
+    expect(parsed.plan).toBe("go");
+    expect(parsed.buckets).toEqual([
+      {
+        id: "opencode-go-rolling",
+        group: "OpenCode",
+        label: "5h limit",
+        window: "5h",
+        remainingPct: 98,
+        usedPct: 2,
+        resetAt: "2026-12-10T19:44:36.000Z",
+      },
+      {
+        id: "opencode-go-weekly",
+        group: "OpenCode",
+        label: "Weekly limit",
+        window: "weekly",
+        remainingPct: 80,
+        usedPct: 20,
+        resetAt: "2026-12-14T00:00:00.000Z",
+      },
+      {
+        id: "opencode-go-monthly",
+        group: "OpenCode",
+        label: "Monthly limit",
+        window: "monthly",
+        remainingPct: 66,
+        usedPct: 34,
+        resetAt: "2026-12-26T01:00:38.000Z",
+      },
+    ]);
+
+    // Also supports flat top-level payload shape
+    const flat = parseOpenCodeGoUsageJson(
+      JSON.stringify({
+        rolling: { status: "rate-limited", percent: 100, resetsAt: "2026-12-10T22:00:00Z" },
+      }),
+    );
+    expect(flat.ok).toBe(true);
+    expect(flat.buckets).toHaveLength(1);
+    expect(flat.buckets[0]?.remainingPct).toBe(0);
+    expect(flat.buckets[0]?.usedPct).toBe(100);
+  });
+
+  it("reads OpenCode Go credentials prioritizing active opencode.db entry over stale keys and auth.json", async () => {
+    const fakeHome = mkdtempSync(join(tmpdir(), "agent-mesh-oc-quota-"));
+    try {
+      const dataDir = join(fakeHome, ".local", "share", "opencode");
+      mkdirSync(dataDir, { recursive: true });
+
+      const db = new Database(join(dataDir, "opencode.db"));
+      db.exec(`
+        CREATE TABLE credential (
+          id text PRIMARY KEY,
+          integration_id text,
+          label text NOT NULL,
+          value text NOT NULL,
+          active integer,
+          time_created integer NOT NULL,
+          time_updated integer NOT NULL
+        );
+      `);
+      db.query(
+        "INSERT INTO credential (id, integration_id, label, value, active, time_created, time_updated) VALUES (?, ?, ?, ?, ?, ?, ?)",
+      ).run("c1", "opencode-go", "Old key", JSON.stringify({ type: "api", key: "stale-key" }), 0, 1, 100);
+      db.query(
+        "INSERT INTO credential (id, integration_id, label, value, active, time_created, time_updated) VALUES (?, ?, ?, ?, ?, ?, ?)",
+      ).run("c2", "opencode-go", "OpenCode Go", JSON.stringify({ type: "api", key: "active-key" }), 1, 2, 200);
+      db.close();
+
+      writeFileSync(
+        join(dataDir, "auth.json"),
+        JSON.stringify({ "opencode-go": { type: "api", key: "auth-json-key" } }),
+        "utf8",
+      );
+
+      const keys = readOpenCodeGoApiKeys(fakeHome, {});
+      expect(keys).toEqual(["active-key", "auth-json-key", "stale-key"]);
+
+      // Simulate first key unauthorized -> falls back to next key and succeeds
+      const seenAuthHeaders: string[] = [];
+      const mockFetch = (async (_url: string | URL | Request, init?: RequestInit) => {
+        const authHeader = String((init?.headers as Record<string, string>)?.Authorization ?? "");
+        seenAuthHeaders.push(authHeader);
+        if (authHeader === "Bearer active-key") {
+          return new Response(JSON.stringify({ type: "error" }), { status: 401 });
+        }
+        return new Response(
+          JSON.stringify({
+            usage: {
+              rolling: { status: "ok", percent: 15, resetsAt: "2026-12-10T20:00:00.000Z" },
+              weekly: { status: "ok", percent: 40, resetsAt: "2026-12-14T00:00:00.000Z" },
+            },
+          }),
+          { status: 200 },
+        );
+      }) as typeof fetch;
+
+      const res = await collectOpenCodeGoQuota({
+        homeDir: fakeHome,
+        timeoutMs: 5_000,
+        env: {},
+        fetchImpl: mockFetch,
+      });
+
+      expect(res.ok).toBe(true);
+      expect(res.plan).toBe("go");
+      expect(res.buckets).toHaveLength(2);
+      expect(res.buckets[0]?.remainingPct).toBe(85);
+      expect(seenAuthHeaders).toEqual(["Bearer active-key", "Bearer auth-json-key"]);
+    } finally {
+      rmSync(fakeHome, { recursive: true, force: true });
+    }
   });
 });

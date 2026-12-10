@@ -9,6 +9,6 @@
 - **Review & Verification (`requesting-code-review`, spec compliance & code quality checks):**
   Delegate independent reviews and audits to `mesh_delegate` with `role: "checker"`. This role enforces `neverDowngrade: true` — never downgrade reviewers or checkers to fast/cheap tiers.
 - **Live Subagent Monitor (`mesh_monitor`):**
-  Both `mesh_delegate` and `mesh_research` stream live execution state and logs into the native Agent Mesh panel (accessible inline in chat, in the side pane, or in the sidebar via `mesh_monitor`).
+  Both `mesh_delegate` and `mesh_research` stream live execution state and logs into the native Agent Mesh panel (accessible in the side pane or in the sidebar via `mesh_monitor`, without rendering inline in chat).
 - **Model Discovery, Presets & Explicit Overrides:**
   Use `mesh_list_models` to inspect configured roles, active preset, active rate-limit cooldowns, auth status, and available models across all discovered providers (`opencode`, `codex`, `antigravity`, `claude`, `ollama`). Use `mesh_presets` (`list` | `apply` | `save` | `delete`) to switch subscription presets (e.g. `antigravity-20`, `antigravity-100`). Pass explicit `model` and `variant` parameters whenever the user requests a specific model or reasoning level.

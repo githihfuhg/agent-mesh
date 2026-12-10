@@ -68,10 +68,6 @@ function errorResponse(message: string) {
 export const SUBAGENTS_APP_URI = "ui://agent-mesh/subagents.html";
 export const MCP_APP_MIME_TYPE = "text/html;profile=mcp-app";
 
-const INLINE_UI_META = {
-  ui: { resourceUri: SUBAGENTS_APP_URI },
-};
-
 const MONITOR_PANE_META = {
   ui: { resourceUri: SUBAGENTS_APP_URI },
   "com.google.antigravity/ui": {
@@ -253,7 +249,6 @@ export function createAgentMeshServer(): McpServer {
         skills: z.array(z.string()).optional().describe("Optional skill names to inline from host skills."),
         inheritContext: z.boolean().optional().describe("Inherit host skills, project rules, and portable MCP servers (default: config inheritance.enabled)."),
       },
-      _meta: INLINE_UI_META,
     },
     async ({ query, cwd, paths, role, runner, model, variant, skills, inheritContext }) => {
       try {
@@ -363,7 +358,6 @@ export function createAgentMeshServer(): McpServer {
           .optional()
           .describe("Keep the checked-out worktree directory on disk after finishing (overrides alwaysCleanupDirectory)."),
       },
-      _meta: INLINE_UI_META,
     },
     async ({ task, cwd, role, autoRoute, runner, model, variant, skills, inheritContext, worktree, keepWorktree }) => {
       let wtInfo: Awaited<ReturnType<typeof createIsolatedWorktree>> | null = null;
