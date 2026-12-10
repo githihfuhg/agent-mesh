@@ -15,12 +15,14 @@ export function SavePresetDialog({
   onOpenChange,
   existingIds,
   saving,
+  initialValues,
   onSubmit,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   existingIds: string[];
   saving: boolean;
+  initialValues?: { id?: string; name?: string; description?: string };
   onSubmit: (payload: { id: string; name: string; description: string }) => Promise<void>;
 }) {
   const [name, setName] = React.useState('');
@@ -31,13 +33,15 @@ export function SavePresetDialog({
 
   React.useEffect(() => {
     if (open) {
-      setName('');
-      setId('');
-      setIdTouched(false);
-      setDescription('');
+      const nextName = initialValues?.name ?? '';
+      const nextId = initialValues?.id ?? '';
+      setName(nextName);
+      setId(nextId);
+      setIdTouched(Boolean(nextId));
+      setDescription(initialValues?.description ?? '');
       setError(null);
     }
-  }, [open]);
+  }, [open, initialValues]);
 
   const trimmedId = id.trim();
   const willOverwrite = trimmedId.length > 0 && existingIds.includes(trimmedId);

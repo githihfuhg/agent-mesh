@@ -57,7 +57,10 @@ const MIME_TYPES: Record<string, string> = {
 function jsonResponse(data: unknown, status: number = 200): Response {
   return new Response(JSON.stringify(data), {
     status,
-    headers: { "Content-Type": "application/json; charset=utf-8" },
+    headers: {
+      "Content-Type": "application/json; charset=utf-8",
+      "Cache-Control": "no-store",
+    },
   });
 }
 
@@ -325,9 +328,15 @@ export async function startWebUiServer(opts?: WebUiServerOptions): Promise<WebUi
               // Non-fatal OpenCode native subagent sync error.
             }
           }
+          const presets = listPresets({
+            profilesPath: savedTo,
+            userDir: opts?.userPresetsDir,
+            activePreset: config.activePreset,
+          });
           return jsonResponse({
             ok: true,
             savedTo,
+            presets,
             config: {
               ...config,
               router: resolveRouterConfig(config),

@@ -4,6 +4,7 @@ import type {
   LiveRunRecord,
   PresetApplyResponse,
   PresetDeleteResponse,
+  PresetSummary,
   ProfilesConfig,
   ProviderStatus,
   QuotaEntry,
@@ -50,7 +51,9 @@ export function rescanProviders(): Promise<{ providers: ProviderStatus[] }> {
   });
 }
 
-export function saveConfig(config: ProfilesConfig): Promise<{ ok: boolean; savedTo: string; config: ProfilesConfig }> {
+export function saveConfig(
+  config: ProfilesConfig,
+): Promise<{ ok: boolean; savedTo: string; config: ProfilesConfig; presets?: PresetSummary[] }> {
   return requestJson('/api/config', {
     method: 'PUT',
     headers: { 'Content-Type': 'application/json' },

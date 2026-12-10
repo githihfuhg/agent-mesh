@@ -1,7 +1,7 @@
 {
   "id": "antigravity-20",
   "name": "Antigravity $20 + OpenCode Go + Codex",
-  "description": "Protects $20 Antigravity quota: OpenCode Go ZDR (DeepSeek V4.1 Flash / GLM-5.3 / Step 5 / Kimi K3.1 Pro) handles research, judge, Score 1-2, and coding fallbacks; Antigravity Neon/Opus handles Score 3-5 & UI; Codex GPT-6.2 Sol is strictly read-only for checker.",
+  "description": "Protects $20 Antigravity quota: OpenCode Go ZDR (DeepSeek V4.1 Flash) handles research, judge, and Score 1-2; Antigravity Neon/Hydrogen/Opus handle Score 3-5, coding, & UI; Codex GPT-6.2 Sol is strictly read-only for checker.",
   "config": {
     "version": 1,
     "defaultTimeoutMs": 180000,
@@ -18,14 +18,8 @@
             "variant": "high"
           },
           {
-            "runner": "opencode",
-            "agent": "research",
-            "model": "opencode-go/step-5",
-            "variant": "medium"
-          },
-          {
             "runner": "antigravity",
-            "model": "gemini-4-hydrogen-high"
+            "model": "gemini-4-hydrogen-medium"
           }
         ]
       },
@@ -39,20 +33,14 @@
             "model": "gemini-4-neon-medium"
           },
           {
-            "runner": "opencode",
-            "agent": "coder",
-            "model": "opencode-go/glm-5.3",
-            "variant": "high"
-          },
-          {
-            "runner": "opencode",
-            "agent": "coder",
-            "model": "opencode-go/step-5",
-            "variant": "high"
-          },
-          {
             "runner": "antigravity",
             "model": "gemini-4-hydrogen-high"
+          },
+          {
+            "runner": "opencode",
+            "agent": "coder",
+            "model": "opencode-go/deepseek-v4.1-flash",
+            "variant": "high"
           }
         ]
       },
@@ -68,12 +56,6 @@
           {
             "runner": "antigravity",
             "model": "claude-opus-5-5-high"
-          },
-          {
-            "runner": "opencode",
-            "agent": "coder",
-            "model": "opencode-go/glm-5.3",
-            "variant": "high"
           }
         ]
       },
@@ -86,7 +68,7 @@
           {
             "runner": "codex",
             "model": "gpt-6.2-sol",
-            "variant": "max"
+            "variant": "high"
           },
           {
             "runner": "antigravity",
@@ -95,12 +77,6 @@
           {
             "runner": "antigravity",
             "model": "gemini-4-neon-high"
-          },
-          {
-            "runner": "opencode",
-            "agent": "checker",
-            "model": "opencode-go/kimi-k3.1-pro",
-            "variant": "high"
           }
         ]
       }
@@ -130,10 +106,8 @@
           },
           "fallback": [
             {
-              "runner": "opencode",
-              "agent": "research",
-              "model": "opencode-go/step-5",
-              "variant": "low"
+              "runner": "antigravity",
+              "model": "gemini-4-hydrogen-medium"
             }
           ]
         },
@@ -147,12 +121,6 @@
             "variant": "high"
           },
           "fallback": [
-            {
-              "runner": "opencode",
-              "agent": "coder",
-              "model": "opencode-go/glm-5.3",
-              "variant": "medium"
-            },
             {
               "runner": "antigravity",
               "model": "gemini-4-hydrogen-high"
@@ -168,20 +136,14 @@
           },
           "fallback": [
             {
-              "runner": "opencode",
-              "agent": "coder",
-              "model": "opencode-go/glm-5.3",
-              "variant": "high"
-            },
-            {
-              "runner": "opencode",
-              "agent": "coder",
-              "model": "opencode-go/step-5",
-              "variant": "high"
-            },
-            {
               "runner": "antigravity",
               "model": "gemini-4-hydrogen-high"
+            },
+            {
+              "runner": "opencode",
+              "agent": "coder",
+              "model": "opencode-go/deepseek-v4.1-flash",
+              "variant": "high"
             }
           ]
         },
@@ -196,18 +158,6 @@
             {
               "runner": "antigravity",
               "model": "claude-opus-5-5-high"
-            },
-            {
-              "runner": "opencode",
-              "agent": "coder",
-              "model": "opencode-go/kimi-k3.1-pro",
-              "variant": "high"
-            },
-            {
-              "runner": "opencode",
-              "agent": "coder",
-              "model": "opencode-go/glm-5.3",
-              "variant": "high"
             }
           ]
         },
@@ -222,12 +172,6 @@
             {
               "runner": "antigravity",
               "model": "claude-opus-5-5-high"
-            },
-            {
-              "runner": "opencode",
-              "agent": "coder",
-              "model": "opencode-go/kimi-k3.1-pro",
-              "variant": "high"
             }
           ]
         }
@@ -244,12 +188,6 @@
           {
             "runner": "antigravity",
             "model": "claude-opus-5-5-high"
-          },
-          {
-            "runner": "opencode",
-            "agent": "coder",
-            "model": "opencode-go/glm-5.3",
-            "variant": "high"
           }
         ]
       }

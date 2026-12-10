@@ -20,12 +20,6 @@
           {
             "runner": "antigravity",
             "model": "gemini-4-hydrogen-high"
-          },
-          {
-            "runner": "opencode",
-            "agent": "research",
-            "model": "opencode-go/step-5",
-            "variant": "medium"
           }
         ]
       },
@@ -45,12 +39,6 @@
           {
             "runner": "antigravity",
             "model": "claude-opus-5-5-high"
-          },
-          {
-            "runner": "opencode",
-            "agent": "coder",
-            "model": "opencode-go/glm-5.3",
-            "variant": "high"
           }
         ]
       },
@@ -66,12 +54,6 @@
           {
             "runner": "antigravity",
             "model": "claude-opus-5-5-high"
-          },
-          {
-            "runner": "opencode",
-            "agent": "coder",
-            "model": "opencode-go/glm-5.3",
-            "variant": "high"
           }
         ]
       },
@@ -84,7 +66,7 @@
           {
             "runner": "codex",
             "model": "gpt-6.2-sol",
-            "variant": "max"
+            "variant": "high"
           },
           {
             "runner": "antigravity",
@@ -93,12 +75,6 @@
           {
             "runner": "antigravity",
             "model": "gemini-4-neon-high"
-          },
-          {
-            "runner": "opencode",
-            "agent": "checker",
-            "model": "opencode-go/kimi-k3.1-pro",
-            "variant": "high"
           }
         ]
       }
@@ -130,12 +106,6 @@
             {
               "runner": "antigravity",
               "model": "gemini-4-hydrogen-high"
-            },
-            {
-              "runner": "opencode",
-              "agent": "research",
-              "model": "opencode-go/step-5",
-              "variant": "low"
             }
           ]
         },
@@ -150,12 +120,6 @@
             {
               "runner": "antigravity",
               "model": "gemini-4-neon-medium"
-            },
-            {
-              "runner": "opencode",
-              "agent": "coder",
-              "model": "opencode-go/glm-5.3",
-              "variant": "high"
             }
           ]
         },
@@ -174,12 +138,6 @@
             {
               "runner": "antigravity",
               "model": "claude-opus-5-5-high"
-            },
-            {
-              "runner": "opencode",
-              "agent": "coder",
-              "model": "opencode-go/glm-5.3",
-              "variant": "high"
             }
           ]
         },
@@ -194,12 +152,6 @@
             {
               "runner": "antigravity",
               "model": "claude-opus-5-5-high"
-            },
-            {
-              "runner": "opencode",
-              "agent": "coder",
-              "model": "opencode-go/kimi-k3.1-pro",
-              "variant": "high"
             }
           ]
         },
@@ -214,12 +166,6 @@
             {
               "runner": "antigravity",
               "model": "claude-opus-5-5-high"
-            },
-            {
-              "runner": "opencode",
-              "agent": "coder",
-              "model": "opencode-go/kimi-k3.1-pro",
-              "variant": "high"
             }
           ]
         }
@@ -236,12 +182,6 @@
           {
             "runner": "antigravity",
             "model": "claude-opus-5-5-high"
-          },
-          {
-            "runner": "opencode",
-            "agent": "coder",
-            "model": "opencode-go/glm-5.3",
-            "variant": "high"
           }
         ]
       }

@@ -201,6 +201,7 @@ export function saveUserPreset(
   opts?: PresetOptions,
 ): { preset: PresetSummary; savedTo: string; config: ProfilesConfig; presets: PresetSummary[] } {
   const normalized = normalizePresetId(id);
+  const existingPreset = getPreset(normalized, opts);
   const sourceConfig = meta?.config
     ? ProfilesConfigSchema.parse(meta.config)
     : loadProfiles(opts?.profilesPath).config;
@@ -215,9 +216,10 @@ export function saveUserPreset(
 
   const filePayload = PresetFileSchema.parse({
     id: normalized,
-    name: meta?.name?.trim() || normalized,
+    name: meta?.name?.trim() || existingPreset?.name || normalized,
     description:
       meta?.description?.trim() ||
+      existingPreset?.description ||
       `Custom preset saved from ${basename(opts?.profilesPath ?? profilesPath())}`,
     config: hydrated,
   });
@@ -230,6 +232,13 @@ export function saveUserPreset(
   // Mark the saved preset as active in profiles.json
   const updatedProfile: ProfilesConfig = { ...hydrated, activePreset: normalized };
   saveProfiles(updatedProfile, opts?.profilesPath ?? profilesPath());
+  if (!opts?.profilesPath && existsSync(join(homedir(), ".config", "opencode"))) {
+    try {
+      syncOpenCodeNativeSetup(updatedProfile, { mergeConfig: false });
+    } catch {
+      // Non-fatal sync error; preset was already saved.
+    }
+  }
 
   const presets = listPresets({ ...opts, activePreset: normalized });
   const summary = presets.find((p) => p.id === normalized)!;

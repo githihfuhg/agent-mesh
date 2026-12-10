@@ -35,6 +35,7 @@ describe("OpenCode native subagents, Google AI Ultra, and Desktop support", () =
 
     for (const t of allTargets) {
       expect(t.model ?? "").not.toMatch(/-free\b/i);
+      expect(t.model ?? "").not.toMatch(/opencode-go\/(?:step-5|glm-5\.3|kimi-k3\.1-pro)\b/i);
     }
 
     // No OpenAI/Codex in any non-checker coding role or score tier

@@ -38,6 +38,11 @@ describe("presets (antigravity-20 / antigravity-100 / custom)", () => {
       ];
 
       expect(allTargets.some((t) => t.model?.includes("free"))).toBe(false);
+      expect(
+        allTargets.some((t) =>
+          /opencode-go\/(?:step-5|glm-5\.3|kimi-k3\.1-pro)\b/i.test(t.model ?? ""),
+        ),
+      ).toBe(false);
       // OpenAI/Codex allowed strictly in read-only checker role
       for (const [roleName, roleDef] of Object.entries(cfg.roles)) {
         if (roleName !== "checker") {
@@ -127,5 +132,30 @@ describe("presets (antigravity-20 / antigravity-100 / custom)", () => {
     expect(() => applyPreset("does-not-exist", { profilesPath: profilesFile, userDir })).toThrow(
       /not found/,
     );
+  });
+
+  it("preserves name and description when updating an active built-in preset and reflects edited reasoning", () => {
+    const profilesFile = join(tempDir, "profiles.json");
+    const userDir = join(tempDir, "presets");
+
+    const applied = applyPreset("antigravity-20", { profilesPath: profilesFile, userDir });
+    const edited = structuredClone(applied.config);
+    edited.roles.checker!.chain[0]!.variant = "medium";
+
+    const updated = saveUserPreset(
+      "antigravity-20",
+      { config: edited },
+      { profilesPath: profilesFile, userDir },
+    );
+
+    expect(updated.preset.name).toBe(applied.preset.name);
+    expect(updated.preset.description).toBe(applied.preset.description);
+    expect(updated.preset.source).toBe("user");
+    expect(updated.preset.roleHeads.checker).toBe("codex:gpt-6.2-sol#medium");
+
+    // Switching away and back preserves the updated reasoning setting
+    applyPreset("antigravity-100", { profilesPath: profilesFile, userDir });
+    const reapplied = applyPreset("antigravity-20", { profilesPath: profilesFile, userDir });
+    expect(reapplied.config.roles.checker?.chain[0]?.variant).toBe("medium");
   });
 });

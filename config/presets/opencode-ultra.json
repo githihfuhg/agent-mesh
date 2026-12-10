@@ -1,7 +1,7 @@
 {
   "id": "opencode-ultra",
   "name": "OpenCode + Google AI Ultra + Go",
-  "description": "Native OpenCode CLI & Desktop setup powered by Google AI Ultra (Gemini 4 Neon/Hydrogen) + OpenCode Go ZDR (DeepSeek V4.1 Flash, GLM-5.3, Kimi K3.1 Pro). Compiles all roles & tiers to native OpenCode subagents (@mesh-*) with Codex GPT-6.2 Sol strictly read-only as fallback reviewer.",
+  "description": "Native OpenCode CLI & Desktop setup powered by Google AI Ultra (Gemini 4 Neon/Hydrogen) + OpenCode Go ZDR (DeepSeek V4.1 Flash). Compiles all roles & tiers to native OpenCode subagents (@mesh-*) with Codex GPT-6.2 Sol strictly read-only as fallback reviewer.",
   "config": {
     "version": 1,
     "defaultTimeoutMs": 180000,
@@ -22,12 +22,6 @@
             "agent": "mesh-research",
             "model": "google/gemini-4-hydrogen",
             "variant": "high"
-          },
-          {
-            "runner": "opencode",
-            "agent": "mesh-research",
-            "model": "opencode-go/step-5",
-            "variant": "medium"
           }
         ]
       },
@@ -46,12 +40,6 @@
             "runner": "opencode",
             "agent": "mesh-coder-s2",
             "model": "google/gemini-4-hydrogen",
-            "variant": "high"
-          },
-          {
-            "runner": "opencode",
-            "agent": "mesh-coder",
-            "model": "opencode-go/glm-5.3",
             "variant": "high"
           }
         ]
@@ -72,12 +60,6 @@
             "agent": "mesh-ui",
             "model": "google/gemini-4-hydrogen",
             "variant": "high"
-          },
-          {
-            "runner": "opencode",
-            "agent": "mesh-ui",
-            "model": "opencode-go/glm-5.3",
-            "variant": "high"
           }
         ]
       },
@@ -96,12 +78,6 @@
           {
             "runner": "codex",
             "model": "gpt-6.2-sol",
-            "variant": "max"
-          },
-          {
-            "runner": "opencode",
-            "agent": "mesh-checker",
-            "model": "opencode-go/kimi-k3.1-pro",
             "variant": "high"
           }
         ]
@@ -136,12 +112,6 @@
               "agent": "mesh-research",
               "model": "google/gemini-4-hydrogen",
               "variant": "medium"
-            },
-            {
-              "runner": "opencode",
-              "agent": "mesh-research",
-              "model": "opencode-go/step-5",
-              "variant": "low"
             }
           ]
         },
@@ -155,12 +125,6 @@
             "variant": "high"
           },
           "fallback": [
-            {
-              "runner": "opencode",
-              "agent": "mesh-coder-s2",
-              "model": "opencode-go/glm-5.3",
-              "variant": "high"
-            },
             {
               "runner": "opencode",
               "agent": "mesh-coder-s3",
@@ -184,12 +148,6 @@
               "agent": "mesh-coder-s2",
               "model": "google/gemini-4-hydrogen",
               "variant": "high"
-            },
-            {
-              "runner": "opencode",
-              "agent": "mesh-coder",
-              "model": "opencode-go/glm-5.3",
-              "variant": "high"
             }
           ]
         },
@@ -205,14 +163,8 @@
           "fallback": [
             {
               "runner": "opencode",
-              "agent": "mesh-coder-s4",
-              "model": "opencode-go/kimi-k3.1-pro",
-              "variant": "high"
-            },
-            {
-              "runner": "opencode",
-              "agent": "mesh-coder",
-              "model": "opencode-go/step-5",
+              "agent": "mesh-coder-s2",
+              "model": "google/gemini-4-hydrogen",
               "variant": "high"
             }
           ]
@@ -231,12 +183,6 @@
               "runner": "opencode",
               "agent": "mesh-coder-s4",
               "model": "google/gemini-4-neon",
-              "variant": "high"
-            },
-            {
-              "runner": "opencode",
-              "agent": "mesh-coder-s5",
-              "model": "opencode-go/kimi-k3.1-pro",
               "variant": "high"
             }
           ]
@@ -257,12 +203,6 @@
             "runner": "opencode",
             "agent": "mesh-ui",
             "model": "google/gemini-4-hydrogen",
-            "variant": "high"
-          },
-          {
-            "runner": "opencode",
-            "agent": "mesh-ui",
-            "model": "opencode-go/glm-5.3",
             "variant": "high"
           }
         ]
