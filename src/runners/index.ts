@@ -39,6 +39,7 @@ export interface AttemptSummary {
 
 export interface ExecuteResult {
   runId?: string;
+  chatId?: string;
   result: RunResult;
   attempts: AttemptSummary[];
   fallbackUsed: boolean;
@@ -78,11 +79,17 @@ export async function executeWithFallback(opts: {
   ledgerFilePath?: string;
   runsStore?: LiveRunsStoreOptions;
   trackLiveRun?: boolean;
+  chatId?: string;
+  harness?: "antigravity" | "claude" | "codex" | "opencode";
   worktreeBranch?: string;
   runTargetFn?: RunTargetFn;
   judgeRunnerFn?: RunTargetFn;
 }): Promise<ExecuteResult> {
   const effectiveRole = opts.role === "auto" ? "coder_routine" : opts.role;
+  const effectiveChatId = opts.chatId?.trim() || opts.runsStore?.chatId?.trim() || undefined;
+  const effectiveRunsStore: LiveRunsStoreOptions | undefined = effectiveChatId
+    ? { ...opts.runsStore, chatId: effectiveChatId }
+    : opts.runsStore;
   const runTarget = opts.runTargetFn ?? defaultRunTarget;
 
   let { roleConfig, chain } = resolveRoleChain(opts.config, effectiveRole, opts.override);
@@ -121,6 +128,7 @@ export async function executeWithFallback(opts: {
       )
       .join("; ");
     return {
+      ...(effectiveChatId ? { chatId: effectiveChatId } : {}),
       result: {
         ok: false,
         runner: chain[0]!.runner,
@@ -168,10 +176,12 @@ function summarizeTaskPrompt(prompt: string): string | undefined {
         ...(ordered[0].variant ? { variant: ordered[0].variant } : {}),
         task: taskPreview ?? opts.prompt.slice(0, 100),
         cwd: opts.cwd,
+        ...(effectiveChatId ? { chatId: effectiveChatId } : {}),
+        ...(opts.harness ? { harness: opts.harness } : {}),
         ...(judgeSummary ? { judge: judgeSummary } : {}),
         ...(opts.worktreeBranch ? { worktreeBranch: opts.worktreeBranch } : {}),
       },
-      opts.runsStore,
+      effectiveRunsStore,
     );
     liveRunId = created.id;
   }
@@ -188,7 +198,7 @@ function summarizeTaskPrompt(prompt: string): string | undefined {
           attempt: i + 1,
           fallbackUsed: true,
         },
-        opts.runsStore,
+        effectiveRunsStore,
       );
     }
     const timeoutMs = target.timeoutMs ?? opts.config.defaultTimeoutMs;
@@ -215,7 +225,7 @@ function summarizeTaskPrompt(prompt: string): string | undefined {
       ...(liveRunId
         ? {
             onOutputChunk: (chunk, stream) =>
-              appendLiveRunChunk(liveRunId!, target.runner, chunk, stream, opts.runsStore),
+              appendLiveRunChunk(liveRunId!, target.runner, chunk, stream, effectiveRunsStore),
           }
         : {}),
     });
@@ -247,7 +257,7 @@ function summarizeTaskPrompt(prompt: string): string | undefined {
             ...(result.usage ? { usage: result.usage } : {}),
             ...(opts.worktreeBranch ? { worktreeBranch: opts.worktreeBranch } : {}),
           },
-          opts.runsStore,
+          effectiveRunsStore,
         );
       }
       await appendLedger(
@@ -272,6 +282,7 @@ function summarizeTaskPrompt(prompt: string): string | undefined {
       );
       return {
         ...(liveRunId ? { runId: liveRunId } : {}),
+        ...(effectiveChatId ? { chatId: effectiveChatId } : {}),
         result,
         attempts,
         fallbackUsed,
@@ -334,12 +345,13 @@ function summarizeTaskPrompt(prompt: string): string | undefined {
         ...(finalFailure.errorKind ? { errorKind: finalFailure.errorKind } : {}),
         ...(opts.worktreeBranch ? { worktreeBranch: opts.worktreeBranch } : {}),
       },
-      opts.runsStore,
+      effectiveRunsStore,
     );
   }
 
   return {
     ...(liveRunId ? { runId: liveRunId } : {}),
+    ...(effectiveChatId ? { chatId: effectiveChatId } : {}),
     result: finalFailure,
     attempts,
     fallbackUsed: attempts.length > 1 || ready.length === 0 || blockedAuth.length > 0,

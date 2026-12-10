@@ -1,17 +1,21 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, rmSync, utimesSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve, sep } from "node:path";
 import { loadProfiles } from "../src/config.ts";
 import { exampleProfilesPath } from "../src/paths.ts";
 import { executeWithFallback } from "../src/runners/index.ts";
 import {
   appendLiveRunChunk,
+  chatRunsFilePath,
   createLiveRun,
+  findLiveRun,
   finishLiveRun,
   formatLiveChunk,
   listLiveRuns,
   readRunLog,
+  readScopedRunLog,
+  summarizeChats,
 } from "../src/runs.ts";
 
 describe("live subagent run tracking and streaming", () => {
@@ -163,5 +167,286 @@ describe("live subagent run tracking and streaming", () => {
     expect(runs[0]!.status).toBe("ok");
     expect(runs[0]!.logTail).toContain("Scanning src/presets.ts...");
     expect(runs[0]!.resultPreview).toContain("src/presets.ts:10");
+  });
+
+  it("isolates runs per chatId in separate chat files and enforces chat-scoped listing, lookup, and log access", () => {
+    const chatsDir = join(tempDir, "chats");
+    const store = { runsPath, chatsDir, logsDir };
+
+    const alpha = createLiveRun(
+      {
+        op: "research",
+        role: "research",
+        runner: "opencode",
+        task: "Alpha task",
+        cwd: tempDir,
+        chatId: "chat-alpha",
+      },
+      store,
+    );
+    appendLiveRunChunk(
+      alpha.id,
+      "opencode",
+      JSON.stringify({ type: "text", part: { text: "Alpha secret output" } }),
+      "stdout",
+      { ...store, chatId: "chat-alpha" },
+    );
+    finishLiveRun(
+      alpha.id,
+      {
+        ok: true,
+        runner: "opencode",
+        durationMs: 120,
+        fallbackUsed: false,
+        output: "Alpha done",
+      },
+      { ...store, chatId: "chat-alpha" },
+    );
+
+    const beta = createLiveRun(
+      {
+        op: "delegate",
+        role: "coder_routine",
+        runner: "codex",
+        task: "Beta task",
+        cwd: tempDir,
+        chatId: "chat-beta",
+      },
+      store,
+    );
+    appendLiveRunChunk(
+      beta.id,
+      "codex",
+      JSON.stringify({
+        type: "item.completed",
+        item: { type: "agent_message", text: "Beta confidential log" },
+      }),
+      "stdout",
+      { ...store, chatId: "chat-beta" },
+    );
+
+    const unscoped = createLiveRun(
+      {
+        op: "research",
+        role: "research",
+        runner: "opencode",
+        task: "CLI unscoped task",
+        cwd: tempDir,
+      },
+      store,
+    );
+    finishLiveRun(
+      unscoped.id,
+      {
+        ok: true,
+        runner: "opencode",
+        durationMs: 80,
+        fallbackUsed: false,
+        output: "CLI done",
+      },
+      store,
+    );
+
+    expect(existsSync(chatRunsFilePath("chat-alpha", chatsDir))).toBe(true);
+    expect(existsSync(chatRunsFilePath("chat-beta", chatsDir))).toBe(true);
+    expect(chatRunsFilePath("chat-alpha", chatsDir)).not.toBe(
+      chatRunsFilePath("chat-beta", chatsDir),
+    );
+
+    const alphaRuns = listLiveRuns({ ...store, scope: "chat", chatId: "chat-alpha" });
+    expect(alphaRuns).toHaveLength(1);
+    expect(alphaRuns[0]!.id).toBe(alpha.id);
+    expect(alphaRuns[0]!.chatId).toBe("chat-alpha");
+
+    // Fail-closed when scope is "chat" without chatId
+    expect(listLiveRuns({ ...store, scope: "chat" })).toEqual([]);
+
+    // Global and unscoped list all 3 runs sorted newest-first
+    const globalRuns = listLiveRuns({ ...store, scope: "global" });
+    const unscopedList = listLiveRuns(store);
+    expect(globalRuns).toHaveLength(3);
+    expect(unscopedList).toHaveLength(3);
+    expect(globalRuns.map((r) => r.id)).toEqual(unscopedList.map((r) => r.id));
+    for (let i = 1; i < globalRuns.length; i++) {
+      expect(Date.parse(globalRuns[i - 1]!.startedAt)).toBeGreaterThanOrEqual(
+        Date.parse(globalRuns[i]!.startedAt),
+      );
+    }
+
+    // Scoped lookup
+    expect(findLiveRun(beta.id, { ...store, scope: "chat", chatId: "chat-alpha" })).toBeNull();
+    expect(findLiveRun(alpha.id, { ...store, scope: "chat", chatId: "chat-alpha" })?.id).toBe(
+      alpha.id,
+    );
+    expect(findLiveRun(beta.id, { ...store, scope: "global" })?.id).toBe(beta.id);
+
+    // Scoped log access
+    const denied = readScopedRunLog(beta.id, { ...store, scope: "chat", chatId: "chat-alpha" });
+    expect(denied).toEqual({ allowed: false, error: expect.any(String) });
+
+    const allowedOwn = readScopedRunLog(alpha.id, {
+      ...store,
+      scope: "chat",
+      chatId: "chat-alpha",
+    });
+    expect(allowedOwn).toEqual({
+      allowed: true,
+      log: expect.stringContaining("Alpha secret output"),
+    });
+
+    const allowedGlobal = readScopedRunLog(beta.id, { ...store, scope: "global" });
+    expect(allowedGlobal).toEqual({
+      allowed: true,
+      log: expect.stringContaining("Beta confidential log"),
+    });
+
+    // Chat summaries: 3 entries, running chat first, unscoped labeled "Unassigned / CLI"
+    const summaries = summarizeChats(globalRuns);
+    expect(summaries).toHaveLength(3);
+    expect(summaries[0]!.chatId).toBe("chat-beta");
+    expect(summaries[0]!.runningCount).toBe(1);
+    const cliSummary = summaries.find((s) => s.chatId === null);
+    expect(cliSummary).toBeDefined();
+    expect(cliSummary!.label).toBe("Unassigned / CLI");
+    expect(cliSummary!.totalCount).toBe(1);
+    expect(cliSummary!.runningCount).toBe(0);
+  });
+
+  it("sanitizes traversal/special-character chatIds into safe collision-free filenames inside chatsDir", () => {
+    const chatsDir = join(tempDir, "chats");
+    const traversal = chatRunsFilePath("../../etc/passwd", chatsDir);
+    const special = chatRunsFilePath("chat/a:b?c", chatsDir);
+    const underscore = chatRunsFilePath("chat_a_b_c", chatsDir);
+
+    const resolvedChatsDir = resolve(chatsDir);
+    for (const p of [traversal, special, underscore]) {
+      const resolvedPath = resolve(p);
+      expect(resolvedPath.startsWith(resolvedChatsDir + sep)).toBe(true);
+      expect(p).not.toContain("..");
+    }
+
+    expect(special).not.toBe(underscore);
+  });
+
+  it("recovers stale running runs inside per-chat files and never prunes chats with active running runs", () => {
+    const chatsDir = join(tempDir, "chats");
+    const store = { runsPath, chatsDir, logsDir };
+
+    // Stale running run inside a per-chat file recovers to failed
+    const stale = createLiveRun(
+      {
+        op: "research",
+        role: "research",
+        runner: "opencode",
+        task: "Stale chat task",
+        cwd: tempDir,
+        chatId: "chat-stale",
+      },
+      store,
+    );
+    const recovered = listLiveRuns({
+      ...store,
+      scope: "chat",
+      chatId: "chat-stale",
+      now: Date.now() + 31 * 60_000,
+    });
+    expect(recovered).toHaveLength(1);
+    expect(recovered[0]!.id).toBe(stale.id);
+    expect(recovered[0]!.status).toBe("failed");
+
+    // 1 active running chat (with older mtime) + 45 completed chats
+    const activeChatId = "chat-active-running";
+    createLiveRun(
+      {
+        op: "delegate",
+        role: "coder_routine",
+        runner: "opencode",
+        task: "Long running task",
+        cwd: tempDir,
+        chatId: activeChatId,
+      },
+      store,
+    );
+    const activeFile = chatRunsFilePath(activeChatId, chatsDir);
+    const ancient = new Date(Date.now() - 24 * 60 * 60_000);
+    utimesSync(activeFile, ancient, ancient);
+
+    for (let i = 0; i < 45; i++) {
+      const cid = `chat-done-${i}`;
+      const run = createLiveRun(
+        {
+          op: "research",
+          role: "research",
+          runner: "opencode",
+          task: `Completed task ${i}`,
+          cwd: tempDir,
+          chatId: cid,
+        },
+        store,
+      );
+      finishLiveRun(
+        run.id,
+        {
+          ok: true,
+          runner: "opencode",
+          durationMs: 10,
+          fallbackUsed: false,
+          output: `Done ${i}`,
+        },
+        { ...store, chatId: cid },
+      );
+    }
+
+    expect(existsSync(activeFile)).toBe(true);
+    const remainingFiles = readdirSync(chatsDir).filter((f) => f.endsWith(".json"));
+    const inactiveCount = remainingFiles.filter(
+      (f) => join(chatsDir, f) !== activeFile,
+    ).length;
+    expect(inactiveCount).toBeLessThanOrEqual(40);
+  });
+
+  it("propagates chatId through executeWithFallback into per-chat storage and ExecuteResult", async () => {
+    const chatsDir = join(tempDir, "chats");
+    const store = { runsPath, chatsDir, logsDir };
+    const { config } = loadProfiles(exampleProfilesPath());
+
+    const res = await executeWithFallback({
+      op: "research",
+      role: "research",
+      prompt: "Research query:\nCheck per-chat propagation",
+      cwd: tempDir,
+      chatId: "conv-123",
+      harness: "antigravity",
+      inheritContext: false,
+      config,
+      quotaPath: join(tempDir, "quota.json"),
+      ledgerFilePath: join(tempDir, "ledger.jsonl"),
+      runsStore: store,
+      trackLiveRun: true,
+      runTargetFn: async (req) => {
+        req.onOutputChunk?.("Checking chat propagation...\n", "stdout");
+        return {
+          ok: true,
+          runner: req.target.runner,
+          model: req.target.model,
+          output: "Propagated cleanly.",
+          durationMs: 100,
+          exitCode: 0,
+          rateLimited: false,
+          errorKind: "none",
+        };
+      },
+    });
+
+    expect(res.chatId).toBe("conv-123");
+    expect(res.runId).toBeDefined();
+
+    const chatRuns = listLiveRuns({ ...store, scope: "chat", chatId: "conv-123" });
+    expect(chatRuns.map((r) => r.id)).toContain(res.runId!);
+    expect(chatRuns[0]!.chatId).toBe("conv-123");
+    expect(chatRuns[0]!.harness).toBe("antigravity");
+    expect(chatRuns[0]!.logTail).toContain("Checking chat propagation...");
+
+    expect(listLiveRuns({ ...store, scope: "chat", chatId: "conv-other" })).toEqual([]);
   });
 });

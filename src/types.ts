@@ -269,6 +269,8 @@ export interface LiveRunRecord {
   variant?: string;
   task: string;
   cwd: string;
+  chatId?: string;
+  harness?: "antigravity" | "claude" | "codex" | "opencode";
   startedAt: string;
   updatedAt: string;
   finishedAt?: string;
@@ -284,6 +286,16 @@ export interface LiveRunRecord {
   logPath?: string;
   logTail: string;
   resultPreview?: string;
+}
+
+export interface ChatSummary {
+  chatId: string | null;
+  label: string;
+  cwd?: string;
+  runningCount: number;
+  totalCount: number;
+  lastActivityAt: string;
+  latestTask?: string;
 }
 
 export interface ProviderStatus {

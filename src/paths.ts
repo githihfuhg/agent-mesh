@@ -22,6 +22,10 @@ export function activeRunsPath(): string {
   return join(meshHome(), "state", "active-runs.json");
 }
 
+export function chatRunsDir(): string {
+  return join(meshHome(), "state", "chats");
+}
+
 export function ledgerPath(): string {
   return join(meshHome(), "logs", "ledger.jsonl");
 }

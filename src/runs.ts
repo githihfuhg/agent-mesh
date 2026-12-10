@@ -1,4 +1,4 @@
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import {
   appendFileSync,
   existsSync,
@@ -9,9 +9,10 @@ import {
   statSync,
   writeFileSync,
 } from "node:fs";
-import { dirname, join } from "node:path";
-import { activeRunsPath, runLogsDir } from "./paths.ts";
+import { basename, dirname, join } from "node:path";
+import { activeRunsPath, chatRunsDir, runLogsDir } from "./paths.ts";
 import type {
+  ChatSummary,
   ErrorKind,
   JudgeSummary,
   LiveRunRecord,
@@ -19,14 +20,56 @@ import type {
   RunUsage,
 } from "./types.ts";
 
-const MAX_STORED_RUNS = 30;
+const MAX_RUNS_PER_CHAT = 30;
+const MAX_STORED_CHATS = 40;
+const MAX_STORED_LOGS = 200;
 const MAX_TAIL_CHARS = 3_500;
 const MAX_RESULT_PREVIEW_CHARS = 8_000;
 const STALE_RUNNING_MS = 30 * 60_000;
 
 export interface LiveRunsStoreOptions {
   runsPath?: string;
+  chatsDir?: string;
   logsDir?: string;
+  chatId?: string;
+}
+
+function normalizeChatId(chatId?: string): string | undefined {
+  const trimmed = chatId?.trim();
+  return trimmed ? trimmed : undefined;
+}
+
+function resolveChatsDir(opts?: LiveRunsStoreOptions): string {
+  return (
+    opts?.chatsDir ??
+    (opts?.runsPath ? join(dirname(opts.runsPath), "chats") : chatRunsDir())
+  );
+}
+
+function sanitizePrefix(chatId: string): string {
+  const cleaned = chatId
+    .replace(/[^a-zA-Z0-9_-]+/g, "_")
+    .replace(/^_+|_+$/g, "")
+    .slice(0, 24);
+  return cleaned || "chat";
+}
+
+export function chatRunsFilePath(chatId: string, chatsDir?: string): string {
+  const dir = chatsDir ?? chatRunsDir();
+  const prefix = sanitizePrefix(chatId);
+  const hash = createHash("sha256").update(chatId).digest("hex").slice(0, 12);
+  return join(dir, `${prefix}-${hash}.json`);
+}
+
+function listChatFiles(chatsDir: string): string[] {
+  if (!existsSync(chatsDir)) return [];
+  try {
+    return readdirSync(chatsDir)
+      .filter((name) => name.endsWith(".json"))
+      .map((name) => join(chatsDir, name));
+  } catch {
+    return [];
+  }
 }
 
 function readRunsRaw(path: string): LiveRunRecord[] {
@@ -42,9 +85,46 @@ function readRunsRaw(path: string): LiveRunRecord[] {
 function writeRunsRaw(path: string, runs: LiveRunRecord[]): void {
   try {
     mkdirSync(dirname(path), { recursive: true });
-    writeFileSync(path, `${JSON.stringify(runs.slice(0, MAX_STORED_RUNS), null, 2)}\n`, "utf8");
+    writeFileSync(path, `${JSON.stringify(runs.slice(0, MAX_RUNS_PER_CHAT), null, 2)}\n`, "utf8");
   } catch {
     // Non-fatal state persistence failure.
+  }
+}
+
+function pruneOldChatFiles(chatsDir: string): void {
+  try {
+    const files = listChatFiles(chatsDir);
+    if (files.length <= MAX_STORED_CHATS) return;
+    const inactive: Array<{ full: string; mtimeMs: number; latestActivityMs: number }> = [];
+    for (const full of files) {
+      const runs = readRunsRaw(full);
+      if (runs.some((r) => r.status === "running")) {
+        continue;
+      }
+      let mtimeMs = 0;
+      try {
+        const st = statSync(full);
+        if (!st.isFile()) continue;
+        mtimeMs = st.mtimeMs;
+      } catch {
+        continue;
+      }
+      let latestActivityMs = 0;
+      for (const r of runs) {
+        const ts = Date.parse(r.updatedAt || r.startedAt);
+        if (Number.isFinite(ts) && ts > latestActivityMs) {
+          latestActivityMs = ts;
+        }
+      }
+      inactive.push({ full, mtimeMs, latestActivityMs });
+    }
+    if (inactive.length <= MAX_STORED_CHATS) return;
+    inactive.sort((a, b) => b.mtimeMs - a.mtimeMs || b.latestActivityMs - a.latestActivityMs);
+    for (const old of inactive.slice(MAX_STORED_CHATS)) {
+      rmSync(old.full, { force: true });
+    }
+  } catch {
+    // Ignore chat prune errors.
   }
 }
 
@@ -64,12 +144,42 @@ function pruneOldLogs(logsDir: string): void {
         return { full, mtimeMs };
       })
       .sort((a, b) => b.mtimeMs - a.mtimeMs);
-    for (const old of files.slice(MAX_STORED_RUNS)) {
+    for (const old of files.slice(MAX_STORED_LOGS)) {
       rmSync(old.full, { force: true });
     }
   } catch {
     // Ignore log prune errors.
   }
+}
+
+function findOwningRunFile(
+  id: string,
+  opts?: LiveRunsStoreOptions,
+): { filePath: string; runs: LiveRunRecord[]; idx: number } | null {
+  const explicitChatId = normalizeChatId(opts?.chatId);
+  const chatsDir = resolveChatsDir(opts);
+  if (explicitChatId) {
+    const filePath = chatRunsFilePath(explicitChatId, chatsDir);
+    const runs = readRunsRaw(filePath);
+    const idx = runs.findIndex((r) => r.id === id);
+    return idx === -1 ? null : { filePath, runs, idx };
+  }
+
+  const legacyPath = opts?.runsPath ?? activeRunsPath();
+  const legacyRuns = readRunsRaw(legacyPath);
+  const legacyIdx = legacyRuns.findIndex((r) => r.id === id);
+  if (legacyIdx !== -1) {
+    return { filePath: legacyPath, runs: legacyRuns, idx: legacyIdx };
+  }
+
+  for (const filePath of listChatFiles(chatsDir)) {
+    const runs = readRunsRaw(filePath);
+    const idx = runs.findIndex((r) => r.id === id);
+    if (idx !== -1) {
+      return { filePath, runs, idx };
+    }
+  }
+  return null;
 }
 
 function asRecord(v: unknown): Record<string, unknown> | null {
@@ -193,12 +303,16 @@ export function createLiveRun(
     variant?: string;
     task: string;
     cwd: string;
+    chatId?: string;
+    harness?: "antigravity" | "claude" | "codex" | "opencode";
     judge?: JudgeSummary;
     worktreeBranch?: string;
   },
   opts?: LiveRunsStoreOptions,
 ): LiveRunRecord {
-  const path = opts?.runsPath ?? activeRunsPath();
+  const chatId = normalizeChatId(input.chatId) ?? normalizeChatId(opts?.chatId);
+  const chatsDir = resolveChatsDir(opts);
+  const path = chatId ? chatRunsFilePath(chatId, chatsDir) : (opts?.runsPath ?? activeRunsPath());
   const logsDir = opts?.logsDir ?? runLogsDir();
   const id = input.id ?? generateRunId();
   const nowIso = new Date().toISOString();
@@ -208,7 +322,7 @@ export function createLiveRun(
     mkdirSync(logsDir, { recursive: true });
     writeFileSync(
       logPath,
-      `[${nowIso}] start op=${input.op} role=${input.role} runner=${input.runner} model=${input.model ?? "default"}${input.variant ? `#${input.variant}` : ""}\n`,
+      `[${nowIso}] start op=${input.op} role=${input.role} runner=${input.runner} model=${input.model ?? "default"}${input.variant ? `#${input.variant}` : ""}${chatId ? ` chatId=${chatId}` : ""}\n`,
       "utf8",
     );
     pruneOldLogs(logsDir);
@@ -226,6 +340,8 @@ export function createLiveRun(
     ...(input.variant ? { variant: input.variant } : {}),
     task: input.task,
     cwd: input.cwd,
+    ...(chatId ? { chatId } : {}),
+    ...(input.harness ? { harness: input.harness } : {}),
     startedAt: nowIso,
     updatedAt: nowIso,
     attempt: 1,
@@ -239,6 +355,9 @@ export function createLiveRun(
   const runs = readRunsRaw(path).filter((r) => r.id !== id);
   runs.unshift(record);
   writeRunsRaw(path, runs);
+  if (chatId) {
+    pruneOldChatFiles(chatsDir);
+  }
   return record;
 }
 
@@ -247,17 +366,15 @@ export function updateLiveRun(
   patch: Partial<Omit<LiveRunRecord, "id">>,
   opts?: LiveRunsStoreOptions,
 ): LiveRunRecord | null {
-  const path = opts?.runsPath ?? activeRunsPath();
-  const runs = readRunsRaw(path);
-  const idx = runs.findIndex((r) => r.id === id);
-  if (idx === -1) return null;
+  const owning = findOwningRunFile(id, opts);
+  if (!owning) return null;
   const updated: LiveRunRecord = {
-    ...runs[idx]!,
+    ...owning.runs[owning.idx]!,
     ...patch,
     updatedAt: new Date().toISOString(),
   };
-  runs[idx] = updated;
-  writeRunsRaw(path, runs);
+  owning.runs[owning.idx] = updated;
+  writeRunsRaw(owning.filePath, owning.runs);
   return updated;
 }
 
@@ -271,7 +388,6 @@ export function appendLiveRunChunk(
   const formatted = formatLiveChunk(runner, rawChunk, stream);
   if (!formatted) return;
 
-  const path = opts?.runsPath ?? activeRunsPath();
   const logsDir = opts?.logsDir ?? runLogsDir();
   const logPath = join(logsDir, `${id}.log`);
   try {
@@ -281,16 +397,15 @@ export function appendLiveRunChunk(
     // Ignore log append error.
   }
 
-  const runs = readRunsRaw(path);
-  const idx = runs.findIndex((r) => r.id === id);
-  if (idx === -1) return;
-  const current = runs[idx]!;
-  runs[idx] = {
+  const owning = findOwningRunFile(id, opts);
+  if (!owning) return;
+  const current = owning.runs[owning.idx]!;
+  owning.runs[owning.idx] = {
     ...current,
     logTail: appendTail(current.logTail ?? "", formatted),
     updatedAt: new Date().toISOString(),
   };
-  writeRunsRaw(path, runs);
+  writeRunsRaw(owning.filePath, owning.runs);
 }
 
 export function finishLiveRun(
@@ -311,7 +426,6 @@ export function finishLiveRun(
   },
   opts?: LiveRunsStoreOptions,
 ): LiveRunRecord | null {
-  const path = opts?.runsPath ?? activeRunsPath();
   const logsDir = opts?.logsDir ?? runLogsDir();
   const nowIso = new Date().toISOString();
   const logPath = join(logsDir, `${id}.log`);
@@ -332,7 +446,7 @@ export function finishLiveRun(
       ? `${outcome.output.slice(0, MAX_RESULT_PREVIEW_CHARS)}\n… [truncated]`
       : outcome.output;
 
-  return updateLiveRun(
+  const updated = updateLiveRun(
     id,
     {
       status: outcome.ok ? "ok" : "failed",
@@ -351,11 +465,13 @@ export function finishLiveRun(
     },
     opts,
   );
+  if (updated?.chatId || normalizeChatId(opts?.chatId)) {
+    pruneOldChatFiles(resolveChatsDir(opts));
+  }
+  return updated;
 }
 
-export function listLiveRuns(opts?: LiveRunsStoreOptions & { now?: number }): LiveRunRecord[] {
-  const path = opts?.runsPath ?? activeRunsPath();
-  const now = opts?.now ?? Date.now();
+function loadAndNormalizeRunsFile(path: string, now: number): LiveRunRecord[] {
   const runs = readRunsRaw(path);
   let mutated = false;
   const normalized = runs.map((run) => {
@@ -380,15 +496,142 @@ export function listLiveRuns(opts?: LiveRunsStoreOptions & { now?: number }): Li
   return normalized;
 }
 
+function sortRunsNewestFirst(runs: LiveRunRecord[]): LiveRunRecord[] {
+  return runs.sort((a, b) => {
+    const aMs = Date.parse(a.startedAt) || 0;
+    const bMs = Date.parse(b.startedAt) || 0;
+    return bMs - aMs;
+  });
+}
+
+export function listLiveRuns(
+  opts?: LiveRunsStoreOptions & { now?: number; scope?: "chat" | "global" },
+): LiveRunRecord[] {
+  const now = opts?.now ?? Date.now();
+  const scope = opts?.scope;
+  const chatId = normalizeChatId(opts?.chatId);
+  const chatsDir = resolveChatsDir(opts);
+
+  if (scope === "chat") {
+    if (!chatId) return [];
+    const path = chatRunsFilePath(chatId, chatsDir);
+    const runs = loadAndNormalizeRunsFile(path, now).filter((r) => r.chatId === chatId);
+    return sortRunsNewestFirst(runs);
+  }
+
+  if (scope !== "global" && chatId) {
+    const path = chatRunsFilePath(chatId, chatsDir);
+    const runs = loadAndNormalizeRunsFile(path, now).filter((r) => r.chatId === chatId);
+    return sortRunsNewestFirst(runs);
+  }
+
+  const legacyPath = opts?.runsPath ?? activeRunsPath();
+  const seen = new Set<string>();
+  const merged: LiveRunRecord[] = [];
+  for (const filePath of [...listChatFiles(chatsDir), legacyPath]) {
+    for (const run of loadAndNormalizeRunsFile(filePath, now)) {
+      if (seen.has(run.id)) continue;
+      seen.add(run.id);
+      merged.push(run);
+    }
+  }
+  return sortRunsNewestFirst(merged);
+}
+
+export function findLiveRun(
+  id: string,
+  opts?: LiveRunsStoreOptions & { scope?: "chat" | "global" },
+): LiveRunRecord | null {
+  return listLiveRuns(opts).find((r) => r.id === id) ?? null;
+}
+
 export function readRunLog(id: string, opts?: LiveRunsStoreOptions): string | null {
   const logsDir = opts?.logsDir ?? runLogsDir();
-  const safeId = id.replace(/[^a-zA-Z0-9_-]/g, "");
-  if (!safeId) return null;
-  const full = join(logsDir, `${safeId}.log`);
+  if (!id || /[^a-zA-Z0-9_-]/.test(id)) return null;
+  const full = join(logsDir, `${id}.log`);
   if (!existsSync(full)) return null;
   try {
     return readFileSync(full, "utf8");
   } catch {
     return null;
   }
+}
+
+export function readScopedRunLog(
+  id: string,
+  opts: LiveRunsStoreOptions & { scope: "chat" | "global" },
+): { allowed: true; log: string | null } | { allowed: false; error: string } {
+  if (opts.scope === "chat") {
+    const chatId = normalizeChatId(opts.chatId);
+    if (!chatId) {
+      return { allowed: false, error: "Chat scope requires a chatId." };
+    }
+    const run = findLiveRun(id, { ...opts, scope: "chat", chatId });
+    if (!run || run.chatId !== chatId) {
+      return { allowed: false, error: "Run not found in this chat." };
+    }
+    return { allowed: true, log: readRunLog(id, opts) };
+  }
+  return { allowed: true, log: readRunLog(id, opts) };
+}
+
+function formatChatLabel(chatId: string | null, cwd?: string): string {
+  if (!chatId) return "Unassigned / CLI";
+  const shortId = chatId.length > 12 ? chatId.slice(0, 8) : chatId;
+  const dirName = cwd ? basename(cwd) : "";
+  return dirName ? `${dirName} · ${shortId}` : shortId;
+}
+
+export function summarizeChats(runs: LiveRunRecord[]): ChatSummary[] {
+  const groups = new Map<string | null, LiveRunRecord[]>();
+  for (const run of runs) {
+    const key = normalizeChatId(run.chatId) ?? null;
+    const bucket = groups.get(key);
+    if (bucket) {
+      bucket.push(run);
+    } else {
+      groups.set(key, [run]);
+    }
+  }
+
+  const summaries: ChatSummary[] = [];
+  for (const [chatId, groupRuns] of groups) {
+    let runningCount = 0;
+    let lastActivityAt = groupRuns[0]!.updatedAt || groupRuns[0]!.startedAt;
+    let lastActivityMs = Date.parse(lastActivityAt) || 0;
+    let latestStartedRun = groupRuns[0]!;
+    let latestStartedMs = Date.parse(latestStartedRun.startedAt) || 0;
+
+    for (const run of groupRuns) {
+      if (run.status === "running") runningCount++;
+      const actIso = run.updatedAt || run.startedAt;
+      const actMs = Date.parse(actIso) || 0;
+      if (actMs > lastActivityMs) {
+        lastActivityMs = actMs;
+        lastActivityAt = actIso;
+      }
+      const startMs = Date.parse(run.startedAt) || 0;
+      if (startMs > latestStartedMs) {
+        latestStartedMs = startMs;
+        latestStartedRun = run;
+      }
+    }
+
+    summaries.push({
+      chatId,
+      label: formatChatLabel(chatId, latestStartedRun.cwd),
+      ...(latestStartedRun.cwd ? { cwd: latestStartedRun.cwd } : {}),
+      runningCount,
+      totalCount: groupRuns.length,
+      lastActivityAt,
+      ...(latestStartedRun.task ? { latestTask: latestStartedRun.task } : {}),
+    });
+  }
+
+  return summaries.sort((a, b) => {
+    const aRunning = a.runningCount > 0 ? 1 : 0;
+    const bRunning = b.runningCount > 0 ? 1 : 0;
+    if (aRunning !== bRunning) return bRunning - aRunning;
+    return (Date.parse(b.lastActivityAt) || 0) - (Date.parse(a.lastActivityAt) || 0);
+  });
 }
