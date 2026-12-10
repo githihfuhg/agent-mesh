@@ -680,7 +680,12 @@ describe("LLM-judge hooks across 4 harnesses (antigravity, codex, claude, openco
     const cleanEnv = { AGENT_MESH_SUBAGENT: undefined, AGENT_MESH_DISABLE_HOOKS: undefined };
 
     for (const harness of ["claude", "codex"] as const) {
-      // Missing chatId -> updatedInput with session_id
+      const expectedRewriteBase =
+        harness === "claude"
+          ? { hookEventName: "PreToolUse" }
+          : { hookEventName: "PreToolUse", permissionDecision: "allow" };
+
+      // Missing chatId -> updatedInput with session_id (Claude omits permissionDecision: "allow", Codex keeps it)
       const injected = evaluatePreToolUseHook(
         harness,
         {
@@ -693,9 +698,48 @@ describe("LLM-judge hooks across 4 harnesses (antigravity, codex, claude, openco
       );
       expect(injected).toEqual({
         hookSpecificOutput: {
-          hookEventName: "PreToolUse",
-          permissionDecision: "allow",
+          ...expectedRewriteBase,
           updatedInput: { cwd: "/repo", task: "x", chatId: "sess-42" },
+        },
+      });
+      if (harness === "claude") {
+        expect(
+          "permissionDecision" in (injected.hookSpecificOutput as Record<string, unknown>),
+        ).toBe(false);
+      }
+
+      // Underscore and plugin-prefixed agent-mesh server namespaces also match
+      const pluginPrefixed = evaluatePreToolUseHook(
+        harness,
+        {
+          session_id: "sess-42",
+          hook_event_name: "PreToolUse",
+          tool_name: "mcp__plugin_agent-mesh_agent-mesh__mesh_delegate",
+          tool_input: { cwd: "/repo", task: "plugin-task" },
+        },
+        { env: cleanEnv },
+      );
+      expect(pluginPrefixed).toEqual({
+        hookSpecificOutput: {
+          ...expectedRewriteBase,
+          updatedInput: { cwd: "/repo", task: "plugin-task", chatId: "sess-42" },
+        },
+      });
+
+      const underscoreServer = evaluatePreToolUseHook(
+        harness,
+        {
+          session_id: "sess-42",
+          hook_event_name: "PreToolUse",
+          tool_name: "mcp__agent_mesh__mesh_monitor",
+          tool_input: {},
+        },
+        { env: cleanEnv },
+      );
+      expect(underscoreServer).toEqual({
+        hookSpecificOutput: {
+          ...expectedRewriteBase,
+          updatedInput: { chatId: "sess-42" },
         },
       });
 
@@ -712,8 +756,7 @@ describe("LLM-judge hooks across 4 harnesses (antigravity, codex, claude, openco
       );
       expect(clamped).toEqual({
         hookSpecificOutput: {
-          hookEventName: "PreToolUse",
-          permissionDecision: "allow",
+          ...expectedRewriteBase,
           updatedInput: { cwd: "/repo", query: "y", chatId: "sess-42" },
         },
       });
@@ -731,7 +774,7 @@ describe("LLM-judge hooks across 4 harnesses (antigravity, codex, claude, openco
       );
       expect(matching).toEqual({});
 
-      // Blocked app/global tools -> deny
+      // Blocked app/global tools -> deny on both Claude and Codex
       for (const blockedTool of [
         "mcp__agent-mesh__mesh_app_run_log",
         "mcp__agent-mesh__mesh_global_monitor",
@@ -754,6 +797,27 @@ describe("LLM-judge hooks across 4 harnesses (antigravity, codex, claude, openco
             permissionDecisionReason: expect.stringContaining("per-chat isolation"),
           },
         });
+      }
+
+      // Unrelated MCP server tools with colliding names pass through untouched ({})
+      for (const foreignTool of [
+        "mcp__other-server__mesh_research",
+        "mcp__other-server__mesh_delegate",
+        "mcp__other-server__mesh_global_monitor",
+        "mcp__other-server__mesh_app_snapshot",
+      ]) {
+        expect(
+          evaluatePreToolUseHook(
+            harness,
+            {
+              session_id: "sess-42",
+              hook_event_name: "PreToolUse",
+              tool_name: foreignTool,
+              tool_input: { query: "foreign" },
+            },
+            { env: cleanEnv },
+          ),
+        ).toEqual({});
       }
 
       // Non-scoped mesh tools or unrelated tools pass through cleanly

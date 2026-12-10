@@ -89,6 +89,7 @@ export interface MonitorUiState {
   scopeLocked: boolean;
   scopeGeneration: number;
   chatId: string | null;
+  hasVerifiedChatBinding: boolean;
   selectedChatFilter: string | null;
   hasUserSelectedChatFilter: boolean;
   chats: ChatSummary[];
@@ -121,6 +122,7 @@ export function createInitialUiState(
     scopeLocked: false,
     scopeGeneration: 0,
     chatId: null,
+    hasVerifiedChatBinding: false,
     selectedChatFilter: null,
     hasUserSelectedChatFilter: false,
     chats: [],
@@ -298,6 +300,7 @@ export function applySnapshot(state: MonitorUiState, snap: Partial<SnapshotPaylo
     state.scope = "global";
     state.scopeLocked = true;
     state.chatId = null;
+    state.hasVerifiedChatBinding = false;
     state.needsChatId = false;
     state.bindingChat = false;
     if (Array.isArray(snap.chats)) {
@@ -317,6 +320,7 @@ export function applySnapshot(state: MonitorUiState, snap: Partial<SnapshotPaylo
       state.bindingChat = false;
     } else if (snap.chatId === null || snap.needsChatId) {
       state.chatId = null;
+      state.hasVerifiedChatBinding = false;
       state.needsChatId = Boolean(snap.needsChatId);
     } else if (!state.chatId) {
       state.needsChatId = Boolean(snap.needsChatId);
@@ -374,6 +378,15 @@ export function applyToolInput(
   let changed = false;
 
   const incomingChatId = normalizeChatId(rec.chatId);
+  if (
+    state.hasVerifiedChatBinding &&
+    state.scope === "chat" &&
+    incomingChatId &&
+    incomingChatId !== state.chatId
+  ) {
+    return { changed: false, shouldFetch: false };
+  }
+
   if (incomingChatId) {
     if (
       state.scope !== "chat" ||
@@ -443,6 +456,11 @@ export function applyToolResult(
       return { appliedSnapshot: false, shouldFetch: false };
     }
     applySnapshot(state, snap);
+    if (state.scope === "chat" && normalizeChatId(state.chatId) && !state.needsChatId) {
+      state.hasVerifiedChatBinding = true;
+    } else {
+      state.hasVerifiedChatBinding = false;
+    }
     return { appliedSnapshot: true, shouldFetch: false };
   }
 
@@ -458,6 +476,7 @@ export function applyToolResult(
     state.scope = "chat";
     state.scopeLocked = true;
     state.chatId = incomingChatId;
+    state.hasVerifiedChatBinding = true;
     state.needsChatId = false;
     state.bindingChat = false;
     state.selectedChatFilter = null;

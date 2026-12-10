@@ -27,6 +27,78 @@ const MAX_STORED_LOGS = 200;
 const MAX_TAIL_CHARS = 3_500;
 const MAX_RESULT_PREVIEW_CHARS = 8_000;
 const STALE_RUNNING_MS = 30 * 60_000;
+const FILE_LOCK_TIMEOUT_MS = 500;
+const FILE_LOCK_STALE_MS = 10_000;
+const FILE_LOCK_RETRY_MS = 5;
+
+const LOCK_WAIT_BUFFER =
+  typeof SharedArrayBuffer !== "undefined" ? new Int32Array(new SharedArrayBuffer(4)) : null;
+
+function sleepSync(ms: number): void {
+  if (LOCK_WAIT_BUFFER) {
+    try {
+      Atomics.wait(LOCK_WAIT_BUFFER, 0, 0, ms);
+      return;
+    } catch {
+      // Fallback to short busy-wait if Atomics.wait is disallowed on this thread.
+    }
+  }
+  const until = Date.now() + ms;
+  while (Date.now() < until) {
+    // Short busy-wait.
+  }
+}
+
+function withFileLock<T>(targetPath: string, fn: () => T): T {
+  const lockPath = `${targetPath}.lock`;
+  const deadline = Date.now() + FILE_LOCK_TIMEOUT_MS;
+  let acquired = false;
+
+  try {
+    mkdirSync(dirname(lockPath), { recursive: true });
+  } catch {
+    // Ignore parent directory creation errors; mkdirSync(lockPath) handles failure.
+  }
+
+  while (true) {
+    try {
+      mkdirSync(lockPath);
+      acquired = true;
+      break;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | null)?.code;
+      if (code !== "EEXIST") {
+        break;
+      }
+      try {
+        const st = statSync(lockPath);
+        if (Date.now() - st.mtimeMs > FILE_LOCK_STALE_MS) {
+          rmSync(lockPath, { recursive: true, force: true });
+          continue;
+        }
+      } catch {
+        // Lock disappeared between mkdirSync and statSync; retry immediately.
+        continue;
+      }
+      if (Date.now() >= deadline) {
+        break;
+      }
+      sleepSync(FILE_LOCK_RETRY_MS);
+    }
+  }
+
+  try {
+    return fn();
+  } finally {
+    if (acquired) {
+      try {
+        rmSync(lockPath, { recursive: true, force: true });
+      } catch {
+        // Ignore lock cleanup failure.
+      }
+    }
+  }
+}
 
 export interface LiveRunsStoreOptions {
   runsPath?: string;
@@ -150,19 +222,40 @@ function pruneOldChatFiles(chatsDir: string): void {
     if (inactive.length <= MAX_STORED_CHATS) return;
     inactive.sort((a, b) => b.mtimeMs - a.mtimeMs || b.latestActivityMs - a.latestActivityMs);
     for (const old of inactive.slice(MAX_STORED_CHATS)) {
-      rmSync(old.full, { force: true });
+      withFileLock(old.full, () => {
+        const fresh = readRunsStrict(old.full);
+        if (fresh === null || fresh.some((r) => r.status === "running")) {
+          return;
+        }
+        rmSync(old.full, { force: true });
+      });
     }
   } catch {
     // Ignore chat prune errors.
   }
 }
 
-function pruneOldLogs(logsDir: string): void {
+function collectActiveRunIds(chatsDir: string, legacyPath: string): Set<string> {
+  const activeIds = new Set<string>();
+  for (const filePath of [...listChatFiles(chatsDir), legacyPath]) {
+    const runs = readRunsStrict(filePath);
+    if (!runs) continue;
+    for (const run of runs) {
+      if (run.status === "running" && run.id) {
+        activeIds.add(run.id);
+      }
+    }
+  }
+  return activeIds;
+}
+
+function pruneOldLogs(logsDir: string, activeIds: ReadonlySet<string>): void {
   try {
     if (!existsSync(logsDir)) return;
-    const files = readdirSync(logsDir)
+    const entries = readdirSync(logsDir)
       .filter((name) => name.endsWith(".log"))
       .map((name) => {
+        const id = name.slice(0, -4);
         const full = join(logsDir, name);
         let mtimeMs = 0;
         try {
@@ -170,10 +263,14 @@ function pruneOldLogs(logsDir: string): void {
         } catch {
           mtimeMs = 0;
         }
-        return { full, mtimeMs };
-      })
+        return { id, full, mtimeMs, active: activeIds.has(id) };
+      });
+    const activeCount = entries.reduce((acc, e) => acc + (e.active ? 1 : 0), 0);
+    const inactiveBudget = Math.max(0, MAX_STORED_LOGS - activeCount);
+    const inactive = entries
+      .filter((e) => !e.active)
       .sort((a, b) => b.mtimeMs - a.mtimeMs);
-    for (const old of files.slice(MAX_STORED_LOGS)) {
+    for (const old of inactive.slice(inactiveBudget)) {
       rmSync(old.full, { force: true });
     }
   } catch {
@@ -181,31 +278,22 @@ function pruneOldLogs(logsDir: string): void {
   }
 }
 
-function findOwningRunFile(
-  id: string,
-  opts?: LiveRunsStoreOptions,
-): { filePath: string; runs: LiveRunRecord[]; idx: number } | null {
+function findOwningRunFilePath(id: string, opts?: LiveRunsStoreOptions): string | null {
   const explicitChatId = normalizeChatId(opts?.chatId);
   const chatsDir = resolveChatsDir(opts);
   if (explicitChatId) {
     const filePath = chatRunsFilePath(explicitChatId, chatsDir);
-    const runs = readRunsRaw(filePath);
-    const idx = runs.findIndex((r) => r.id === id);
-    return idx === -1 ? null : { filePath, runs, idx };
+    return existsSync(filePath) ? filePath : null;
   }
 
   const legacyPath = opts?.runsPath ?? activeRunsPath();
-  const legacyRuns = readRunsRaw(legacyPath);
-  const legacyIdx = legacyRuns.findIndex((r) => r.id === id);
-  if (legacyIdx !== -1) {
-    return { filePath: legacyPath, runs: legacyRuns, idx: legacyIdx };
+  if (readRunsRaw(legacyPath).some((r) => r.id === id)) {
+    return legacyPath;
   }
 
   for (const filePath of listChatFiles(chatsDir)) {
-    const runs = readRunsRaw(filePath);
-    const idx = runs.findIndex((r) => r.id === id);
-    if (idx !== -1) {
-      return { filePath, runs, idx };
+    if (readRunsRaw(filePath).some((r) => r.id === id)) {
+      return filePath;
     }
   }
   return null;
@@ -341,7 +429,8 @@ export function createLiveRun(
 ): LiveRunRecord {
   const chatId = normalizeChatId(input.chatId) ?? normalizeChatId(opts?.chatId);
   const chatsDir = resolveChatsDir(opts);
-  const path = chatId ? chatRunsFilePath(chatId, chatsDir) : (opts?.runsPath ?? activeRunsPath());
+  const legacyPath = opts?.runsPath ?? activeRunsPath();
+  const path = chatId ? chatRunsFilePath(chatId, chatsDir) : legacyPath;
   const logsDir = opts?.logsDir ?? runLogsDir();
   const id = input.id ?? generateRunId();
   const nowIso = new Date().toISOString();
@@ -354,7 +443,6 @@ export function createLiveRun(
       `[${nowIso}] start op=${input.op} role=${input.role} runner=${input.runner} model=${input.model ?? "default"}${input.variant ? `#${input.variant}` : ""}${chatId ? ` chatId=${chatId}` : ""}\n`,
       "utf8",
     );
-    pruneOldLogs(logsDir);
   } catch {
     // Non-fatal log initialization error.
   }
@@ -381,9 +469,16 @@ export function createLiveRun(
     logTail: "",
   };
 
-  const runs = readRunsRaw(path).filter((r) => r.id !== id);
-  runs.unshift(record);
-  writeRunsRaw(path, runs);
+  withFileLock(path, () => {
+    const runs = readRunsRaw(path).filter((r) => r.id !== id);
+    runs.unshift(record);
+    writeRunsRaw(path, runs);
+  });
+
+  const activeIds = collectActiveRunIds(chatsDir, legacyPath);
+  activeIds.add(id);
+  pruneOldLogs(logsDir, activeIds);
+
   if (chatId) {
     pruneOldChatFiles(chatsDir);
   }
@@ -395,16 +490,21 @@ export function updateLiveRun(
   patch: Partial<Omit<LiveRunRecord, "id">>,
   opts?: LiveRunsStoreOptions,
 ): LiveRunRecord | null {
-  const owning = findOwningRunFile(id, opts);
-  if (!owning) return null;
-  const updated: LiveRunRecord = {
-    ...owning.runs[owning.idx]!,
-    ...patch,
-    updatedAt: new Date().toISOString(),
-  };
-  owning.runs[owning.idx] = updated;
-  writeRunsRaw(owning.filePath, owning.runs);
-  return updated;
+  const filePath = findOwningRunFilePath(id, opts);
+  if (!filePath) return null;
+  return withFileLock(filePath, () => {
+    const runs = readRunsRaw(filePath);
+    const idx = runs.findIndex((r) => r.id === id);
+    if (idx === -1) return null;
+    const updated: LiveRunRecord = {
+      ...runs[idx]!,
+      ...patch,
+      updatedAt: new Date().toISOString(),
+    };
+    runs[idx] = updated;
+    writeRunsRaw(filePath, runs);
+    return updated;
+  });
 }
 
 export function appendLiveRunChunk(
@@ -426,15 +526,20 @@ export function appendLiveRunChunk(
     // Ignore log append error.
   }
 
-  const owning = findOwningRunFile(id, opts);
-  if (!owning) return;
-  const current = owning.runs[owning.idx]!;
-  owning.runs[owning.idx] = {
-    ...current,
-    logTail: appendTail(current.logTail ?? "", formatted),
-    updatedAt: new Date().toISOString(),
-  };
-  writeRunsRaw(owning.filePath, owning.runs);
+  const filePath = findOwningRunFilePath(id, opts);
+  if (!filePath) return;
+  withFileLock(filePath, () => {
+    const runs = readRunsRaw(filePath);
+    const idx = runs.findIndex((r) => r.id === id);
+    if (idx === -1) return;
+    const current = runs[idx]!;
+    runs[idx] = {
+      ...current,
+      logTail: appendTail(current.logTail ?? "", formatted),
+      updatedAt: new Date().toISOString(),
+    };
+    writeRunsRaw(filePath, runs);
+  });
 }
 
 export function finishLiveRun(
@@ -500,13 +605,22 @@ export function finishLiveRun(
   return updated;
 }
 
+function isRunStale(run: LiveRunRecord, now: number): boolean {
+  if (run.status !== "running") return false;
+  const updatedMs = Date.parse(run.updatedAt || run.startedAt);
+  return Number.isFinite(updatedMs) && now - updatedMs > STALE_RUNNING_MS;
+}
+
 function loadAndNormalizeRunsFile(path: string, now: number): LiveRunRecord[] {
-  const runs = readRunsRaw(path);
-  let mutated = false;
-  const normalized = runs.map((run) => {
-    if (run.status === "running") {
-      const updatedMs = Date.parse(run.updatedAt || run.startedAt);
-      if (Number.isFinite(updatedMs) && now - updatedMs > STALE_RUNNING_MS) {
+  const initial = readRunsRaw(path);
+  if (!initial.some((run) => isRunStale(run, now))) {
+    return initial;
+  }
+  return withFileLock(path, () => {
+    const fresh = readRunsRaw(path);
+    let mutated = false;
+    const normalized = fresh.map((run) => {
+      if (isRunStale(run, now)) {
         mutated = true;
         return {
           ...run,
@@ -516,13 +630,13 @@ function loadAndNormalizeRunsFile(path: string, now: number): LiveRunRecord[] {
           errorKind: "execution_error" as const,
         };
       }
+      return run;
+    });
+    if (mutated) {
+      writeRunsRaw(path, normalized);
     }
-    return run;
+    return normalized;
   });
-  if (mutated) {
-    writeRunsRaw(path, normalized);
-  }
-  return normalized;
 }
 
 function sortRunsNewestFirst(runs: LiveRunRecord[]): LiveRunRecord[] {

@@ -59,6 +59,15 @@ function formatElapsed(startedAt: string): string {
   return formatDuration(Math.max(0, Date.now() - startMs));
 }
 
+function updateElapsedTimers(): void {
+  document.querySelectorAll<HTMLElement>("[data-elapsed-start]").forEach((el) => {
+    const startedAt = el.dataset.elapsedStart;
+    if (startedAt) {
+      el.textContent = formatElapsed(startedAt);
+    }
+  });
+}
+
 function formatTokens(usage?: RunUsage): string {
   if (!usage) return "";
   const total =
@@ -439,7 +448,9 @@ function render() {
                   ${scoreBadge}
                   <span class="model-chip">${esc(shortModel(run))}</span>
                   <span class="spacer"></span>
-                  <span class="mono-meta">${esc(timeText)}</span>
+                  <span class="mono-meta"${
+                    run.status === "running" ? ` data-elapsed-start="${esc(run.startedAt)}"` : ""
+                  }>${esc(timeText)}</span>
                 </div>
                 <div class="run-row-task">${esc(run.task)}</div>
                 ${
@@ -508,10 +519,14 @@ function render() {
               <span class="status status-${statusClass(selected.status)}">${statusLabel(selected.status)}</span>
               ${detailChatBadge}
               <span>${esc(selected.runner)} / ${esc(shortModel(selected))}</span>
-              <span>${
+              <span${
                 selected.status === "running"
-                  ? formatElapsed(selected.startedAt)
-                  : formatDuration(selected.durationMs)
+                  ? ` data-elapsed-start="${esc(selected.startedAt)}"`
+                  : ""
+              }>${
+                selected.status === "running"
+                  ? esc(formatElapsed(selected.startedAt))
+                  : esc(formatDuration(selected.durationMs))
               }</span>
               ${formatTokens(selected.usage) ? `<span>${esc(formatTokens(selected.usage))}</span>` : ""}
               ${selected.worktreeBranch ? `<span>${esc(selected.worktreeBranch)}</span>` : ""}
@@ -725,10 +740,10 @@ async function init() {
     }
   }
 
-  // Live 1s elapsed timer while any run is active.
+  // Live 1s elapsed timer while any run is active (in-place update preserves select focus).
   state.tickTimer = window.setInterval(() => {
     if (state.runs.some((r) => r.status === "running")) {
-      render();
+      updateElapsedTimers();
     }
   }, 1000);
 

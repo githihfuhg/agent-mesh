@@ -23,7 +23,8 @@ import { listVendoredSuperpowers, superpowersDir } from "./superpowers.ts";
 const MANAGED_MARKER = ".agent-mesh-managed.json";
 const ANTIGRAVITY_PRE_TOOL_MATCHER =
   "call_mcp_tool|.*mesh_(research|delegate|monitor|global_monitor|app_.*)";
-const MCP_PRE_TOOL_MATCHER = ".*mesh_(research|delegate|monitor|global_monitor|app_.*)";
+const MCP_PRE_TOOL_MATCHER =
+  "(?:mcp__.*agent[-_]mesh.*__|^)mesh_(research|delegate|monitor|global_monitor|app_.*)";
 
 export interface InitConfigResult {
   path: string;
@@ -408,6 +409,7 @@ export function installAdapters(
     homeDir?: string;
     sourceRoot?: string;
     binPath?: string;
+    bunPath?: string;
   },
 ): InstallAdaptersResult {
   const installAll = !opts?.antigravity && !opts?.opencode && !opts?.codex && !opts?.claude;
@@ -465,7 +467,21 @@ export function installAdapters(
       mkdirSync(join(targetPluginDir, "skills"), { recursive: true });
 
       copyFileSync(join(adapterSrcDir, "plugin.json"), join(targetPluginDir, "plugin.json"));
-      copyFileSync(join(adapterSrcDir, "mcp_config.json"), join(targetPluginDir, "mcp_config.json"));
+      const bunBin = opts?.bunPath ?? Bun.which("bun") ?? "/opt/homebrew/bin/bun";
+      const mcpServerEntry = join(resolve(root), "src", "mcp", "server.ts");
+      const mcpConfig = {
+        mcpServers: {
+          "agent-mesh": {
+            command: bunBin,
+            args: [mcpServerEntry],
+          },
+        },
+      };
+      writeFileSync(
+        join(targetPluginDir, "mcp_config.json"),
+        `${JSON.stringify(mcpConfig, null, 2)}\n`,
+        "utf8",
+      );
       copyFileSync(
         join(adapterSrcDir, "rules", "AGENTS.md"),
         join(targetPluginDir, "rules", "AGENTS.md"),
@@ -541,6 +557,7 @@ export function installAdapters(
     const synced = syncOpenCodeNativeSetup(activeConfig, {
       homeDir: home,
       sourceRoot: root,
+      bunPath: opts?.bunPath,
       mergeConfig: true,
       force,
     });
@@ -645,6 +662,7 @@ export function runSetup(
     homeDir: opts?.homeDir,
     sourceRoot: opts?.sourceRoot,
     binPath: bin.path,
+    bunPath: opts?.bunPath,
   });
   return { config, adapters, bin };
 }

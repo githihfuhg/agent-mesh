@@ -102,9 +102,13 @@ export function extractChatIdFromPayload(
 }
 
 const SCOPED_MESH_TOOLS = new Set(["mesh_research", "mesh_delegate", "mesh_monitor"]);
-const MESH_TOOL_NAME_RE =
-  /(?:^|[:_/.-])(mesh_(?:research|delegate|monitor|global_monitor|app_[a-zA-Z0-9_-]*))$/;
-const AGENT_MESH_SERVER_RE = /(?:^|[_:/.-])agent-mesh(?:$|[_:/.-])/i;
+const BARE_MESH_TOOL_RE =
+  /^(mesh_(?:research|delegate|monitor|global_monitor|app_[a-zA-Z0-9_-]+))$/;
+const PREFIXED_MCP_TOOL_RE =
+  /^mcp__(.+)__(mesh_(?:research|delegate|monitor|global_monitor|app_[a-zA-Z0-9_-]+))$/;
+const PREFIXED_SERVER_TOOL_RE =
+  /^(.+?)(?:__|:|_)(mesh_(?:research|delegate|monitor|global_monitor|app_[a-zA-Z0-9_-]+))$/;
+const AGENT_MESH_SERVER_RE = /(?:^|[_:/.-])agent[-_]mesh(?:$|[_:/.-])/i;
 const BLOCKED_PRE_TOOL_REASON =
   "Direct model access to agent-mesh global/app tools is blocked to enforce per-chat isolation.";
 
@@ -112,18 +116,32 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
 
-function classifyMeshTool(rawName: unknown): "scoped" | "blocked" | null {
-  if (typeof rawName !== "string") return null;
-  const trimmed = rawName.trim();
-  if (!trimmed) return null;
-  const match = trimmed.match(MESH_TOOL_NAME_RE);
-  if (!match) return null;
-  return SCOPED_MESH_TOOLS.has(match[1]!) ? "scoped" : "blocked";
-}
-
 function isAgentMeshServer(serverName: unknown): boolean {
   if (typeof serverName !== "string") return false;
   return AGENT_MESH_SERVER_RE.test(serverName.trim());
+}
+
+export function extractTargetToolName(rawName: unknown): string | null {
+  if (typeof rawName !== "string") return null;
+  const trimmed = rawName.trim();
+  if (!trimmed) return null;
+  const bare = trimmed.match(BARE_MESH_TOOL_RE);
+  if (bare) return bare[1]!;
+  const mcpPrefixed = trimmed.match(PREFIXED_MCP_TOOL_RE);
+  if (mcpPrefixed) {
+    return isAgentMeshServer(mcpPrefixed[1]) ? mcpPrefixed[2]! : null;
+  }
+  const serverPrefixed = trimmed.match(PREFIXED_SERVER_TOOL_RE);
+  if (serverPrefixed) {
+    return isAgentMeshServer(serverPrefixed[1]) ? serverPrefixed[2]! : null;
+  }
+  return null;
+}
+
+function classifyMeshTool(rawName: unknown): "scoped" | "blocked" | null {
+  const target = extractTargetToolName(rawName);
+  if (!target) return null;
+  return SCOPED_MESH_TOOLS.has(target) ? "scoped" : "blocked";
 }
 
 function parseArgumentsObject(
@@ -250,6 +268,14 @@ export function evaluatePreToolUseHook(
     }
     if (parsedInput.value.chatId === chatId) {
       return {};
+    }
+    if (harness === "claude") {
+      return {
+        hookSpecificOutput: {
+          hookEventName: "PreToolUse",
+          updatedInput: { ...parsedInput.value, chatId },
+        },
+      };
     }
     return {
       hookSpecificOutput: {

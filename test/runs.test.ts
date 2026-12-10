@@ -362,6 +362,17 @@ describe("live subagent run tracking and streaming", () => {
     expect(recovered[0]!.id).toBe(stale.id);
     expect(recovered[0]!.status).toBe("failed");
 
+    // Fresh read at ordinary clock time confirms stale-recovery persisted "failed" to disk
+    const persisted = listLiveRuns({
+      ...store,
+      scope: "chat",
+      chatId: "chat-stale",
+    });
+    expect(persisted).toHaveLength(1);
+    expect(persisted[0]!.id).toBe(stale.id);
+    expect(persisted[0]!.status).toBe("failed");
+    expect(persisted[0]!.error).toContain("stale");
+
     // 1 active running chat (with older mtime) + 45 completed chats
     const activeChatId = "chat-active-running";
     createLiveRun(
@@ -561,5 +572,63 @@ describe("live subagent run tracking and streaming", () => {
       (f) => join(chatsDir, f) !== malformedFile,
     ).length;
     expect(inactiveCount).toBeLessThanOrEqual(40);
+  });
+
+  it("never deletes an active running run's older log file when >200 newer finished logs exist", () => {
+    const chatsDir = join(tempDir, "chats");
+    const store = { runsPath, chatsDir, logsDir };
+
+    const activeRun = createLiveRun(
+      {
+        id: "run_active_long_lived",
+        op: "delegate",
+        role: "coder_routine",
+        runner: "opencode",
+        task: "Long-lived active subagent",
+        cwd: tempDir,
+        chatId: "chat-active-log",
+      },
+      store,
+    );
+    appendLiveRunChunk(
+      activeRun.id,
+      "opencode",
+      JSON.stringify({ type: "text", part: { text: "Important active log line" } }),
+      "stdout",
+      { ...store, chatId: "chat-active-log" },
+    );
+
+    const activeLogPath = join(logsDir, `${activeRun.id}.log`);
+    const ancient = new Date(Date.now() - 48 * 60 * 60_000);
+    utimesSync(activeLogPath, ancient, ancient);
+
+    // Seed 205 newer finished log files in logsDir
+    const nowMs = Date.now();
+    for (let i = 0; i < 205; i++) {
+      const finishedLog = join(logsDir, `run_finished_${i}.log`);
+      writeFileSync(finishedLog, `[done ${i}]\n`, "utf8");
+      const ts = new Date(nowMs - (205 - i) * 1000);
+      utimesSync(finishedLog, ts, ts);
+    }
+
+    // Trigger createLiveRun (which runs pruneOldLogs)
+    const triggerRun = createLiveRun(
+      {
+        id: "run_trigger_prune",
+        op: "research",
+        role: "research",
+        runner: "opencode",
+        task: "Trigger log pruning",
+        cwd: tempDir,
+        chatId: "chat-trigger-log",
+      },
+      store,
+    );
+
+    expect(existsSync(activeLogPath)).toBe(true);
+    expect(readRunLog(activeRun.id, store)).toContain("Important active log line");
+    expect(existsSync(join(logsDir, `${triggerRun.id}.log`))).toBe(true);
+    const remainingLogs = readdirSync(logsDir).filter((f) => f.endsWith(".log"));
+    expect(remainingLogs.length).toBeLessThanOrEqual(200);
   });
 });

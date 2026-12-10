@@ -72,6 +72,7 @@ describe("MCP App native harness integration", () => {
     expect(html).toContain("chat-filter");
     expect(html).toContain(UNASSIGNED_CHAT_FILTER);
     expect(html).toContain(BIND_CHAT_MESSAGE);
+    expect(html).toContain("data-elapsed-start");
     expect(html.length).toBeGreaterThan(10_000);
     expect(html.length).toBeLessThan(10 * 1024 * 1024);
   });
@@ -967,5 +968,50 @@ describe("MCP App UI scope state helpers", () => {
     expect(statusClass('ok" onclick="alert(1)')).toBe("failed");
     expect(statusClass("running extra-class")).toBe("failed");
     expect(statusClass("<script>alert(1)</script>")).toBe("failed");
+  });
+
+  it("preserves a verified chat binding when applyToolInput carries a foreign chatId", () => {
+    const state = createInitialUiState();
+
+    // Authoritative ontoolresult confirms chat-a and populates its runs
+    const confirmRes = applyToolResult(state, {
+      scope: "chat",
+      chatId: "chat-a",
+      needsChatId: false,
+      runs: [sampleRunA],
+      activePreset: "antigravity-20",
+      presets: [],
+    });
+    expect(confirmRes.appliedSnapshot).toBe(true);
+    expect(state.scope).toBe("chat");
+    expect(state.chatId).toBe("chat-a");
+    expect(state.hasVerifiedChatBinding).toBe(true);
+    expect(state.runs.map((r) => r.id)).toEqual(["run_a"]);
+    const genAfterConfirm = state.scopeGeneration;
+
+    // Subsequent foreign/pre-rewrite ontoolinput with chat-b MUST NOT rebind, clear runs, or trigger fetch
+    const foreignInputRes = applyToolInput(state, {
+      chatId: "chat-b",
+      task: "Foreign or pre-rewrite task",
+      role: "coder_routine",
+    });
+    expect(foreignInputRes).toEqual({ changed: false, shouldFetch: false });
+    expect(state.scope).toBe("chat");
+    expect(state.chatId).toBe("chat-a");
+    expect(state.hasVerifiedChatBinding).toBe(true);
+    expect(state.scopeGeneration).toBe(genAfterConfirm);
+    expect(state.runs.map((r) => r.id)).toEqual(["run_a"]);
+    expect(state.pendingToolInput).toBeNull();
+
+    // Same-chat ontoolinput still sets pendingToolInput and fetches
+    const sameChatRes = applyToolInput(state, {
+      chatId: "chat-a",
+      task: "Legit follow-up in Chat A",
+      role: "research",
+    });
+    expect(sameChatRes).toEqual({ changed: true, shouldFetch: true });
+    expect(state.chatId).toBe("chat-a");
+    expect(state.pendingToolInput?.task).toBe("Legit follow-up in Chat A");
+    expect(state.runs.map((r) => r.id)).toEqual(["run_a"]);
   });
 });

@@ -12,7 +12,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { installHooks, runSetup } from "../src/installer.ts";
+import { installAdapters, installHooks, runSetup } from "../src/installer.ts";
 import { CURATED_SUPERPOWERS_SKILLS, listVendoredSuperpowers } from "../src/superpowers.ts";
 
 describe("installer & vendored superpowers", () => {
@@ -141,11 +141,19 @@ describe("installer & vendored superpowers", () => {
     for (const sample of [
       "mesh_research",
       "mcp__agent-mesh__mesh_delegate",
-      "mcp__agent-mesh__mesh_monitor",
+      "mcp__agent_mesh__mesh_monitor",
+      "mcp__plugin_agent-mesh_agent-mesh__mesh_delegate",
       "mcp__agent-mesh__mesh_global_monitor",
       "mcp__agent-mesh__mesh_app_snapshot",
     ]) {
       expect(codexMatcherRe.test(sample)).toBe(true);
+    }
+    for (const nonSample of [
+      "mcp__other-server__mesh_research",
+      "mcp__other-server__mesh_global_monitor",
+      "mcp__agent-mesh__mesh_list_models",
+    ]) {
+      expect(codexMatcherRe.test(nonSample)).toBe(false);
     }
 
     // 3. Claude settings.json
@@ -171,11 +179,19 @@ describe("installer & vendored superpowers", () => {
     for (const sample of [
       "mesh_research",
       "mcp__agent-mesh__mesh_delegate",
-      "mcp__agent-mesh__mesh_monitor",
+      "mcp__agent_mesh__mesh_monitor",
+      "mcp__plugin_agent-mesh_agent-mesh__mesh_delegate",
       "mcp__agent-mesh__mesh_global_monitor",
       "mcp__agent-mesh__mesh_app_snapshot",
     ]) {
       expect(claudeMatcherRe.test(sample)).toBe(true);
+    }
+    for (const nonSample of [
+      "mcp__other-server__mesh_research",
+      "mcp__other-server__mesh_global_monitor",
+      "mcp__agent-mesh__mesh_list_models",
+    ]) {
+      expect(claudeMatcherRe.test(nonSample)).toBe(false);
     }
 
     // 4. OpenCode plugin tool.execute.before
@@ -305,5 +321,52 @@ describe("installer & vendored superpowers", () => {
         e.hooks.some((h) => h.command.includes("agent-mesh hook claude pre-tool")),
       ),
     ).toHaveLength(1);
+  });
+
+  it("generates Antigravity mcp_config.json pointing to the selected sourceRoot instead of a hardcoded checkout path", () => {
+    const customRoot = join(tempHome, "custom-checkout");
+    const adapterSrc = join(customRoot, "adapters", "antigravity");
+    mkdirSync(join(adapterSrc, "rules"), { recursive: true });
+    mkdirSync(join(adapterSrc, "skills", "agent-mesh"), { recursive: true });
+    writeFileSync(join(adapterSrc, "plugin.json"), '{"name":"agent-mesh"}\n', "utf8");
+    writeFileSync(
+      join(adapterSrc, "mcp_config.json"),
+      JSON.stringify({
+        mcpServers: {
+          "agent-mesh": {
+            command: "/opt/homebrew/bin/bun",
+            args: ["/some/hardcoded/other/checkout/src/mcp/server.ts"],
+          },
+        },
+      }),
+      "utf8",
+    );
+    writeFileSync(join(adapterSrc, "rules", "AGENTS.md"), "# rules\n", "utf8");
+    writeFileSync(join(adapterSrc, "skills", "agent-mesh", "SKILL.md"), "# skill\n", "utf8");
+
+    installAdapters({
+      antigravity: true,
+      homeDir: tempHome,
+      sourceRoot: customRoot,
+      bunPath: "/custom/bin/bun",
+    });
+
+    const installedMcpConfigPath = join(
+      tempHome,
+      ".gemini",
+      "config",
+      "plugins",
+      "agent-mesh",
+      "mcp_config.json",
+    );
+    const parsed = JSON.parse(readFileSync(installedMcpConfigPath, "utf8")) as {
+      mcpServers: {
+        "agent-mesh": { command: string; args: string[] };
+      };
+    };
+    expect(parsed.mcpServers["agent-mesh"].command).toBe("/custom/bin/bun");
+    expect(parsed.mcpServers["agent-mesh"].args).toEqual([
+      join(customRoot, "src", "mcp", "server.ts"),
+    ]);
   });
 });
