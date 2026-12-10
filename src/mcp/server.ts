@@ -17,8 +17,14 @@ import { applyPreset, deleteUserPreset, listPresets, saveUserPreset } from "../p
 import { discoverProviders } from "../providers.ts";
 import { isCoolingDown, loadQuotaState } from "../quota.ts";
 import { executeWithFallback } from "../runners/index.ts";
-import { listLiveRuns, readRunLog, updateLiveRun } from "../runs.ts";
-import type { ProviderStatus } from "../types.ts";
+import {
+  listLiveRuns,
+  readScopedRunLog,
+  summarizeChats,
+  updateLiveRun,
+  type LiveRunsStoreOptions,
+} from "../runs.ts";
+import type { ChatSummary, LiveRunRecord, ProviderStatus } from "../types.ts";
 import {
   createIsolatedWorktree,
   finalizeIsolatedWorktree,
@@ -75,16 +81,47 @@ const INLINE_UI_META = {
 const MONITOR_PANE_META = {
   ui: { resourceUri: SUBAGENTS_APP_URI },
   "com.google.antigravity/ui": {
-    entrypoints: [
-      { type: "aux_pane", title: "Agent Mesh" },
-      { type: "global", title: "Agent Mesh" },
-    ],
+    entrypoints: [{ type: "aux_pane", title: "Agent Mesh" }],
+  },
+};
+
+const GLOBAL_MONITOR_META = {
+  ui: {
+    resourceUri: SUBAGENTS_APP_URI,
+    visibility: ["app"],
+  },
+  "com.google.antigravity/ui": {
+    entrypoints: [{ type: "global", title: "Agent Mesh" }],
   },
 };
 
 const APP_ONLY_META = {
   ui: { visibility: ["app"] },
 };
+
+function normalizeChatId(chatId?: string): string | undefined {
+  const trimmed = chatId?.trim();
+  return trimmed ? trimmed : undefined;
+}
+
+export function extractChatIdFromExtra(extra: unknown): string | undefined {
+  if (!extra || typeof extra !== "object" || Array.isArray(extra)) return undefined;
+  const meta = (extra as Record<string, unknown>)._meta;
+  if (!meta || typeof meta !== "object" || Array.isArray(meta)) return undefined;
+  const m = meta as Record<string, unknown>;
+  const candidates = [
+    m.conversationId,
+    m["com.google.antigravity/conversationId"],
+    m.sessionId,
+  ];
+  for (const candidate of candidates) {
+    if (typeof candidate === "string") {
+      const normalized = normalizeChatId(candidate);
+      if (normalized) return normalized;
+    }
+  }
+  return undefined;
+}
 
 export function loadSubagentsAppHtml(): string {
   const override = process.env.AGENT_MESH_APP_HTML?.trim();
@@ -100,7 +137,10 @@ export function loadSubagentsAppHtml(): string {
   return `<!doctype html><html><body style="font-family:system-ui;padding:16px">Agent Mesh UI bundle not built yet. Run <code>bun run build:mcp-app</code>.</body></html>`;
 }
 
-function buildMonitorSnapshot(focusedRunId?: string) {
+function readPresetsSummary(): {
+  activePreset: string | null;
+  presets: Array<{ id: string; name: string; active: boolean }>;
+} {
   let activePreset: string | null = null;
   let presets: Array<{ id: string; name: string; active: boolean }> = [];
   try {
@@ -114,12 +154,69 @@ function buildMonitorSnapshot(focusedRunId?: string) {
   } catch {
     // Fallback if profiles unreadable.
   }
-  const runs = listLiveRuns();
+  return { activePreset, presets };
+}
+
+function buildChatMonitorSnapshot(
+  chatId: string | undefined,
+  focusedRunId?: string,
+  runsStore?: LiveRunsStoreOptions,
+) {
+  const { activePreset, presets } = readPresetsSummary();
+  const normalizedChatId = normalizeChatId(chatId);
+  if (!normalizedChatId) {
+    return {
+      scope: "chat" as const,
+      chatId: null,
+      needsChatId: true,
+      runs: [] as LiveRunRecord[],
+      activePreset,
+      presets,
+    };
+  }
+  const runs = listLiveRuns({ ...runsStore, scope: "chat", chatId: normalizedChatId });
+  const verifiedFocusedRunId =
+    focusedRunId && runs.some((r) => r.id === focusedRunId)
+      ? focusedRunId
+      : undefined;
   return {
+    scope: "chat" as const,
+    chatId: normalizedChatId,
+    needsChatId: false,
     runs,
     activePreset,
     presets,
-    ...(focusedRunId ? { focusedRunId } : {}),
+    ...(verifiedFocusedRunId ? { focusedRunId: verifiedFocusedRunId } : {}),
+  };
+}
+
+function buildGlobalMonitorSnapshot(
+  selectedChatId?: string,
+  focusedRunId?: string,
+  runsStore?: LiveRunsStoreOptions,
+) {
+  const { activePreset, presets } = readPresetsSummary();
+  const allRuns = listLiveRuns({ ...runsStore, scope: "global", chatId: undefined });
+  const chats: ChatSummary[] = summarizeChats(allRuns);
+  const normalizedSelected = normalizeChatId(selectedChatId) ?? null;
+  const runs =
+    normalizedSelected === "__unassigned__"
+      ? allRuns.filter((r) => !normalizeChatId(r.chatId))
+      : normalizedSelected
+        ? allRuns.filter((r) => r.chatId === normalizedSelected)
+        : allRuns;
+  const verifiedFocusedRunId =
+    focusedRunId && runs.some((r) => r.id === focusedRunId)
+      ? focusedRunId
+      : undefined;
+  return {
+    scope: "global" as const,
+    runs,
+    chats,
+    selectedChatId: normalizedSelected,
+    activePreset,
+    presets,
+    ...(verifiedFocusedRunId ? { focusedRunId: verifiedFocusedRunId } : {}),
   };
 }
 
@@ -138,7 +235,8 @@ function parseChangedFilesFromDiffStat(diffStat: string | undefined, cwd: string
   return files.slice(0, 20);
 }
 
-export function createAgentMeshServer(): McpServer {
+export function createAgentMeshServer(opts?: { runsStore?: LiveRunsStoreOptions }): McpServer {
+  const runsStore = opts?.runsStore;
   const server = new McpServer({
     name: "agent-mesh",
     version: "0.3.0",
@@ -252,13 +350,15 @@ export function createAgentMeshServer(): McpServer {
         variant: VariantLevelSchema.optional().describe("Optional reasoning variant (low | medium | high | max)."),
         skills: z.array(z.string()).optional().describe("Optional skill names to inline from host skills."),
         inheritContext: z.boolean().optional().describe("Inherit host skills, project rules, and portable MCP servers (default: config inheritance.enabled)."),
+        chatId: z.string().optional().describe("Optional conversation / chat ID to isolate this subagent run."),
       },
       _meta: INLINE_UI_META,
     },
-    async ({ query, cwd, paths, role, runner, model, variant, skills, inheritContext }) => {
+    async ({ query, cwd, paths, role, runner, model, variant, skills, inheritContext, chatId }, extra) => {
       try {
         const { config } = loadProfiles();
         const targetRole = role ?? "research";
+        const effectiveChatId = extractChatIdFromExtra(extra) ?? normalizeChatId(chatId);
         const execResult = await executeWithFallback({
           op: "research",
           role: targetRole,
@@ -267,6 +367,8 @@ export function createAgentMeshServer(): McpServer {
           readOnly: true,
           skills,
           inheritContext,
+          ...(effectiveChatId ? { chatId: effectiveChatId } : {}),
+          ...(runsStore ? { runsStore } : {}),
           override: {
             ...(runner ? { runner } : {}),
             ...(model ? { model } : {}),
@@ -276,6 +378,7 @@ export function createAgentMeshServer(): McpServer {
         });
 
         const { result, fallbackUsed, attempts, runId } = execResult;
+        const resolvedChatId = execResult.chatId ?? effectiveChatId;
         const meta = [
           `runner=${result.runner}`,
           result.model ? `model=${result.model}` : null,
@@ -299,6 +402,7 @@ export function createAgentMeshServer(): McpServer {
             ],
             structuredContent: {
               ...(runId ? { runId } : {}),
+              ...(resolvedChatId ? { chatId: resolvedChatId } : {}),
               ok: false,
               role: targetRole,
               runner: result.runner,
@@ -318,6 +422,7 @@ export function createAgentMeshServer(): McpServer {
           ],
           structuredContent: {
             ...(runId ? { runId } : {}),
+            ...(resolvedChatId ? { chatId: resolvedChatId } : {}),
             ok: true,
             role: targetRole,
             runner: result.runner,
@@ -362,15 +467,17 @@ export function createAgentMeshServer(): McpServer {
           .boolean()
           .optional()
           .describe("Keep the checked-out worktree directory on disk after finishing (overrides alwaysCleanupDirectory)."),
+        chatId: z.string().optional().describe("Optional conversation / chat ID to isolate this subagent run."),
       },
       _meta: INLINE_UI_META,
     },
-    async ({ task, cwd, role, autoRoute, runner, model, variant, skills, inheritContext, worktree, keepWorktree }) => {
+    async ({ task, cwd, role, autoRoute, runner, model, variant, skills, inheritContext, worktree, keepWorktree, chatId }, extra) => {
       let wtInfo: Awaited<ReturnType<typeof createIsolatedWorktree>> | null = null;
       try {
         const { config } = loadProfiles();
         const worktreePolicy = resolveWorktreeConfig(config);
         const targetRole = role ?? "coder_routine";
+        const effectiveChatId = extractChatIdFromExtra(extra) ?? normalizeChatId(chatId);
         let execCwd = cwd;
 
         if (worktree) {
@@ -388,6 +495,8 @@ export function createAgentMeshServer(): McpServer {
           autoRoute: Boolean(autoRoute || targetRole === "auto"),
           skills,
           inheritContext,
+          ...(effectiveChatId ? { chatId: effectiveChatId } : {}),
+          ...(runsStore ? { runsStore } : {}),
           ...(wtInfo ? { worktreeBranch: wtInfo.branch } : {}),
           override: {
             ...(runner ? { runner } : {}),
@@ -397,6 +506,7 @@ export function createAgentMeshServer(): McpServer {
           config,
         });
 
+        const resolvedChatId = execResult.chatId ?? effectiveChatId;
         const worktreeSummary = wtInfo
           ? await finalizeIsolatedWorktree(wtInfo, {
               keepWorktree,
@@ -407,15 +517,24 @@ export function createAgentMeshServer(): McpServer {
 
         if (execResult.runId && worktreeSummary) {
           const changedFiles = parseChangedFilesFromDiffStat(worktreeSummary.diffStat, cwd);
-          updateLiveRun(execResult.runId, {
-            worktreeBranch: worktreeSummary.branch,
-            ...(changedFiles.length > 0 ? { changedFiles } : {}),
-          });
+          const updateStoreOpts: LiveRunsStoreOptions | undefined =
+            runsStore || resolvedChatId
+              ? { ...runsStore, ...(resolvedChatId ? { chatId: resolvedChatId } : {}) }
+              : undefined;
+          updateLiveRun(
+            execResult.runId,
+            {
+              worktreeBranch: worktreeSummary.branch,
+              ...(changedFiles.length > 0 ? { changedFiles } : {}),
+            },
+            updateStoreOpts,
+          );
         }
 
         const { result, fallbackUsed, attempts, judge, runId } = execResult;
         const summary = {
           ...(runId ? { runId } : {}),
+          ...(resolvedChatId ? { chatId: resolvedChatId } : {}),
           ok: result.ok,
           role: targetRole,
           runner: result.runner,
@@ -440,6 +559,7 @@ export function createAgentMeshServer(): McpServer {
           content: [{ type: "text" as const, text: JSON.stringify(summary, null, 2) }],
           structuredContent: {
             ...(runId ? { runId } : {}),
+            ...(resolvedChatId ? { chatId: resolvedChatId } : {}),
             ok: result.ok,
             role: targetRole,
             runner: result.runner,
@@ -465,17 +585,54 @@ export function createAgentMeshServer(): McpServer {
     {
       title: "Agent Mesh",
       description:
-        "Open the live Agent Mesh subagent monitor panel showing running and recent subagents, streaming logs, final outputs, token usage, and active preset switching.",
+        "Open the live Agent Mesh subagent monitor panel scoped to the current chat showing running and recent subagents, streaming logs, final outputs, token usage, and active preset switching.",
       inputSchema: {
         runId: z.string().optional().describe("Optional run ID to focus in the monitor."),
+        chatId: z.string().optional().describe("Conversation / chat ID to scope the monitor to."),
       },
       _meta: MONITOR_PANE_META,
     },
-    async ({ runId }) => {
-      const snapshot = buildMonitorSnapshot(runId);
+    async ({ runId, chatId }, extra) => {
+      const effectiveChatId = extractChatIdFromExtra(extra) ?? normalizeChatId(chatId);
+      const snapshot = buildChatMonitorSnapshot(effectiveChatId, runId, runsStore);
+      const running = snapshot.runs.filter((r) => r.status === "running").length;
+      const header = snapshot.needsChatId
+        ? `Agent Mesh monitor — chat scope required (no chatId provided); active preset: ${snapshot.activePreset ?? "custom"}.`
+        : `Agent Mesh monitor (${snapshot.chatId}) — active preset: ${snapshot.activePreset ?? "custom"}, ${running} running, ${snapshot.runs.length} recent runs.`;
+      const lines = [
+        header,
+        ...snapshot.runs.slice(0, 8).map(
+          (r) =>
+            `- [${r.status}] ${r.role} (${r.runner}:${r.model ?? "default"}) ${r.task.slice(0, 80)}`,
+        ),
+      ];
+      return {
+        content: [{ type: "text" as const, text: lines.join("\n") }],
+        structuredContent: snapshot,
+      };
+    },
+  );
+
+  server.registerTool(
+    "mesh_global_monitor",
+    {
+      title: "Agent Mesh",
+      description:
+        "App-only global Agent Mesh sidebar dashboard showing running and recent subagents across all chats.",
+      inputSchema: {
+        chatId: z
+          .string()
+          .optional()
+          .describe('Optional chat ID filter (use "__unassigned__" for runs without a chatId).'),
+        runId: z.string().optional().describe("Optional run ID to focus in the global monitor."),
+      },
+      _meta: GLOBAL_MONITOR_META,
+    },
+    async ({ chatId, runId }) => {
+      const snapshot = buildGlobalMonitorSnapshot(chatId, runId, runsStore);
       const running = snapshot.runs.filter((r) => r.status === "running").length;
       const lines = [
-        `Agent Mesh monitor — active preset: ${snapshot.activePreset ?? "custom"}, ${running} running, ${snapshot.runs.length} recent runs.`,
+        `Agent Mesh global monitor — active preset: ${snapshot.activePreset ?? "custom"}, ${snapshot.chats.length} chats, ${running} running, ${snapshot.runs.length} runs.`,
         ...snapshot.runs.slice(0, 8).map(
           (r) =>
             `- [${r.status}] ${r.role} (${r.runner}:${r.model ?? "default"}) ${r.task.slice(0, 80)}`,
@@ -493,11 +650,25 @@ export function createAgentMeshServer(): McpServer {
     {
       title: "Agent Mesh Live Snapshot",
       description: "App-only live snapshot of running and recent subagent runs.",
-      inputSchema: {},
+      inputSchema: {
+        scope: z
+          .enum(["chat", "global"])
+          .optional()
+          .describe('Snapshot scope: "chat" (default, fail-closed without chatId) or "global".'),
+        chatId: z.string().optional().describe("Chat ID to scope or filter runs."),
+      },
       _meta: APP_ONLY_META,
     },
-    async () => {
-      const snapshot = buildMonitorSnapshot();
+    async ({ scope, chatId }, extra) => {
+      const effectiveScope = scope ?? "chat";
+      const snapshot =
+        effectiveScope === "global"
+          ? buildGlobalMonitorSnapshot(chatId, undefined, runsStore)
+          : buildChatMonitorSnapshot(
+              extractChatIdFromExtra(extra) ?? normalizeChatId(chatId),
+              undefined,
+              runsStore,
+            );
       return {
         content: [{ type: "text" as const, text: JSON.stringify(snapshot) }],
         structuredContent: snapshot,
@@ -512,11 +683,29 @@ export function createAgentMeshServer(): McpServer {
       description: "App-only tool to fetch full log output for a subagent run.",
       inputSchema: {
         runId: z.string().min(1),
+        scope: z
+          .enum(["chat", "global"])
+          .optional()
+          .describe('Log access scope: "chat" (default) or "global".'),
+        chatId: z.string().optional().describe('Chat ID required when scope is "chat".'),
       },
       _meta: APP_ONLY_META,
     },
-    async ({ runId }) => {
-      const log = readRunLog(runId) ?? "No log file found for this run.";
+    async ({ runId, scope, chatId }, extra) => {
+      const effectiveScope = scope ?? "chat";
+      const effectiveChatId =
+        effectiveScope === "chat"
+          ? (extractChatIdFromExtra(extra) ?? normalizeChatId(chatId))
+          : undefined;
+      const res = readScopedRunLog(runId, {
+        ...runsStore,
+        scope: effectiveScope,
+        chatId: effectiveChatId,
+      });
+      if (!res.allowed) {
+        return errorResponse(res.error);
+      }
+      const log = res.log ?? "No log file found for this run.";
       return {
         content: [{ type: "text" as const, text: log.slice(-100_000) }],
         structuredContent: { runId, log: log.slice(-100_000) },
@@ -531,13 +720,26 @@ export function createAgentMeshServer(): McpServer {
       description: "App-only tool to switch active agent-mesh preset from the monitor UI.",
       inputSchema: {
         preset: z.string().min(1),
+        scope: z
+          .enum(["chat", "global"])
+          .optional()
+          .describe('Scope for returned snapshot: "chat" (default) or "global".'),
+        chatId: z.string().optional().describe("Chat ID to scope or filter the returned snapshot."),
       },
       _meta: APP_ONLY_META,
     },
-    async ({ preset }) => {
+    async ({ preset, scope, chatId }, extra) => {
       try {
         applyPreset(preset.trim());
-        const snapshot = buildMonitorSnapshot();
+        const effectiveScope = scope ?? "chat";
+        const snapshot =
+          effectiveScope === "global"
+            ? buildGlobalMonitorSnapshot(chatId, undefined, runsStore)
+            : buildChatMonitorSnapshot(
+                extractChatIdFromExtra(extra) ?? normalizeChatId(chatId),
+                undefined,
+                runsStore,
+              );
         return {
           content: [{ type: "text" as const, text: JSON.stringify(snapshot) }],
           structuredContent: snapshot,
