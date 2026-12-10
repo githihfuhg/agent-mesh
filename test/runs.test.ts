@@ -1,5 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { existsSync, mkdtempSync, readdirSync, rmSync, utimesSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  rmSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve, sep } from "node:path";
 import { loadProfiles } from "../src/config.ts";
@@ -448,5 +456,110 @@ describe("live subagent run tracking and streaming", () => {
     expect(chatRuns[0]!.logTail).toContain("Checking chat propagation...");
 
     expect(listLiveRuns({ ...store, scope: "chat", chatId: "conv-other" })).toEqual([]);
+  });
+
+  it("preserves an older running run when per-chat history exceeds MAX_RUNS_PER_CHAT", () => {
+    const chatsDir = join(tempDir, "chats");
+    const store = { runsPath, chatsDir, logsDir };
+    const chatId = "chat-busy";
+
+    const olderRunning = createLiveRun(
+      {
+        op: "delegate",
+        role: "coder_routine",
+        runner: "opencode",
+        task: "Long-lived active subagent",
+        cwd: tempDir,
+        chatId,
+      },
+      store,
+    );
+
+    const completedIds: string[] = [];
+    for (let i = 0; i < 35; i++) {
+      const done = createLiveRun(
+        {
+          op: "research",
+          role: "research",
+          runner: "opencode",
+          task: `Completed subagent ${i}`,
+          cwd: tempDir,
+          chatId,
+        },
+        store,
+      );
+      finishLiveRun(
+        done.id,
+        {
+          ok: true,
+          runner: "opencode",
+          durationMs: 15,
+          fallbackUsed: false,
+          output: `Finished ${i}`,
+        },
+        { ...store, chatId },
+      );
+      completedIds.push(done.id);
+    }
+
+    const runs = listLiveRuns({ ...store, scope: "chat", chatId });
+    expect(runs).toHaveLength(30);
+    expect(runs.some((r) => r.id === olderRunning.id && r.status === "running")).toBe(true);
+    // Newest completed run is still retained and ordered before the older running run
+    expect(runs[0]!.id).toBe(completedIds[completedIds.length - 1]!);
+    // Can still append chunks and finish the preserved older running run
+    appendLiveRunChunk(
+      olderRunning.id,
+      "opencode",
+      JSON.stringify({ type: "text", part: { text: "Still alive!" } }),
+      "stdout",
+      { ...store, chatId },
+    );
+    const updated = findLiveRun(olderRunning.id, { ...store, scope: "chat", chatId });
+    expect(updated?.logTail).toContain("Still alive!");
+  });
+
+  it("preserves malformed or unparseable chat JSON files during pruning instead of deleting them", () => {
+    const chatsDir = join(tempDir, "chats");
+    const store = { runsPath, chatsDir, logsDir };
+    mkdirSync(chatsDir, { recursive: true });
+
+    const malformedFile = join(chatsDir, "mid-write-0123456789ab.json");
+    writeFileSync(malformedFile, '{"partial": true', "utf8");
+    const ancient = new Date(Date.now() - 24 * 60 * 60_000);
+    utimesSync(malformedFile, ancient, ancient);
+
+    for (let i = 0; i < 45; i++) {
+      const cid = `chat-prune-${i}`;
+      const run = createLiveRun(
+        {
+          op: "research",
+          role: "research",
+          runner: "opencode",
+          task: `Prune task ${i}`,
+          cwd: tempDir,
+          chatId: cid,
+        },
+        store,
+      );
+      finishLiveRun(
+        run.id,
+        {
+          ok: true,
+          runner: "opencode",
+          durationMs: 10,
+          fallbackUsed: false,
+          output: `Done ${i}`,
+        },
+        { ...store, chatId: cid },
+      );
+    }
+
+    expect(existsSync(malformedFile)).toBe(true);
+    const remainingFiles = readdirSync(chatsDir).filter((f) => f.endsWith(".json"));
+    const inactiveCount = remainingFiles.filter(
+      (f) => join(chatsDir, f) !== malformedFile,
+    ).length;
+    expect(inactiveCount).toBeLessThanOrEqual(40);
   });
 });

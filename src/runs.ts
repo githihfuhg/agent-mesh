@@ -5,6 +5,7 @@ import {
   mkdirSync,
   readdirSync,
   readFileSync,
+  renameSync,
   rmSync,
   statSync,
   writeFileSync,
@@ -72,21 +73,49 @@ function listChatFiles(chatsDir: string): string[] {
   }
 }
 
-function readRunsRaw(path: string): LiveRunRecord[] {
-  if (!existsSync(path)) return [];
+function readRunsStrict(path: string): LiveRunRecord[] | null {
+  if (!existsSync(path)) return null;
   try {
     const parsed = JSON.parse(readFileSync(path, "utf8")) as unknown;
-    return Array.isArray(parsed) ? (parsed as LiveRunRecord[]) : [];
+    return Array.isArray(parsed) ? (parsed as LiveRunRecord[]) : null;
   } catch {
-    return [];
+    return null;
   }
 }
 
+function readRunsRaw(path: string): LiveRunRecord[] {
+  return readRunsStrict(path) ?? [];
+}
+
+function trimRunsForStorage(runs: LiveRunRecord[]): LiveRunRecord[] {
+  if (runs.length <= MAX_RUNS_PER_CHAT) return runs;
+  const runningCount = runs.reduce((acc, r) => acc + (r.status === "running" ? 1 : 0), 0);
+  let remainingInactiveBudget = Math.max(0, MAX_RUNS_PER_CHAT - runningCount);
+  const kept: LiveRunRecord[] = [];
+  for (const run of runs) {
+    if (run.status === "running") {
+      kept.push(run);
+    } else if (remainingInactiveBudget > 0) {
+      kept.push(run);
+      remainingInactiveBudget--;
+    }
+  }
+  return kept;
+}
+
 function writeRunsRaw(path: string, runs: LiveRunRecord[]): void {
+  const dir = dirname(path);
+  const tmpPath = join(dir, `.${basename(path)}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`);
   try {
-    mkdirSync(dirname(path), { recursive: true });
-    writeFileSync(path, `${JSON.stringify(runs.slice(0, MAX_RUNS_PER_CHAT), null, 2)}\n`, "utf8");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(tmpPath, `${JSON.stringify(trimRunsForStorage(runs), null, 2)}\n`, "utf8");
+    renameSync(tmpPath, path);
   } catch {
+    try {
+      rmSync(tmpPath, { force: true });
+    } catch {
+      // Ignore temp cleanup failure.
+    }
     // Non-fatal state persistence failure.
   }
 }
@@ -97,8 +126,8 @@ function pruneOldChatFiles(chatsDir: string): void {
     if (files.length <= MAX_STORED_CHATS) return;
     const inactive: Array<{ full: string; mtimeMs: number; latestActivityMs: number }> = [];
     for (const full of files) {
-      const runs = readRunsRaw(full);
-      if (runs.some((r) => r.status === "running")) {
+      const runs = readRunsStrict(full);
+      if (runs === null || runs.some((r) => r.status === "running")) {
         continue;
       }
       let mtimeMs = 0;
