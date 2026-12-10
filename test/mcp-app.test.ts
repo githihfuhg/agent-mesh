@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -152,7 +152,10 @@ describe("MCP server per-chat isolation and global dashboard", () => {
       runsStore,
     );
 
-    server = createAgentMeshServer({ runsStore }) as unknown as InspectableMcpServer;
+    server = createAgentMeshServer({
+      runsStore,
+      profilesPath: join(tempDir, "profiles.json"),
+    }) as unknown as InspectableMcpServer;
   });
 
   afterEach(() => {
@@ -311,6 +314,7 @@ describe("MCP server per-chat isolation and global dashboard", () => {
       chatId: "chat-a",
     });
     expect(resChat.isError).toBeUndefined();
+    expect(existsSync(join(tempDir, "profiles.json"))).toBe(true);
     expect(resChat.structuredContent?.scope).toBe("chat");
     expect(resChat.structuredContent?.chatId).toBe("chat-a");
     expect(resChat.structuredContent?.activePreset).toBe("antigravity-20");

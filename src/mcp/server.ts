@@ -137,14 +137,14 @@ export function loadSubagentsAppHtml(): string {
   return `<!doctype html><html><body style="font-family:system-ui;padding:16px">Agent Mesh UI bundle not built yet. Run <code>bun run build:mcp-app</code>.</body></html>`;
 }
 
-function readPresetsSummary(): {
+function readPresetsSummary(profilesPath?: string): {
   activePreset: string | null;
   presets: Array<{ id: string; name: string; active: boolean }>;
 } {
   let activePreset: string | null = null;
   let presets: Array<{ id: string; name: string; active: boolean }> = [];
   try {
-    const { config } = loadProfiles();
+    const { config } = loadProfiles(profilesPath);
     activePreset = config.activePreset ?? null;
     presets = listPresets({ activePreset: config.activePreset }).map((p) => ({
       id: p.id,
@@ -161,8 +161,9 @@ function buildChatMonitorSnapshot(
   chatId: string | undefined,
   focusedRunId?: string,
   runsStore?: LiveRunsStoreOptions,
+  profilesPath?: string,
 ) {
-  const { activePreset, presets } = readPresetsSummary();
+  const { activePreset, presets } = readPresetsSummary(profilesPath);
   const normalizedChatId = normalizeChatId(chatId);
   if (!normalizedChatId) {
     return {
@@ -194,8 +195,9 @@ function buildGlobalMonitorSnapshot(
   selectedChatId?: string,
   focusedRunId?: string,
   runsStore?: LiveRunsStoreOptions,
+  profilesPath?: string,
 ) {
-  const { activePreset, presets } = readPresetsSummary();
+  const { activePreset, presets } = readPresetsSummary(profilesPath);
   const allRuns = listLiveRuns({ ...runsStore, scope: "global", chatId: undefined });
   const chats: ChatSummary[] = summarizeChats(allRuns);
   const normalizedSelected = normalizeChatId(selectedChatId) ?? null;
@@ -203,7 +205,7 @@ function buildGlobalMonitorSnapshot(
     normalizedSelected === "__unassigned__"
       ? allRuns.filter((r) => !normalizeChatId(r.chatId))
       : normalizedSelected
-        ? allRuns.filter((r) => r.chatId === normalizedSelected)
+        ? allRuns.filter((r) => normalizeChatId(r.chatId) === normalizedSelected)
         : allRuns;
   const verifiedFocusedRunId =
     focusedRunId && runs.some((r) => r.id === focusedRunId)
@@ -235,8 +237,13 @@ function parseChangedFilesFromDiffStat(diffStat: string | undefined, cwd: string
   return files.slice(0, 20);
 }
 
-export function createAgentMeshServer(opts?: { runsStore?: LiveRunsStoreOptions }): McpServer {
+export function createAgentMeshServer(opts?: {
+  runsStore?: LiveRunsStoreOptions;
+  profilesPath?: string;
+}): McpServer {
   const runsStore = opts?.runsStore;
+  const profilesPath = opts?.profilesPath;
+  const presetOpts = profilesPath ? { profilesPath } : undefined;
   const server = new McpServer({
     name: "agent-mesh",
     version: "0.3.0",
@@ -276,7 +283,7 @@ export function createAgentMeshServer(opts?: { runsStore?: LiveRunsStoreOptions 
     },
     async ({ refresh, cwd }) => {
       try {
-        const { config, source } = loadProfiles();
+        const { config, source } = loadProfiles(profilesPath);
         const quota = loadQuotaState();
         const now = Date.now();
         const activeCooldowns = Object.values(quota).filter((entry) => isCoolingDown(entry, now));
@@ -356,7 +363,7 @@ export function createAgentMeshServer(opts?: { runsStore?: LiveRunsStoreOptions 
     },
     async ({ query, cwd, paths, role, runner, model, variant, skills, inheritContext, chatId }, extra) => {
       try {
-        const { config } = loadProfiles();
+        const { config } = loadProfiles(profilesPath);
         const targetRole = role ?? "research";
         const effectiveChatId = extractChatIdFromExtra(extra) ?? normalizeChatId(chatId);
         const execResult = await executeWithFallback({
@@ -474,7 +481,7 @@ export function createAgentMeshServer(opts?: { runsStore?: LiveRunsStoreOptions 
     async ({ task, cwd, role, autoRoute, runner, model, variant, skills, inheritContext, worktree, keepWorktree, chatId }, extra) => {
       let wtInfo: Awaited<ReturnType<typeof createIsolatedWorktree>> | null = null;
       try {
-        const { config } = loadProfiles();
+        const { config } = loadProfiles(profilesPath);
         const worktreePolicy = resolveWorktreeConfig(config);
         const targetRole = role ?? "coder_routine";
         const effectiveChatId = extractChatIdFromExtra(extra) ?? normalizeChatId(chatId);
@@ -594,7 +601,7 @@ export function createAgentMeshServer(opts?: { runsStore?: LiveRunsStoreOptions 
     },
     async ({ runId, chatId }, extra) => {
       const effectiveChatId = extractChatIdFromExtra(extra) ?? normalizeChatId(chatId);
-      const snapshot = buildChatMonitorSnapshot(effectiveChatId, runId, runsStore);
+      const snapshot = buildChatMonitorSnapshot(effectiveChatId, runId, runsStore, profilesPath);
       const running = snapshot.runs.filter((r) => r.status === "running").length;
       const header = snapshot.needsChatId
         ? `Agent Mesh monitor — chat scope required (no chatId provided); active preset: ${snapshot.activePreset ?? "custom"}.`
@@ -629,7 +636,7 @@ export function createAgentMeshServer(opts?: { runsStore?: LiveRunsStoreOptions 
       _meta: GLOBAL_MONITOR_META,
     },
     async ({ chatId, runId }) => {
-      const snapshot = buildGlobalMonitorSnapshot(chatId, runId, runsStore);
+      const snapshot = buildGlobalMonitorSnapshot(chatId, runId, runsStore, profilesPath);
       const running = snapshot.runs.filter((r) => r.status === "running").length;
       const lines = [
         `Agent Mesh global monitor — active preset: ${snapshot.activePreset ?? "custom"}, ${snapshot.chats.length} chats, ${running} running, ${snapshot.runs.length} runs.`,
@@ -663,11 +670,12 @@ export function createAgentMeshServer(opts?: { runsStore?: LiveRunsStoreOptions 
       const effectiveScope = scope ?? "chat";
       const snapshot =
         effectiveScope === "global"
-          ? buildGlobalMonitorSnapshot(chatId, undefined, runsStore)
+          ? buildGlobalMonitorSnapshot(chatId, undefined, runsStore, profilesPath)
           : buildChatMonitorSnapshot(
               extractChatIdFromExtra(extra) ?? normalizeChatId(chatId),
               undefined,
               runsStore,
+              profilesPath,
             );
       return {
         content: [{ type: "text" as const, text: JSON.stringify(snapshot) }],
@@ -730,15 +738,16 @@ export function createAgentMeshServer(opts?: { runsStore?: LiveRunsStoreOptions 
     },
     async ({ preset, scope, chatId }, extra) => {
       try {
-        applyPreset(preset.trim());
+        applyPreset(preset.trim(), presetOpts);
         const effectiveScope = scope ?? "chat";
         const snapshot =
           effectiveScope === "global"
-            ? buildGlobalMonitorSnapshot(chatId, undefined, runsStore)
+            ? buildGlobalMonitorSnapshot(chatId, undefined, runsStore, profilesPath)
             : buildChatMonitorSnapshot(
                 extractChatIdFromExtra(extra) ?? normalizeChatId(chatId),
                 undefined,
                 runsStore,
+                profilesPath,
               );
         return {
           content: [{ type: "text" as const, text: JSON.stringify(snapshot) }],
@@ -772,7 +781,7 @@ export function createAgentMeshServer(opts?: { runsStore?: LiveRunsStoreOptions 
       try {
         const op = action ?? "list";
         if (op === "list") {
-          const { config, source } = loadProfiles();
+          const { config, source } = loadProfiles(profilesPath);
           const presets = listPresets({ activePreset: config.activePreset });
           return {
             content: [
@@ -797,7 +806,7 @@ export function createAgentMeshServer(opts?: { runsStore?: LiveRunsStoreOptions 
         }
 
         if (op === "apply") {
-          const applied = applyPreset(preset.trim());
+          const applied = applyPreset(preset.trim(), presetOpts);
           return {
             content: [
               {
@@ -819,7 +828,7 @@ export function createAgentMeshServer(opts?: { runsStore?: LiveRunsStoreOptions 
         }
 
         if (op === "delete") {
-          const deleted = deleteUserPreset(preset.trim());
+          const deleted = deleteUserPreset(preset.trim(), presetOpts);
           return {
             content: [
               {
@@ -840,7 +849,7 @@ export function createAgentMeshServer(opts?: { runsStore?: LiveRunsStoreOptions 
           };
         }
 
-        const saved = saveUserPreset(preset.trim(), { name, description });
+        const saved = saveUserPreset(preset.trim(), { name, description }, presetOpts);
         return {
           content: [
             {
