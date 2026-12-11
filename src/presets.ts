@@ -110,6 +110,7 @@ function toSummary(preset: LoadedPreset, activePreset?: string): PresetSummary {
     "4": formatTarget(router.scoreMap["4"].target),
     "5": formatTarget(router.scoreMap["5"].target),
   };
+  const judgeFallbackModels = (router.judgeFallback ?? []).map((t) => formatTarget(t));
   return {
     id: preset.id,
     name: preset.name,
@@ -118,6 +119,7 @@ function toSummary(preset: LoadedPreset, activePreset?: string): PresetSummary {
     path: preset.path,
     active: activePreset === preset.id,
     judgeModel: formatTarget(router.judge),
+    ...(judgeFallbackModels.length > 0 ? { judgeFallbackModels } : {}),
     roleHeads,
     scoreHeads,
     ...(router.uiRoute?.enabled ? { uiTarget: formatTarget(router.uiRoute.target) } : {}),

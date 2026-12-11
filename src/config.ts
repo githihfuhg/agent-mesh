@@ -90,6 +90,7 @@ export const QuotaPolicyConfigSchema = z.object({
 export const RouterConfigSchema = z.object({
   enabled: z.boolean(),
   judge: RunnerTargetSchema,
+  judgeFallback: z.array(RunnerTargetSchema).optional(),
   minDowngradeConfidence: z.number().min(0).max(1),
   minCodingScore: ScoreNumberSchema,
   minCheckerScore: ScoreNumberSchema,
@@ -167,6 +168,15 @@ export function defaultRouterConfig(): RouterConfig {
       variant: "low",
       timeoutMs: 25_000,
     },
+    judgeFallback: [
+      {
+        runner: "opencode",
+        agent: "research",
+        model: "opencode-go/qwen3.8-flash",
+        variant: "low",
+        timeoutMs: 25_000,
+      },
+    ],
     minDowngradeConfidence: 0.7,
     minCodingScore: 2,
     minCheckerScore: 4,

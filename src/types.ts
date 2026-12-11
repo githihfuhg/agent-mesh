@@ -2,7 +2,13 @@ export type RunnerKind = "opencode" | "codex" | "antigravity" | "claude" | "olla
 
 export type VariantLevel = "low" | "medium" | "high" | "max";
 
-export type RoleName = "research" | "coder_routine" | "ui_design" | "checker" | (string & {});
+export type RoleName =
+  | "research"
+  | "coder_routine"
+  | "ui_design"
+  | "manual_tester"
+  | "checker"
+  | (string & {});
 
 export type TaskCategory = "general" | "ui";
 
@@ -123,6 +129,7 @@ export interface SpecializedRouteConfig {
 export interface RouterConfig {
   enabled: boolean;
   judge: RunnerTarget;
+  judgeFallback?: RunnerTarget[];
   minDowngradeConfidence: number;
   minCodingScore: 1 | 2 | 3 | 4 | 5;
   minCheckerScore: 1 | 2 | 3 | 4 | 5;
@@ -241,6 +248,7 @@ export interface PresetSummary {
   path: string;
   active: boolean;
   judgeModel?: string;
+  judgeFallbackModels?: string[];
   roleHeads: Record<string, string>;
   scoreHeads: Record<ScoreLevel, string>;
   uiTarget?: string;
@@ -318,7 +326,7 @@ export interface JudgeSummary {
   policyNote: string;
   judgeModel?: string;
   category?: TaskCategory;
-  matchedRoute?: "ui" | "score";
+  matchedRoute?: "ui" | "score" | "role";
 }
 
 export interface LedgerRow {

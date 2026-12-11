@@ -63,6 +63,25 @@
           }
         ]
       },
+      "manual_tester": {
+        "description": "Manual verification, exploratory QA, interactive end-to-end/browser/CLI checks, and reproduction scripts.",
+        "readOnly": false,
+        "maxConcurrency": 3,
+        "chain": [
+          {
+            "runner": "opencode",
+            "agent": "mesh-tester",
+            "model": "opencode-go/deepseek-v4.1-flash",
+            "variant": "high"
+          },
+          {
+            "runner": "opencode",
+            "agent": "mesh-tester",
+            "model": "google/gemini-4-hydrogen",
+            "variant": "high"
+          }
+        ]
+      },
       "checker": {
         "description": "Independent read-only code review, test verification, race/security audit. Never downgraded.",
         "readOnly": true,
@@ -92,6 +111,15 @@
         "variant": "high",
         "timeoutMs": 25000
       },
+      "judgeFallback": [
+        {
+          "runner": "opencode",
+          "agent": "mesh-research",
+          "model": "google/gemini-4-hydrogen",
+          "variant": "medium",
+          "timeoutMs": 25000
+        }
+      ],
       "minDowngradeConfidence": 0.7,
       "minCodingScore": 2,
       "minCheckerScore": 4,

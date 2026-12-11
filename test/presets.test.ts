@@ -32,6 +32,7 @@ describe("presets (antigravity-20 / antigravity-100 / custom)", () => {
       const router = resolveRouterConfig(cfg);
       const allTargets = [
         router.judge,
+        ...(router.judgeFallback ?? []),
         ...Object.values(cfg.roles).flatMap((r) => r.chain),
         ...Object.values(router.scoreMap).flatMap((s) => [s.target, ...(s.fallback ?? [])]),
         ...(router.uiRoute ? [router.uiRoute.target, ...(router.uiRoute.fallback ?? [])] : []),
@@ -62,6 +63,40 @@ describe("presets (antigravity-20 / antigravity-100 / custom)", () => {
     expect(resolveRouterConfig(p100.config).scoreMap["2"].target.model).toBe(
       "gemini-4-hydrogen-high",
     );
+  });
+
+  it("defines manual_tester and non-empty judgeFallback across built-in presets and exposes judgeFallbackModels in summaries", () => {
+    const profilesFile = join(tempDir, "profiles.json");
+    const userDir = join(tempDir, "presets");
+
+    const summaries = listPresets({ profilesPath: profilesFile, userDir });
+    const summaryById = new Map(summaries.map((s) => [s.id, s]));
+
+    for (const id of ["antigravity-20", "antigravity-100", "opencode-ultra"]) {
+      const loaded = getPreset(id, { userDir });
+      expect(loaded).not.toBeNull();
+      const cfg = loaded!.config;
+      const manualTester = cfg.roles.manual_tester;
+      expect(manualTester).toBeDefined();
+      expect(manualTester?.readOnly).toBe(false);
+      expect(manualTester?.maxConcurrency).toBe(3);
+      expect(manualTester?.chain[0]?.model).toBe("opencode-go/deepseek-v4.1-flash");
+      expect(
+        manualTester?.chain.some((t) => t.runner === "codex" || t.model?.startsWith("openai/")),
+      ).toBe(false);
+      expect(manualTester?.chain.some((t) => t.model?.includes("free"))).toBe(false);
+
+      const router = resolveRouterConfig(cfg);
+      expect(router.judgeFallback).toBeDefined();
+      expect(router.judgeFallback!.length).toBeGreaterThanOrEqual(1);
+      expect(router.judgeFallback!.some((t) => t.model?.includes("free"))).toBe(false);
+
+      const summary = summaryById.get(id);
+      expect(summary).toBeDefined();
+      expect(summary?.judgeFallbackModels).toBeDefined();
+      expect(summary?.judgeFallbackModels!.length).toBeGreaterThanOrEqual(1);
+      expect(summary?.roleHeads.manual_tester).toBeDefined();
+    }
   });
 
   it("switches presets while preserving custom inheritance and worktree settings", () => {

@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { loadProfiles, resolveRoleChain } from "../src/config.ts";
+import { loadProfiles, ProfilesConfigSchema, resolveRoleChain } from "../src/config.ts";
 import { exampleProfilesPath } from "../src/paths.ts";
 import type { ProfilesConfig } from "../src/types.ts";
 
@@ -30,6 +30,43 @@ describe("config", () => {
     expect(loaded.config.version).toBe(1);
     expect(loaded.config.roles.research?.readOnly).toBe(true);
     expect(loaded.config.roles.checker?.neverDowngrade).toBe(true);
+    expect(loaded.config.roles.manual_tester?.readOnly).toBe(false);
+    expect(loaded.config.roles.manual_tester?.chain[0]?.runner).toBe("opencode");
+    expect(loaded.config.roles.manual_tester?.chain[0]?.model).toBe("opencode-go/deepseek-v4.1-flash");
+    expect(loaded.config.router?.judgeFallback?.length).toBeGreaterThanOrEqual(1);
+  });
+
+  it("validates router.judgeFallback when present and remains backwards-compatible when omitted", () => {
+    const loaded = loadProfiles();
+    const withFallback = structuredClone(loaded.config);
+    withFallback.router = {
+      ...withFallback.router!,
+      judgeFallback: [
+        {
+          runner: "opencode",
+          agent: "research",
+          model: "opencode-go/qwen3.8-flash",
+          variant: "low",
+          timeoutMs: 25_000,
+        },
+      ],
+    };
+    const parsedWith = ProfilesConfigSchema.safeParse(withFallback);
+    expect(parsedWith.success).toBe(true);
+    if (parsedWith.success) {
+      expect(parsedWith.data.router?.judgeFallback).toHaveLength(1);
+      expect(parsedWith.data.router?.judgeFallback?.[0]?.model).toBe("opencode-go/qwen3.8-flash");
+    }
+
+    const withoutFallback = structuredClone(loaded.config);
+    if (withoutFallback.router) {
+      delete withoutFallback.router.judgeFallback;
+    }
+    const parsedWithout = ProfilesConfigSchema.safeParse(withoutFallback);
+    expect(parsedWithout.success).toBe(true);
+    if (parsedWithout.success) {
+      expect(parsedWithout.data.router?.judgeFallback).toBeUndefined();
+    }
   });
 
   it("throws a clear error on invalid JSON or schema", () => {
