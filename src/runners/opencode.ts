@@ -496,7 +496,9 @@ export async function runOpenCode(req: RunRequest): Promise<RunResult> {
       timedOut: res.timedOut,
       exitCode: res.exitCode,
       hasExplicitError: Boolean(parsed.errorText),
-      diagnosticText: `${combinedErrors}\n${parsed.text}`,
+      errorText: combinedErrors,
+      outputText: parsed.text,
+      structuredOutput: parsed.events.length > 0,
     });
 
     const error = res.timedOut
@@ -527,7 +529,8 @@ export async function runOpenCode(req: RunRequest): Promise<RunResult> {
       timedOut: false,
       exitCode: 1,
       hasExplicitError: true,
-      diagnosticText: message,
+      errorText: message,
+      outputText: "",
     });
     return {
       ok: false,

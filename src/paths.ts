@@ -18,6 +18,10 @@ export function hookJudgeCachePath(): string {
   return join(meshHome(), "state", "hook-judge-cache.json");
 }
 
+export function hookTurnStatePath(): string {
+  return join(meshHome(), "state", "hook-turn-state.json");
+}
+
 export function activeRunsPath(): string {
   return join(meshHome(), "state", "active-runs.json");
 }

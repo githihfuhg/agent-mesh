@@ -10,11 +10,16 @@ import { classifyRunResult, runSubprocess } from "./shared.ts";
 export function parseCodexJsonOutput(stdout: string): {
   text: string;
   usage?: RunUsage;
+  errorText?: string;
+  hasError?: boolean;
+  sawJson?: boolean;
 } {
   const trimmed = stdout.trim();
   if (!trimmed) return { text: "" };
 
   const messages: string[] = [];
+  const fatalErrors: string[] = [];
+  const transientErrors: string[] = [];
   let inputTokens = 0;
   let outputTokens = 0;
   let cacheReadTokens = 0;
@@ -22,6 +27,8 @@ export function parseCodexJsonOutput(stdout: string): {
   let reasoningTokens = 0;
   let sawUsage = false;
   let sawJson = false;
+  let sawTurnCompleted = false;
+  let sawTurnFailed = false;
 
   for (const rawLine of trimmed.split(/\r?\n/)) {
     const line = rawLine.trim();
@@ -34,11 +41,41 @@ export function parseCodexJsonOutput(stdout: string): {
     }
     sawJson = true;
 
+    if (ev.type === "turn.failed") {
+      sawTurnFailed = true;
+      const errObj =
+        ev.error && typeof ev.error === "object" ? (ev.error as Record<string, unknown>) : undefined;
+      const errMsg =
+        (typeof errObj?.message === "string" && errObj.message.trim()) ||
+        (typeof ev.message === "string" && ev.message.trim()) ||
+        (typeof ev.error === "string" && ev.error.trim()) ||
+        "Codex turn failed";
+      fatalErrors.push(errMsg);
+    } else if (ev.type === "error") {
+      const errObj =
+        ev.error && typeof ev.error === "object" ? (ev.error as Record<string, unknown>) : undefined;
+      const errMsg =
+        (typeof errObj?.message === "string" && errObj.message.trim()) ||
+        (typeof ev.message === "string" && ev.message.trim()) ||
+        (typeof ev.error === "string" && ev.error.trim()) ||
+        "Codex error";
+      // Codex emits transient reconnect notices as top-level error events that may later recover.
+      if (/\breconnecting\b/i.test(errMsg)) {
+        transientErrors.push(errMsg);
+      } else {
+        fatalErrors.push(errMsg);
+      }
+    }
+
     if (ev.type === "item.completed" && ev.item && typeof ev.item === "object") {
       const item = ev.item as Record<string, unknown>;
       if (item.type === "agent_message" && typeof item.text === "string") {
         messages.push(item.text);
       }
+    }
+
+    if (ev.type === "turn.completed") {
+      sawTurnCompleted = true;
     }
 
     if (ev.type === "turn.completed" && ev.usage && typeof ev.usage === "object") {
@@ -90,9 +127,19 @@ export function parseCodexJsonOutput(stdout: string): {
       }
     : undefined;
 
+  const hasError =
+    sawTurnFailed ||
+    (!sawTurnCompleted && (fatalErrors.length > 0 || transientErrors.length > 0));
+  const collectedErrors = hasError
+    ? [...fatalErrors, ...(fatalErrors.length === 0 ? transientErrors : [])]
+    : [];
+
   return {
     text: messages.length > 0 ? messages.join("\n").trim() : sawJson ? "" : trimmed,
     ...(usage ? { usage } : {}),
+    ...(sawJson ? { sawJson: true } : {}),
+    ...(hasError ? { hasError: true } : {}),
+    ...(collectedErrors.length > 0 ? { errorText: collectedErrors.join("\n") } : {}),
   };
 }
 
@@ -188,19 +235,23 @@ export async function runCodex(req: RunRequest): Promise<RunResult> {
         : {}),
     });
     const parsed = parseCodexJsonOutput(res.stdout);
-    const stdout = parsed.text || res.stdout.trim();
+    const stdout = parsed.text;
     const stderr = res.stderr.trim();
+    const combinedErrors = [stderr, parsed.errorText ?? ""].filter(Boolean).join("\n");
     const classified = classifyRunResult({
       runner: "codex",
       timedOut: res.timedOut,
       exitCode: res.exitCode,
-      diagnosticText: `${stderr}\n${stdout}`,
+      hasExplicitError: Boolean(parsed.hasError || parsed.errorText),
+      errorText: combinedErrors,
+      outputText: stdout,
+      structuredOutput: Boolean(parsed.sawJson),
     });
 
     const error = res.timedOut
       ? `codex exec timed out after ${timeoutMs}ms`
       : !classified.ok
-        ? stderr || stdout || `codex exec exited with code ${res.exitCode}`
+        ? combinedErrors || stdout || `codex exec exited with code ${res.exitCode}`
         : undefined;
 
     return {
@@ -224,7 +275,8 @@ export async function runCodex(req: RunRequest): Promise<RunResult> {
       timedOut: false,
       exitCode: 1,
       hasExplicitError: true,
-      diagnosticText: message,
+      errorText: message,
+      outputText: "",
     });
     return {
       ok: false,

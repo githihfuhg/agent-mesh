@@ -12,6 +12,7 @@ import {
   isDeterministicSkip,
   isSameExecutorModel,
   parseHookJudgeOutput,
+  readLastUserInputStepIndex,
   selectHookJudgeTarget,
 } from "../src/hooks.ts";
 import { loadChatTitles } from "../src/chat-titles.ts";
@@ -1266,5 +1267,182 @@ describe("LLM-judge hooks across 4 harnesses (antigravity, codex, claude, openco
         updatedInput: { runId: "run_123", chatId: "sess-wait-3" },
       },
     });
+  });
+
+  it("keeps subtask mesh_research/mesh_delegate/checker active on same-model coding sessions and deduplicates Antigravity background wakeups", async () => {
+    const cleanEnv = { AGENT_MESH_SUBAGENT: undefined, AGENT_MESH_DISABLE_HOOKS: undefined };
+    const { config } = loadProfiles(profilesFile);
+
+    // Score-4 coding on gemini-4-neon-high matches top-level target, but MUST still actively direct
+    // mesh_research, coder_routine (gemini-4-neon-medium), checker (codex:gpt-6.2-sol), and mesh_monitor.
+    const sameModelCoding = buildHookAdviceFromVerdict(
+      {
+        delegate: true,
+        intent: "coding",
+        score: 4,
+        category: "general",
+        confidence: 0.9,
+        risky: 0.3,
+        reason: "Multi-step migration continuation from handoff plan",
+        source: "judge",
+      },
+      config,
+      {},
+      Date.now(),
+      "antigravity",
+      "gemini-4-neon-high",
+    );
+    expect(sameModelCoding.preferNativeSubagent).toBe(true);
+    expect(sameModelCoding.directive).toContain("same-model rule applies per subtask");
+    expect(sameModelCoding.directive).toContain("mesh_research");
+    expect(sameModelCoding.directive).toContain("coder_routine");
+    expect(sameModelCoding.directive).toContain("antigravity:gemini-4-neon-medium");
+    expect(sameModelCoding.directive).toContain('role: "checker"');
+    expect(sameModelCoding.directive).toContain("codex:gpt-6.2-sol#high");
+    expect(sameModelCoding.directive).toContain("invoke_subagent");
+
+    // End-to-end Antigravity wakeup dedup via transcriptPath:
+    const transcriptFile = join(tempDir, "transcript.jsonl");
+    const turnStateFile = join(tempDir, "hook-turn-state.json");
+    writeFileSync(
+      transcriptFile,
+      [
+        JSON.stringify({ step_index: 0, type: "USER_INPUT", content: "continue migration" }),
+        JSON.stringify({ step_index: 1, type: "SYSTEM_MESSAGE", content: "session start" }),
+      ].join("\n") + "\n",
+      "utf8",
+    );
+    expect(readLastUserInputStepIndex(transcriptFile)).toBe(0);
+
+    const score4Judge = makeMockJudge({
+      delegate: true,
+      intent: "coding",
+      score: 4,
+      category: "general",
+      confidence: 0.9,
+      risky: 0.3,
+      reason: "Multi-step migration continuation",
+    });
+
+    const t0 = 1_800_000_000_000;
+    const firstTurn = (await evaluateHookPayloadAsync(
+      "antigravity",
+      {
+        conversationId: "conv-wakeup-1",
+        modelName: "gemini-4-neon-high",
+        invocationNum: 0,
+        lastUserInput: "docs/plans/handoff.md continue migration",
+        transcriptPath: transcriptFile,
+      },
+      {
+        env: cleanEnv,
+        profilesPath: profilesFile,
+        quotaPath: quotaFile,
+        cachePath: cacheFile,
+        turnStatePath: turnStateFile,
+        now: t0,
+        runJudgeFn: score4Judge.fn,
+      },
+    )) as { injectSteps?: Array<{ systemMessage?: { systemMessage?: string } }> };
+
+    expect(score4Judge.getCalls()).toBe(1);
+    const firstMsg = firstTurn.injectSteps?.[0]?.systemMessage?.systemMessage ?? "";
+    expect(firstMsg).toContain("conv-wakeup-1");
+    expect(firstMsg).toContain("call `mesh_monitor` in parallel with your first");
+    expect(firstMsg).not.toContain("If you call any mesh_* tools");
+
+    // Background task wakes up 5 minutes later (past 3m cache TTL) with invocationNum: 0,
+    // same lastUserInput, and NO new USER_INPUT step in transcript.jsonl -> suppressed cleanly!
+    const wakeupOut = await evaluateHookPayloadAsync(
+      "antigravity",
+      {
+        conversationId: "conv-wakeup-1",
+        modelName: "gemini-4-neon-high",
+        invocationNum: 0,
+        lastUserInput: "docs/plans/handoff.md continue migration",
+        transcriptPath: transcriptFile,
+      },
+      {
+        env: cleanEnv,
+        profilesPath: profilesFile,
+        quotaPath: quotaFile,
+        cachePath: cacheFile,
+        turnStatePath: turnStateFile,
+        now: t0 + 5 * 60_000,
+        runJudgeFn: score4Judge.fn,
+      },
+    );
+    expect(wakeupOut).toEqual({});
+    expect(score4Judge.getCalls()).toBe(1);
+
+    // User sends a genuine second message (even identical text!) at step_index: 65 -> runs again!
+    writeFileSync(
+      transcriptFile,
+      [
+        JSON.stringify({ step_index: 0, type: "USER_INPUT", content: "continue migration" }),
+        JSON.stringify({ step_index: 64, type: "SYSTEM_MESSAGE", content: "task done" }),
+        JSON.stringify({ step_index: 65, type: "USER_INPUT", content: "continue migration" }),
+      ].join("\n") + "\n",
+      "utf8",
+    );
+    const secondUserTurn = (await evaluateHookPayloadAsync(
+      "antigravity",
+      {
+        conversationId: "conv-wakeup-1",
+        modelName: "gemini-4-neon-high",
+        invocationNum: 0,
+        lastUserInput: "docs/plans/handoff.md continue migration",
+        transcriptPath: transcriptFile,
+      },
+      {
+        env: cleanEnv,
+        profilesPath: profilesFile,
+        quotaPath: quotaFile,
+        cachePath: cacheFile,
+        turnStatePath: turnStateFile,
+        now: t0 + 6 * 60_000,
+        runJudgeFn: score4Judge.fn,
+      },
+    )) as { injectSteps?: Array<{ systemMessage?: { systemMessage?: string } }> };
+    expect(score4Judge.getCalls()).toBe(2);
+    expect(secondUserTurn.injectSteps).toHaveLength(1);
+
+    // Non-finite step_index is ignored and overlapping hooks cannot regress step index
+    writeFileSync(
+      transcriptFile,
+      [
+        JSON.stringify({ step_index: 65, type: "USER_INPUT", content: "ok" }),
+        '{"step_index":1e309,"type":"USER_INPUT","content":"bad"}',
+      ].join("\n") + "\n",
+      "utf8",
+    );
+    expect(readLastUserInputStepIndex(transcriptFile)).toBe(65);
+
+    // On antigravity-100, Score 2 on gemini-4-hydrogen-high has no lower tier that differs,
+    // so it recommends explicit role: "coder_routine" (neon-medium) instead of autoRoute: true.
+    applyPreset("antigravity-100", {
+      profilesPath: profilesFile,
+      userDir: join(tempDir, "presets"),
+    });
+    const { config: agy100 } = loadProfiles(profilesFile);
+    const score2Hydrogen = buildHookAdviceFromVerdict(
+      {
+        delegate: true,
+        intent: "coding",
+        score: 2,
+        category: "general",
+        confidence: 0.9,
+        risky: 0.1,
+        reason: "Small isolated test edit",
+        source: "judge",
+      },
+      agy100,
+      {},
+      Date.now(),
+      "antigravity",
+      "gemini-4-hydrogen-high",
+    );
+    expect(score2Hydrogen.directive).toContain('role: "coder_routine"');
+    expect(score2Hydrogen.directive).not.toContain("autoRoute: true");
   });
 });

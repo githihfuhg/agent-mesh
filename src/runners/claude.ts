@@ -209,7 +209,9 @@ export async function runClaude(req: RunRequest): Promise<RunResult> {
       timedOut: res.timedOut,
       exitCode: res.exitCode,
       hasExplicitError: parsed.isError,
-      diagnosticText: `${stderr}\n${parsed.text}`,
+      errorText: stderr,
+      outputText: parsed.text,
+      structuredOutput: parsed.raw !== undefined,
     });
 
     const error = res.timedOut
@@ -240,7 +242,8 @@ export async function runClaude(req: RunRequest): Promise<RunResult> {
       timedOut: false,
       exitCode: 1,
       hasExplicitError: true,
-      diagnosticText: message,
+      errorText: message,
+      outputText: "",
     });
     return {
       ok: false,

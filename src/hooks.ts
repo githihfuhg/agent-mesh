@@ -1,3 +1,14 @@
+import {
+  closeSync,
+  existsSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  readSync,
+  renameSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { dirname, join } from "node:path";
 import {
   fetchAntigravityConversationTitle,
@@ -6,9 +17,10 @@ import {
 } from "./chat-titles.ts";
 import { loadProfiles, resolveRouterConfig } from "./config.ts";
 import { resolveNativeSubagentName } from "./opencode-sync.ts";
-import { chatTitlesPath } from "./paths.ts";
+import { chatTitlesPath, hookTurnStatePath } from "./paths.ts";
 import { isCoolingDown, loadQuotaState } from "./quota.ts";
 import {
+  judgeCacheKey,
   lookupCachedJudge,
   saveCachedJudge,
   type ParsedJudge,
@@ -49,6 +61,108 @@ export interface HookRoutingAdvice {
 
 const MAX_HOOK_PROMPT_CHARS = 4_000;
 const DEFAULT_HOOK_JUDGE_TIMEOUT_MS = 12_000;
+const TRANSCRIPT_TAIL_BYTES = 512 * 1024;
+const MAX_TURN_STATE_ENTRIES = 200;
+
+interface HookTurnStateEntry {
+  lastUserStepIndex: number;
+  lastPromptKey: string;
+  updatedAt: number;
+}
+
+export function readLastUserInputStepIndex(transcriptPath: string): number | null {
+  try {
+    if (!transcriptPath || !existsSync(transcriptPath)) return null;
+    const stats = statSync(transcriptPath);
+    if (!stats.isFile() || stats.size === 0) {
+      return null;
+    }
+
+    const scanText = (text: string): number | null => {
+      const lines = text.split(/\r?\n/);
+      for (let i = lines.length - 1; i >= 0; i -= 1) {
+        const line = lines[i]!;
+        if (!line.includes('"USER_INPUT"')) continue;
+        try {
+          const parsed = JSON.parse(line) as { type?: unknown; step_index?: unknown };
+          if (
+            parsed.type === "USER_INPUT" &&
+            typeof parsed.step_index === "number" &&
+            Number.isFinite(parsed.step_index)
+          ) {
+            return parsed.step_index;
+          }
+        } catch {
+          // Ignore malformed/partial lines.
+        }
+      }
+      return null;
+    };
+
+    if (stats.size <= TRANSCRIPT_TAIL_BYTES) {
+      return scanText(readFileSync(transcriptPath, "utf8"));
+    }
+
+    // Large transcript: read tail window first, then expand backward if USER_INPUT was earlier.
+    const fd = openSync(transcriptPath, "r");
+    try {
+      let end = stats.size;
+      while (end > 0) {
+        const start = Math.max(0, end - TRANSCRIPT_TAIL_BYTES);
+        const len = end - start;
+        const buf = Buffer.allocUnsafe(len);
+        const bytesRead = readSync(fd, buf, 0, len, start);
+        if (bytesRead <= 0) break;
+        const chunk = buf.subarray(0, bytesRead).toString("utf8");
+        const found = scanText(chunk);
+        if (found !== null) return found;
+        end = start;
+      }
+    } finally {
+      closeSync(fd);
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function loadHookTurnState(filePath: string): Record<string, HookTurnStateEntry> {
+  if (!existsSync(filePath)) return {};
+  try {
+    const raw = JSON.parse(readFileSync(filePath, "utf8")) as unknown;
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+    return raw as Record<string, HookTurnStateEntry>;
+  } catch {
+    return {};
+  }
+}
+
+function upsertHookTurnState(
+  chatId: string,
+  entry: HookTurnStateEntry,
+  filePath: string,
+): void {
+  try {
+    const current = loadHookTurnState(filePath);
+    const prev = current[chatId];
+    // Never let an older/slower hook invocation regress a newer step index.
+    if (prev && prev.lastUserStepIndex > entry.lastUserStepIndex) {
+      return;
+    }
+    current[chatId] = entry;
+    const entries = Object.entries(current)
+      .sort((a, b) => (b[1]?.updatedAt ?? 0) - (a[1]?.updatedAt ?? 0))
+      .slice(0, MAX_TURN_STATE_ENTRIES);
+    const trimmed = Object.fromEntries(entries);
+    mkdirSync(dirname(filePath), { recursive: true });
+    const tmpPath = `${filePath}.${process.pid}.${Date.now().toString(36)}.tmp`;
+    writeFileSync(tmpPath, `${JSON.stringify(trimmed, null, 2)}\n`, "utf8");
+    renameSync(tmpPath, filePath);
+  } catch {
+    // Non-fatal state write failure.
+  }
+}
 
 // Only explicit user opt-outs are checked deterministically; all semantic
 // routing is performed by the configured LLM judge regardless of language.
@@ -687,12 +801,31 @@ export function buildHookAdviceFromVerdict(
   }
 
   if (isSameExecutorModel(harness, callerModel, tierTargetObj)) {
+    const coderRoutineTarget = config.roles.coder_routine?.chain[0];
+    const coderRoutinePrimary = formatTarget(coderRoutineTarget);
+    const checkerPrimary = formatTarget(config.roles.checker?.chain[0]);
+    const hasDifferentRoutineRole = !isSameExecutorModel(harness, callerModel, coderRoutineTarget);
+    const lowerScoreLevels = (["2", "3"] as const).filter(
+      (lvl) => Number(lvl) < effectiveCodingScore,
+    );
+    const hasDifferentLowerTier =
+      router.enabled &&
+      lowerScoreLevels.some(
+        (lvl) => !isSameExecutorModel(harness, callerModel, router.scoreMap[lvl]?.target),
+      );
+    const routineDelegationHint = hasDifferentLowerTier && hasDifferentRoutineRole
+      ? ` Still delegate scoped/routine subtasks (Score 2-3: porting commits, localized fixes, tests, docs) via \`mesh_delegate\` (\`autoRoute: true\` or \`role: "coder_routine"\`, primary: ${coderRoutinePrimary}) and parallel isolated edits with \`worktree: true\`; reserve ${nativeHint} only for complex subtasks whose own target matches ${callerModel}.`
+      : hasDifferentRoutineRole
+        ? ` Still delegate routine subtasks whose target differs via \`mesh_delegate\` (\`role: "coder_routine"\`, primary: ${coderRoutinePrimary}) and parallel isolated edits with \`worktree: true\`; reserve ${nativeHint} for subtasks whose own target matches ${callerModel}.`
+        : hasDifferentLowerTier
+          ? ` Still delegate lower-complexity subtasks via \`mesh_delegate\` (\`autoRoute: true\`) and parallel isolated edits with \`worktree: true\`; reserve ${nativeHint} for subtasks whose own target matches ${callerModel}.`
+          : ` Use \`mesh_delegate\` whenever you need isolated \`worktree: true\` or a different model/provider, and prefer ${nativeHint} for subtasks whose target matches ${callerModel}.`;
     return {
       intent: "coding",
       recommendedRole: router.enabled ? "auto" : "coder_routine",
       preferNativeSubagent: true,
       verdict,
-      directive: `[agent-mesh judge | ${presetTag} | ${effectiveScoreTag} -> ${tierTarget}] Engineering task detected.${reasonNote} Target ${tierTarget} matches your current executor model (${callerModel}). Offload broad exploration to \`mesh_research\` (${researchPrimary}), and prefer ${nativeHint} for implementation instead of a redundant MCP subprocess (use \`mesh_delegate\` when delegating to a different model/provider or \`role: "checker"\`).${statusNote}`,
+      directive: `[agent-mesh judge | ${presetTag} | ${effectiveScoreTag} -> ${tierTarget}] Engineering task detected.${reasonNote} Top-level target ${tierTarget} matches your current executor model (${callerModel}), but the same-model rule applies per subtask, not to the whole session: offload multi-file/diff/log exploration to \`mesh_research\` (${researchPrimary}) instead of reading many files inline.${routineDelegationHint} Delegate independent code/spec reviews to \`mesh_delegate\` (\`role: "checker"\`, primary: ${checkerPrimary}).${statusNote}`,
     };
   }
 
@@ -716,9 +849,14 @@ function formatHarnessHookOutput(
 ): Record<string, unknown> {
   if (!advice.directive) return {};
 
+  const isPureNativeSingleIntent =
+    Boolean(advice.preferNativeSubagent) &&
+    advice.intent !== "coding" &&
+    advice.intent !== "general";
+
   const directive = chatId
     ? harness === "antigravity"
-      ? advice.preferNativeSubagent
+      ? isPureNativeSingleIntent
         ? `${advice.directive} If you call any mesh_* tools in this chat, pass \`chatId: "${chatId}"\` and call \`mesh_monitor\` in parallel.`
         : `${advice.directive} Pass \`chatId: "${chatId}"\` on mesh_* tool calls, and call \`mesh_monitor\` in parallel with your first \`mesh_research\`/\`mesh_delegate\` in this chat so the Agent Mesh side pane binds automatically.`
       : `${advice.directive} Pass \`chatId: "${chatId}"\` on mesh_* tool calls.`
@@ -762,6 +900,7 @@ export async function evaluateHookPayloadAsync(
     profilesPath?: string;
     quotaPath?: string;
     cachePath?: string;
+    turnStatePath?: string;
     titlesPath?: string;
     fetchHostTitleFn?: (chatId: string) => Promise<string | null>;
     now?: number;
@@ -795,6 +934,58 @@ export async function evaluateHookPayloadAsync(
   const effectiveTitlesPath =
     opts?.titlesPath ??
     (opts?.cachePath ? join(dirname(opts.cachePath), "chat-titles.json") : chatTitlesPath());
+  const effectiveTurnStatePath =
+    opts?.turnStatePath ??
+    (opts?.cachePath ? join(dirname(opts.cachePath), "hook-turn-state.json") : hookTurnStatePath());
+  const now = opts?.now ?? Date.now();
+
+  // Antigravity resets invocationNum to 0 on background-task wakeups while keeping lastUserInput
+  // unchanged. Suppress duplicate judge calls and banner spam when the latest USER_INPUT step in
+  // transcriptPath and prompt hash match the turn we already evaluated for this conversation.
+  let antigravityTurnDedup:
+    | { chatId: string; lastUserStepIndex: number; lastPromptKey: string }
+    | null = null;
+  if (
+    harness === "antigravity" &&
+    chatId &&
+    prompt &&
+    typeof payload.transcriptPath === "string" &&
+    payload.transcriptPath.trim().length > 0
+  ) {
+    const lastUserStepIndex = readLastUserInputStepIndex(payload.transcriptPath.trim());
+    if (lastUserStepIndex !== null) {
+      const lastPromptKey = judgeCacheKey(prompt);
+      const turnState = loadHookTurnState(effectiveTurnStatePath);
+      const prev = turnState[chatId];
+      if (
+        prev &&
+        prev.lastUserStepIndex === lastUserStepIndex &&
+        prev.lastPromptKey === lastPromptKey
+      ) {
+        return {};
+      }
+      antigravityTurnDedup = { chatId, lastUserStepIndex, lastPromptKey };
+    }
+  }
+
+  const recordHandledTurn = () => {
+    if (!antigravityTurnDedup) return;
+    upsertHookTurnState(
+      antigravityTurnDedup.chatId,
+      {
+        lastUserStepIndex: antigravityTurnDedup.lastUserStepIndex,
+        lastPromptKey: antigravityTurnDedup.lastPromptKey,
+        updatedAt: now,
+      },
+      effectiveTurnStatePath,
+    );
+  };
+
+  // Record immediately once claimed so overlapping hook processes for the same user turn
+  // do not race and invoke the LLM judge twice.
+  if (antigravityTurnDedup) {
+    recordHandledTurn();
+  }
 
   // Record an immediate prompt-derived fallback title if this chat has no title yet.
   if (chatId && prompt) {
@@ -828,6 +1019,7 @@ export async function evaluateHookPayloadAsync(
 
   if (!prompt || isDeterministicSkip(prompt)) {
     await persistHostTitle();
+    recordHandledTurn();
     return {};
   }
 
@@ -839,7 +1031,6 @@ export async function evaluateHookPayloadAsync(
     return {};
   }
 
-  const now = opts?.now ?? Date.now();
   const quota = loadQuotaState(opts?.quotaPath);
 
   // 1. Check short-TTL cache first (0ms hit on retries or identical prompts).
@@ -855,6 +1046,7 @@ export async function evaluateHookPayloadAsync(
       });
     }
     await persistHostTitle();
+    recordHandledTurn();
     const cachedVerdict: HookJudgeVerdict = {
       delegate: cached.delegate ?? cached.intent !== "skip",
       intent: VALID_INTENTS.has(cached.intent as HookIntent)
@@ -903,6 +1095,7 @@ export async function evaluateHookPayloadAsync(
       });
     }
     await persistHostTitle();
+    recordHandledTurn();
     const parsedForCache: ParsedJudge = {
       score: verdict.score,
       category: verdict.category,
@@ -925,6 +1118,7 @@ export async function evaluateHookPayloadAsync(
   }
 
   await persistHostTitle();
+  recordHandledTurn();
 
   // 3. Fail-open fallback: if the judge timed out or errored on a substantive
   // message, emit a neutral global routing reminder instead of silently skipping.

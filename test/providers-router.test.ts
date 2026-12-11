@@ -15,8 +15,10 @@ import {
   recordAuthError,
 } from "../src/quota.ts";
 import { applyRouterPolicy, parseJudgeOutput } from "../src/router.ts";
-import { parseAgyJsonOutput, parseAgyModelsOutput } from "../src/runners/antigravity.ts";
+import { buildAntigravityRunArgs, parseAgyJsonOutput, parseAgyModelsOutput } from "../src/runners/antigravity.ts";
+import { parseCodexJsonOutput } from "../src/runners/codex.ts";
 import { executeWithFallback } from "../src/runners/index.ts";
+import { classifyRunResult } from "../src/runners/shared.ts";
 import type { RunnerTarget } from "../src/types.ts";
 
 describe("providers, auth errors & complexity router", () => {
@@ -303,5 +305,175 @@ Available models:
 
     expect(authErr.authStatus).toBe("auth_error");
     expect(authErr.authDetail).toBe("Please sign in with agy");
+  });
+
+  it("never misclassifies successful assistant output mentioning auth/rate-limit terms and catches real/silent failures accurately", () => {
+    // 1. Successful structured opencode research report mentioning 401/403/429/rate_limit/ENOENT + harmless stderr warning
+    const okResearch = classifyRunResult({
+      runner: "opencode",
+      timedOut: false,
+      exitCode: 0,
+      hasExplicitError: false,
+      errorText: "! permission requested: external_directory (/Users/x/.agent-mesh/*); auto-rejecting",
+      outputText:
+        "## Findings\n- src/quota.ts:12 checks 401 / 403 / authError / token expired / 429 rate_limit / ENOENT.",
+      structuredOutput: true,
+    });
+    expect(okResearch).toEqual({ ok: true, errorKind: "none", rateLimited: false });
+
+    // 2. Plain-text CLI error printed to stdout with exit 0 -> still caught as auth_error
+    const plainAuth = classifyRunResult({
+      runner: "opencode",
+      timedOut: false,
+      exitCode: 0,
+      hasExplicitError: false,
+      errorText: "",
+      outputText: "HTTP 401 Unauthorized",
+      structuredOutput: false,
+    });
+    expect(plainAuth).toEqual({
+      ok: false,
+      errorKind: "auth_error",
+      rateLimited: false,
+      authFixCommand: "opencode auth login",
+    });
+
+    // 3. Fatal stderr error with exit 0 is NOT masked by partial output
+    const maskedStderr = classifyRunResult({
+      runner: "opencode",
+      timedOut: false,
+      exitCode: 0,
+      hasExplicitError: false,
+      errorText: "HTTP 429 Too Many Requests",
+      outputText: "Finished reading two files.",
+      structuredOutput: true,
+    });
+    expect(maskedStderr).toEqual({ ok: false, errorKind: "rate_limited", rateLimited: true });
+
+    // 4. Failed run with terminal 429 in errorText + partial prose mentioning ENOENT/401 -> stays rate_limited
+    const partialProse = classifyRunResult({
+      runner: "codex",
+      timedOut: false,
+      exitCode: 1,
+      hasExplicitError: true,
+      errorText: "HTTP 429 Too Many Requests",
+      outputText: "The docs mention ENOENT and HTTP 401 errors.",
+      structuredOutput: true,
+    });
+    expect(partialProse).toEqual({ ok: false, errorKind: "rate_limited", rateLimited: true });
+
+    // 5. Headless agy exit 0 with EMPTY stdout and jetski permission denial on stderr -> execution_error (NOT ok!)
+    const agyDenied = classifyRunResult({
+      runner: "antigravity",
+      timedOut: false,
+      exitCode: 0,
+      hasExplicitError: false,
+      errorText:
+        'jetski: no output produced — a tool required the "command" permission that headless mode cannot prompt for, so it was auto-denied.',
+      outputText: "",
+      structuredOutput: false,
+    });
+    expect(agyDenied).toEqual({ ok: false, errorKind: "execution_error", rateLimited: false });
+
+    // 6. Empty successful response with benign stderr warning stays ok
+    const benignEmpty = classifyRunResult({
+      runner: "claude",
+      timedOut: false,
+      exitCode: 0,
+      hasExplicitError: false,
+      errorText: "warning: optional plugin unavailable",
+      outputText: "",
+      structuredOutput: true,
+    });
+    expect(benignEmpty).toEqual({ ok: true, errorKind: "none", rateLimited: false });
+
+    // 7. buildAntigravityRunArgs enforces read-only sandbox + deny write_file(*) in plan mode, never bypasses approvals
+    const agyPlanArgs = buildAntigravityRunArgs("/opt/homebrew/bin/agy", {
+      prompt: "Inspect repo",
+      cwd: tempHome,
+      target: { runner: "antigravity", model: "gemini-4-hydrogen-low" },
+      readOnly: true,
+    });
+    expect(agyPlanArgs).not.toContain("--dangerously-skip-permissions");
+    expect(agyPlanArgs).toContain("--mode");
+    expect(agyPlanArgs).toContain("plan");
+    expect(agyPlanArgs).toContain("--sandbox");
+    const settingsIdx = agyPlanArgs.indexOf("--settings");
+    expect(settingsIdx).toBeGreaterThan(-1);
+    const parsedSettings = JSON.parse(agyPlanArgs[settingsIdx + 1]!) as {
+      permissions: { allow: string[]; deny: string[] };
+    };
+    expect(parsedSettings.permissions.deny).toContain("write_file(*)");
+    expect(parsedSettings.permissions.allow).toContain("command(rg)");
+
+    const agyWriteArgs = buildAntigravityRunArgs("/opt/homebrew/bin/agy", {
+      prompt: "Edit code",
+      cwd: tempHome,
+      target: { runner: "antigravity", model: "gemini-4-neon-medium" },
+      readOnly: false,
+    });
+    expect(agyWriteArgs).not.toContain("--dangerously-skip-permissions");
+    expect(agyWriteArgs).toContain("--mode");
+    expect(agyWriteArgs).toContain("auto");
+    expect(agyWriteArgs).toContain("--sandbox");
+
+    // 8. parseAgyJsonOutput handles non-SUCCESS statuses, error detail, and nested NDJSON results
+    const agyErr = parseAgyJsonOutput(
+      JSON.stringify({ status: "ERROR", response: "", error: "HTTP 429 Too Many Requests" }),
+    );
+    expect(agyErr.isError).toBe(true);
+    expect(agyErr.errorText).toBe("HTTP 429 Too Many Requests");
+    expect(
+      classifyRunResult({
+        runner: "antigravity",
+        timedOut: false,
+        exitCode: 0,
+        hasExplicitError: agyErr.isError,
+        errorText: agyErr.errorText ?? "",
+        outputText: agyErr.text,
+        structuredOutput: Boolean(agyErr.sawJson),
+      }),
+    ).toEqual({ ok: false, errorKind: "rate_limited", rateLimited: true });
+
+    const agyCanceled = parseAgyJsonOutput(JSON.stringify({ status: "CANCELED", response: "" }));
+    expect(agyCanceled.isError).toBe(true);
+
+    const agyNdjsonNested = parseAgyJsonOutput(
+      [
+        JSON.stringify({ event: "init" }),
+        JSON.stringify({
+          event: "result",
+          result: { status: "INTERRUPTED", response: "", error: "401 unauthorized" },
+        }),
+      ].join("\n"),
+    );
+    expect(agyNdjsonNested.isError).toBe(true);
+    expect(agyNdjsonNested.errorText).toBe("401 unauthorized");
+
+    // 9. parseCodexJsonOutput ignores recovered reconnect notices, catches message-less turn.failed,
+    // and keeps sawJson empty text separate from raw progress JSON.
+    const recovered = parseCodexJsonOutput(
+      [
+        JSON.stringify({ type: "error", message: "Reconnecting... 1/5 (HTTP 429 Too Many Requests)" }),
+        JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: "Done" } }),
+        JSON.stringify({ type: "turn.completed" }),
+      ].join("\n"),
+    );
+    expect(recovered.hasError).toBeUndefined();
+    expect(recovered.errorText).toBeUndefined();
+    expect(recovered.text).toBe("Done");
+
+    const messageLessFail = parseCodexJsonOutput(
+      [
+        JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: "Partial" } }),
+        JSON.stringify({ type: "turn.failed" }),
+      ].join("\n"),
+    );
+    expect(messageLessFail.hasError).toBe(true);
+    expect(messageLessFail.errorText).toBe("Codex turn failed");
+
+    const progressOnly = parseCodexJsonOutput(JSON.stringify({ type: "turn.started" }));
+    expect(progressOnly.sawJson).toBe(true);
+    expect(progressOnly.text).toBe("");
   });
 });

@@ -93,10 +93,27 @@ function extractAgyUsage(parsed: Record<string, unknown>): RunUsage | undefined 
   };
 }
 
+function extractAgyErrorDetail(obj: Record<string, unknown> | undefined): string | undefined {
+  if (!obj) return undefined;
+  if (typeof obj.error === "string" && obj.error.trim()) return obj.error.trim();
+  const errRec = asObj(obj.error);
+  if (typeof errRec?.message === "string" && errRec.message.trim()) return errRec.message.trim();
+  if (typeof obj.message === "string" && obj.is_error === true && obj.message.trim()) {
+    return obj.message.trim();
+  }
+  return undefined;
+}
+
+function isAgyFailureStatus(status: unknown): boolean {
+  return typeof status === "string" && status.trim().length > 0 && !/^success$/i.test(status.trim());
+}
+
 export function parseAgyJsonOutput(stdout: string): {
   text: string;
   usage?: RunUsage;
   isError: boolean;
+  errorText?: string;
+  sawJson?: boolean;
   raw?: unknown;
 } {
   const trimmed = stdout.trim();
@@ -104,22 +121,45 @@ export function parseAgyJsonOutput(stdout: string): {
 
   try {
     const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+    const resultObj = asObj(parsed.result);
     const text =
       typeof parsed.result === "string"
         ? parsed.result
-        : typeof parsed.text === "string"
-          ? parsed.text
-          : typeof parsed.response === "string"
-            ? parsed.response
-            : trimmed;
-    const isError = parsed.is_error === true || parsed.error !== undefined;
+        : typeof resultObj?.response === "string"
+          ? resultObj.response
+          : typeof resultObj?.text === "string"
+            ? resultObj.text
+            : typeof parsed.text === "string"
+              ? parsed.text
+              : typeof parsed.response === "string"
+                ? parsed.response
+                : "";
+    const isError =
+      parsed.is_error === true ||
+      parsed.error !== undefined ||
+      isAgyFailureStatus(parsed.status) ||
+      resultObj?.is_error === true ||
+      resultObj?.error !== undefined ||
+      isAgyFailureStatus(resultObj?.status);
+    const errorText =
+      extractAgyErrorDetail(parsed) ??
+      extractAgyErrorDetail(resultObj) ??
+      (isError && typeof parsed.status === "string" ? `agy status: ${parsed.status}` : undefined);
     const usage = extractAgyUsage(parsed);
 
-    return { text, ...(usage ? { usage } : {}), isError, raw: parsed };
+    return {
+      text,
+      ...(usage ? { usage } : {}),
+      isError,
+      ...(errorText ? { errorText } : {}),
+      sawJson: true,
+      raw: parsed,
+    };
   } catch {
     // Support stream-json NDJSON fallback
     const lines = trimmed.split(/\r?\n/);
     const chunks: string[] = [];
+    const errors: string[] = [];
     const events: unknown[] = [];
     let isError = false;
     let lastUsage: RunUsage | undefined;
@@ -127,11 +167,32 @@ export function parseAgyJsonOutput(stdout: string): {
       try {
         const obj = JSON.parse(line) as Record<string, unknown>;
         events.push(obj);
-        if (obj.is_error === true || obj.type === "error") isError = true;
+        const resultObj = asObj(obj.result);
+        const eventError =
+          obj.is_error === true ||
+          obj.type === "error" ||
+          obj.error !== undefined ||
+          isAgyFailureStatus(obj.status) ||
+          resultObj?.is_error === true ||
+          resultObj?.error !== undefined ||
+          isAgyFailureStatus(resultObj?.status);
+        if (eventError) {
+          isError = true;
+          const detail =
+            extractAgyErrorDetail(obj) ??
+            extractAgyErrorDetail(resultObj) ??
+            (isAgyFailureStatus(obj.status)
+              ? `agy status: ${String(obj.status)}`
+              : isAgyFailureStatus(resultObj?.status)
+                ? `agy status: ${String(resultObj?.status)}`
+                : undefined);
+          if (detail) errors.push(detail);
+        }
         if (typeof obj.result === "string") chunks.push(obj.result);
-        else if (typeof asObj(obj.result)?.text === "string") {
-          chunks.push(asObj(obj.result)!.text as string);
-        } else if (typeof obj.text === "string") chunks.push(obj.text);
+        else if (typeof resultObj?.response === "string") chunks.push(resultObj.response);
+        else if (typeof resultObj?.text === "string") chunks.push(resultObj.text);
+        else if (typeof obj.response === "string") chunks.push(obj.response);
+        else if (typeof obj.text === "string") chunks.push(obj.text);
         const u = extractAgyUsage(obj);
         if (u) {
           // Merge so a cost-only trailing event cannot erase an earlier token breakdown.
@@ -143,15 +204,42 @@ export function parseAgyJsonOutput(stdout: string): {
     }
     if (events.length > 0) {
       return {
-        text: chunks.join("").trim() || trimmed,
+        text: chunks.join("").trim(),
         ...(lastUsage ? { usage: lastUsage } : {}),
         isError,
+        ...(errors.length > 0 ? { errorText: errors.join("\n") } : {}),
+        sawJson: true,
         raw: events,
       };
     }
-    return { text: trimmed, isError: false };
+    return { text: trimmed, isError: false, sawJson: false };
   }
 }
+
+const AGY_READ_ONLY_SETTINGS = JSON.stringify({
+  permissions: {
+    allow: [
+      "read_file(*)",
+      "command(ls)",
+      "command(rg)",
+      "command(grep)",
+      "command(find)",
+      "command(cat)",
+      "command(head)",
+      "command(tail)",
+      "command(wc)",
+      "command(stat)",
+      "command(file)",
+      "command(git status)",
+      "command(git diff)",
+      "command(git log)",
+      "command(git show)",
+      "command(git branch)",
+      "command(git rev-parse)",
+    ],
+    deny: ["write_file(*)"],
+  },
+});
 
 export function buildAntigravityRunArgs(
   binary: string,
@@ -167,7 +255,12 @@ export function buildAntigravityRunArgs(
     args.push("--effort", req.target.variant);
   }
   if (req.readOnly) {
-    args.push("--mode", "plan");
+    // Enforce a strict read-only boundary in headless mode: keep plan mode + terminal sandbox,
+    // deny all file writes, and allow only read-only inspection commands without bypassing approvals.
+    args.push("--mode", "plan", "--sandbox", "--settings", AGY_READ_ONLY_SETTINGS);
+  } else {
+    // Auto-approve workspace edits and safe sandboxed commands in headless coding mode.
+    args.push("--mode", "auto", "--sandbox");
   }
   for (const dir of collectExternalAttachmentDirs(req.attachments, req.cwd)) {
     args.push("--add-dir", dir);
@@ -209,18 +302,21 @@ export async function runAntigravity(req: RunRequest): Promise<RunResult> {
     });
     const parsed = parseAgyJsonOutput(res.stdout);
     const stderr = res.stderr.trim();
+    const combinedErrors = [stderr, parsed.errorText ?? ""].filter(Boolean).join("\n");
     const classified = classifyRunResult({
       runner: "antigravity",
       timedOut: res.timedOut,
       exitCode: res.exitCode,
       hasExplicitError: parsed.isError,
-      diagnosticText: `${stderr}\n${parsed.text}`,
+      errorText: combinedErrors,
+      outputText: parsed.text,
+      structuredOutput: Boolean(parsed.sawJson),
     });
 
     const error = res.timedOut
       ? `agy timed out after ${timeoutMs}ms`
       : !classified.ok
-        ? stderr || (parsed.isError ? parsed.text : `agy exited with code ${res.exitCode}`)
+        ? combinedErrors || (parsed.isError ? parsed.text : `agy exited with code ${res.exitCode}`)
         : undefined;
 
     return {
@@ -228,7 +324,7 @@ export async function runAntigravity(req: RunRequest): Promise<RunResult> {
       runner: "antigravity",
       ...(req.target.model ? { model: req.target.model } : {}),
       ...(req.target.variant ? { variant: req.target.variant } : {}),
-      output: parsed.text || stderr,
+      output: parsed.text || combinedErrors,
       ...(parsed.raw ? { rawEvents: Array.isArray(parsed.raw) ? parsed.raw : [parsed.raw] } : {}),
       durationMs: res.durationMs,
       exitCode: res.exitCode,
@@ -245,7 +341,8 @@ export async function runAntigravity(req: RunRequest): Promise<RunResult> {
       timedOut: false,
       exitCode: 1,
       hasExplicitError: true,
-      diagnosticText: message,
+      errorText: message,
+      outputText: "",
     });
     return {
       ok: false,
