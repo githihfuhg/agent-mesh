@@ -801,4 +801,71 @@ describe("Agent Mesh MCP App incremental DOM view", () => {
     expect(renameInline.hidden).toBe(true);
     expect(renameBtn.hidden).toBe(false);
   });
+
+  it("renders manual chat picker in unbound card when active chats exist and calls onBindSpecificChat", () => {
+    const { root, rawRoot, doc } = createFakeDoc();
+    const picked: string[] = [];
+    const view = createSubagentsView(
+      root,
+      {
+        onSelectRun: () => {},
+        onSelectFilter: () => {},
+        onBindSpecificChat: (chatId) => {
+          picked.push(chatId);
+        },
+        onSelectTab: () => {},
+        onLoadFullLog: () => {},
+        onAttachRun: () => {},
+        onCloseDetail: () => {},
+        onOpenFile: () => {},
+        onRefresh: () => {},
+        onSwitchPreset: () => {},
+      },
+      doc,
+    );
+
+    const picker = rawRoot.querySelector(".unbound-picker")!;
+    const select = rawRoot.querySelector("#unbound-chat-select")!;
+
+    // Hidden when no bindable chats are known
+    view.sync(makeState({ scope: "chat", chatId: null, needsChatId: true, chats: [] }));
+    expect(picker.hidden).toBe(true);
+
+    // Shown when bindable chats exist (excluding unassigned null chatId)
+    view.sync(
+      makeState({
+        scope: "chat",
+        chatId: null,
+        needsChatId: true,
+        canSendMessage: true,
+        chats: [
+          {
+            chatId: "chat-rust",
+            label: "Rust Backend Migration · vpn_gateway",
+            runningCount: 2,
+            totalCount: 3,
+            lastActivityAt: "2026-12-11T18:27:00.000Z",
+          },
+          {
+            chatId: null,
+            label: "Unassigned / CLI",
+            runningCount: 0,
+            totalCount: 1,
+            lastActivityAt: "2026-12-11T18:20:00.000Z",
+          },
+        ],
+      }),
+    );
+    expect(picker.hidden).toBe(false);
+    expect(select.children).toHaveLength(2);
+    expect(select.children[1]?.value).toBe("chat-rust");
+    expect(select.children[1]?.textContent).toContain("2 running");
+
+    select.value = "chat-rust";
+    for (const fn of select.listeners.get("change") ?? []) {
+      fn({});
+    }
+    expect(picked).toEqual(["chat-rust"]);
+    expect(select.value).toBe("");
+  });
 });

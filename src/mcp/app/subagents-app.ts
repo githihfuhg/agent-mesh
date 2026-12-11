@@ -9,6 +9,9 @@ import {
   applyToolResult,
   BIND_CHAT_MESSAGE,
   BIND_FAST_POLL_WINDOW_MS,
+  BIND_WAIT_HINT_DELAY_MS,
+  BIND_WAITING_INITIAL_MESSAGE,
+  bindChatManually,
   buildLogArgs,
   buildPresetArgs,
   buildRenameChatArgs,
@@ -18,8 +21,12 @@ import {
   createInitialUiState,
   detectInitialScope,
   detectSurfaceMode,
+  formatBindWaitingHint,
+  isBindWaitingStatus,
+  isUnboundChatView,
   selectGlobalChatFilter,
   shouldApplyResponse,
+  type ChatSummary,
   type LiveRunRecord,
   type SnapshotPayload,
 } from "./state.ts";
@@ -32,8 +39,42 @@ import {
 const state = createInitialUiState();
 let snapshotSeq = 0;
 let activeFetchSeq = 0;
+let unboundChatsSeq = 0;
 let inFlightGeneration: number | null = null;
 let pendingRefetch = false;
+let bindWaitTimer: number | null = null;
+
+function clearBindWaitTimer() {
+  if (bindWaitTimer !== null) {
+    window.clearTimeout(bindWaitTimer);
+    bindWaitTimer = null;
+  }
+}
+
+async function fetchUnboundChats() {
+  if (!isUnboundChatView(state)) return;
+  const gen = state.scopeGeneration;
+  const seq = ++unboundChatsSeq;
+  try {
+    const res = await app.callServerTool({
+      name: "mesh_app_list_chats",
+      arguments: {},
+    });
+    if (seq !== unboundChatsSeq || !shouldApplyResponse(state, gen) || !isUnboundChatView(state)) {
+      return;
+    }
+    const data = extractStructured(res);
+    if (Array.isArray(data?.chats)) {
+      state.chats = data.chats as ChatSummary[];
+      if (state.statusMessage?.startsWith("Waiting for mesh_monitor")) {
+        state.statusMessage = formatBindWaitingHint(state.chats.length > 0);
+      }
+      render();
+    }
+  } catch {
+    // Non-fatal: manual chat picker stays hidden if unavailable.
+  }
+}
 
 // Disable automatic ResizeObserver-driven size notifications by default:
 // in aux_pane and global views the host fills the container and ignores reported sizes,
@@ -244,23 +285,38 @@ async function renameChat(chatId: string, title: string) {
 
 async function bindToCurrentChat() {
   if (!state.canSendMessage || state.bindingChat) return;
+  clearBindWaitTimer();
   state.bindingChat = true;
   state.statusMessage = null;
   render();
+  void fetchUnboundChats();
   try {
     const res = await app.sendMessage({
       role: "user",
       content: [{ type: "text", text: BIND_CHAT_MESSAGE }],
     });
     if (res?.isError) {
-      state.statusMessage =
-        "Could not bind pane automatically. Ask the chat to call mesh_monitor.";
-    } else {
-      state.statusMessage = "Requested chat binding — waiting for mesh_monitor…";
+      if (isUnboundChatView(state)) {
+        state.statusMessage =
+          "Could not bind pane automatically. Ask the chat to call mesh_monitor.";
+      }
+    } else if (isUnboundChatView(state)) {
+      state.statusMessage = BIND_WAITING_INITIAL_MESSAGE;
+      bindWaitTimer = window.setTimeout(() => {
+        bindWaitTimer = null;
+        if (!isUnboundChatView(state)) return;
+        if (isBindWaitingStatus(state.statusMessage)) {
+          state.statusMessage = formatBindWaitingHint(state.chats.length > 0);
+          render();
+        }
+        void fetchUnboundChats();
+      }, BIND_WAIT_HINT_DELAY_MS);
     }
   } catch {
-    state.statusMessage =
-      "Could not bind pane automatically. Ask the chat to call mesh_monitor.";
+    if (isUnboundChatView(state)) {
+      state.statusMessage =
+        "Could not bind pane automatically. Ask the chat to call mesh_monitor.";
+    }
   } finally {
     state.bindingChat = false;
     render();
@@ -344,6 +400,15 @@ function mountView() {
     onBindChat: () => {
       void bindToCurrentChat();
     },
+    onBindSpecificChat: (chatId) => {
+      if (bindChatManually(state, chatId)) {
+        clearBindWaitTimer();
+        snapshotSeq++;
+        scheduleNextPoll();
+        render();
+        void fetchSnapshot(true);
+      }
+    },
     onSelectTab: (tab) => {
       state.detailTab = tab;
       render();
@@ -363,6 +428,10 @@ function mountView() {
       void openFileInSidePane(file);
     },
     onRefresh: () => {
+      if (isUnboundChatView(state)) {
+        void fetchUnboundChats();
+        return;
+      }
       void fetchSnapshot(true);
     },
     onSwitchPreset: (presetId) => {
@@ -390,9 +459,10 @@ app.ontoolinput = ({ arguments: args }) => {
   }
   if (changed) {
     if (state.scope === "chat" && state.chatId) {
+      clearBindWaitTimer();
       state.fastPollUntil = Date.now() + BIND_FAST_POLL_WINDOW_MS;
     }
-    if (state.chatId && state.statusMessage?.startsWith("Requested chat binding")) {
+    if (state.chatId && isBindWaitingStatus(state.statusMessage)) {
       state.statusMessage = null;
     }
     scheduleNextPoll();
@@ -411,15 +481,18 @@ app.ontoolresult = (result) => {
     snapshotSeq++;
   }
   if (state.scope === "chat" && state.chatId && !state.needsChatId) {
+    clearBindWaitTimer();
     state.fastPollUntil = Date.now() + BIND_FAST_POLL_WINDOW_MS;
   }
-  if (state.chatId && state.statusMessage?.startsWith("Requested chat binding")) {
+  if (state.chatId && isBindWaitingStatus(state.statusMessage)) {
     state.statusMessage = null;
   }
   scheduleNextPoll();
   render();
   if (shouldFetch) {
     void fetchSnapshot(true);
+  } else if (isUnboundChatView(state)) {
+    void fetchUnboundChats();
   }
 };
 
@@ -466,6 +539,9 @@ async function init() {
 
   render();
   await fetchSnapshot();
+  if (isUnboundChatView(state)) {
+    void fetchUnboundChats();
+  }
 }
 
 init().catch(() => {

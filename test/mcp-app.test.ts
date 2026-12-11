@@ -17,6 +17,8 @@ import {
   applyToolResult,
   BIND_CHAT_MESSAGE,
   BIND_FAST_POLL_WINDOW_MS,
+  BIND_WAITING_INITIAL_MESSAGE,
+  bindChatManually,
   buildLogArgs,
   buildPresetArgs,
   buildRenameChatArgs,
@@ -27,10 +29,12 @@ import {
   detectInitialScope,
   detectSurfaceMode,
   FAST_POLL_DELAY_MS,
+  formatBindWaitingHint,
   formatChatBadge,
   formatChatOptionLabel,
   formatChatTooltip,
   IDLE_POLL_DELAY_MS,
+  isBindWaitingStatus,
   isUnboundChatView,
   RUNNING_POLL_DELAY_MS,
   selectGlobalChatFilter,
@@ -1154,6 +1158,122 @@ describe("MCP App UI scope state helpers", () => {
       const chats3 = snap3.structuredContent?.chats as ChatSummary[];
       expect(chats3[0]?.label).toBe("Host Sidebar Title · agent-mesh");
       expect(chats3[0]?.titleSource).toBe("host");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("supports instant manual chat binding via app-only mesh_app_list_chats and protects against delayed unbound snapshots", async () => {
+    // 1. State helpers: bindChatManually + busy-queue hint + delayed unbound snapshot guard
+    const baseNow = 1_700_000_000_000;
+    const state = createInitialUiState({
+      scope: "chat",
+      chatId: null,
+      needsChatId: true,
+      canSendMessage: true,
+      statusMessage: BIND_WAITING_INITIAL_MESSAGE,
+    });
+    expect(isBindWaitingStatus(state.statusMessage)).toBe(true);
+    expect(isBindWaitingStatus(formatBindWaitingHint(true))).toBe(true);
+    expect(formatBindWaitingHint(true)).toContain("Pick a chat below");
+    expect(formatBindWaitingHint(false)).toContain("left sidebar");
+
+    // Ignores empty / unassigned sentinel
+    expect(bindChatManually(state, "", baseNow)).toBe(false);
+    expect(bindChatManually(state, UNASSIGNED_CHAT_FILTER, baseNow)).toBe(false);
+
+    // Binds cleanly to concrete chatId, clears waiting notice, enables fast polling,
+    // and keeps Attach-to-chat disabled until the host verifies the conversation binding.
+    state.canUpdateContext = true;
+    expect(bindChatManually(state, "chat-busy-1", baseNow)).toBe(true);
+    expect(state.scope).toBe("chat");
+    expect(state.chatId).toBe("chat-busy-1");
+    expect(state.hasVerifiedChatBinding).toBe(true);
+    expect(state.manualChatBinding).toBe(true);
+    expect(canAttachRunToChat(state)).toBe(false);
+    expect(state.needsChatId).toBe(false);
+    expect(state.statusMessage).toBeNull();
+    expect(state.fastPollUntil).toBe(baseNow + BIND_FAST_POLL_WINDOW_MS);
+
+    // Delayed unbound mesh_monitor({}) result MUST NOT wipe the verified manual binding
+    const delayedUnbound = applyToolResult(state, {
+      scope: "chat",
+      chatId: null,
+      needsChatId: true,
+      runs: [],
+      activePreset: "antigravity-20",
+      presets: [],
+    });
+    expect(delayedUnbound).toEqual({ appliedSnapshot: false, shouldFetch: false });
+    expect(state.chatId).toBe("chat-busy-1");
+    expect(state.hasVerifiedChatBinding).toBe(true);
+    expect(canAttachRunToChat(state)).toBe(false);
+
+    // Authoritative mesh_monitor({ chatId: "chat-real-2" }) rebinds cleanly and re-enables Attach-to-chat
+    const authResult = applyToolResult(state, {
+      scope: "chat",
+      chatId: "chat-real-2",
+      needsChatId: false,
+      runs: [],
+      activePreset: "antigravity-20",
+      presets: [],
+    });
+    expect(authResult.appliedSnapshot).toBe(true);
+    expect(state.chatId).toBe("chat-real-2");
+    expect(state.manualChatBinding).toBe(false);
+    expect(canAttachRunToChat(state)).toBe(true);
+
+    // 2. App-only mesh_app_list_chats is hidden from models and filters out null / __unassigned__
+    const dir = mkdtempSync(join(tmpdir(), "agent-mesh-list-chats-"));
+    try {
+      const localStore: LiveRunsStoreOptions = {
+        runsPath: join(dir, "state", "active-runs.json"),
+        chatsDir: join(dir, "state", "chats"),
+        logsDir: join(dir, "logs", "runs"),
+      };
+      createLiveRun(
+        {
+          op: "research",
+          role: "research",
+          runner: "opencode",
+          task: "Running migration research",
+          cwd: "/workspace/vpn_gateway",
+          chatId: "chat-running",
+        },
+        localStore,
+      );
+      createLiveRun(
+        {
+          op: "research",
+          role: "research",
+          runner: "opencode",
+          task: "Unassigned sentinel run",
+          cwd: "/workspace/agent-mesh",
+          chatId: UNASSIGNED_CHAT_FILTER,
+        },
+        localStore,
+      );
+      createLiveRun(
+        {
+          op: "research",
+          role: "research",
+          runner: "opencode",
+          task: "Unassigned CLI run",
+          cwd: "/workspace/agent-mesh",
+        },
+        localStore,
+      );
+
+      const srv = createAgentMeshServer({ runsStore: localStore }) as unknown as InspectableMcpServer;
+      const tool = srv._registeredTools.mesh_app_list_chats!;
+      expect(tool).toBeDefined();
+      expect((tool._meta as { ui?: { visibility?: string[] } })?.ui?.visibility).toEqual(["app"]);
+
+      const res = await tool.handler({});
+      const chats = res.structuredContent?.chats as ChatSummary[];
+      expect(chats).toHaveLength(1);
+      expect(chats[0]?.chatId).toBe("chat-running");
+      expect(chats[0]?.runningCount).toBe(1);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

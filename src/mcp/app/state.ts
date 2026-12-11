@@ -3,10 +3,26 @@ export type SurfaceMode = "fill" | "inline";
 
 export const UNASSIGNED_CHAT_FILTER = "__unassigned__";
 export const BIND_CHAT_MESSAGE = "Open Agent Mesh monitor for this chat (call mesh_monitor).";
+export const BIND_WAITING_INITIAL_MESSAGE = "Requested chat binding — waiting for mesh_monitor…";
+export const BIND_WAIT_HINT_DELAY_MS = 3_500;
 export const BIND_FAST_POLL_WINDOW_MS = 8_000;
 export const FAST_POLL_DELAY_MS = 600;
 export const RUNNING_POLL_DELAY_MS = 1_200;
 export const IDLE_POLL_DELAY_MS = 5_000;
+
+export function formatBindWaitingHint(hasAvailableChats: boolean): string {
+  return hasAvailableChats
+    ? "Waiting for mesh_monitor — this chat is likely busy running a tool (e.g. mesh_wait). Pick a chat below to bind immediately, or wait for the active tool to finish."
+    : "Waiting for mesh_monitor — this chat is likely busy running a tool (e.g. mesh_wait). Binding will finish automatically once the active tool completes, or open the global Agent Mesh panel in the left sidebar.";
+}
+
+export function isBindWaitingStatus(message: string | null | undefined): boolean {
+  if (!message) return false;
+  return (
+    message.startsWith("Requested chat binding") ||
+    message.startsWith("Waiting for mesh_monitor")
+  );
+}
 
 export interface JudgeSummary {
   rawScore?: number;
@@ -100,6 +116,7 @@ export interface MonitorUiState {
   scopeGeneration: number;
   chatId: string | null;
   hasVerifiedChatBinding: boolean;
+  manualChatBinding: boolean;
   selectedChatFilter: string | null;
   hasUserSelectedChatFilter: boolean;
   chats: ChatSummary[];
@@ -136,6 +153,7 @@ export function createInitialUiState(
     scopeGeneration: 0,
     chatId: null,
     hasVerifiedChatBinding: false,
+    manualChatBinding: false,
     selectedChatFilter: null,
     hasUserSelectedChatFilter: false,
     chats: [],
@@ -271,9 +289,9 @@ export function formatChatOptionLabel(chat: ChatSummary): string {
 }
 
 export function canAttachRunToChat(
-  state: Pick<MonitorUiState, "scope" | "canUpdateContext">,
+  state: Pick<MonitorUiState, "scope" | "canUpdateContext"> & { manualChatBinding?: boolean },
 ): boolean {
-  return Boolean(state.canUpdateContext) && state.scope !== "global";
+  return Boolean(state.canUpdateContext) && state.scope !== "global" && !state.manualChatBinding;
 }
 
 export function statusClass(status: string): "running" | "ok" | "failed" {
@@ -325,6 +343,35 @@ function resetScopedData(state: MonitorUiState): void {
   state.loadingFilter = false;
 }
 
+export function bindChatManually(
+  state: MonitorUiState,
+  chatId: string | null | undefined,
+  now = Date.now(),
+): boolean {
+  const normalized = normalizeChatId(chatId);
+  if (!normalized || normalized === UNASSIGNED_CHAT_FILTER) {
+    return false;
+  }
+  if (state.scope === "chat" && state.chatId === normalized && state.hasVerifiedChatBinding) {
+    return false;
+  }
+  resetScopedData(state);
+  state.scope = "chat";
+  state.scopeLocked = true;
+  state.chatId = normalized;
+  state.hasVerifiedChatBinding = true;
+  state.manualChatBinding = true;
+  state.needsChatId = false;
+  state.bindingChat = false;
+  state.selectedChatFilter = null;
+  state.hasUserSelectedChatFilter = false;
+  state.fastPollUntil = now + BIND_FAST_POLL_WINDOW_MS;
+  if (isBindWaitingStatus(state.statusMessage)) {
+    state.statusMessage = null;
+  }
+  return true;
+}
+
 export function selectGlobalChatFilter(
   state: MonitorUiState,
   nextFilter: string | null | undefined,
@@ -374,6 +421,7 @@ export function applySnapshot(state: MonitorUiState, snap: Partial<SnapshotPaylo
     state.scopeLocked = true;
     state.chatId = null;
     state.hasVerifiedChatBinding = false;
+    state.manualChatBinding = false;
     state.needsChatId = false;
     state.bindingChat = false;
     if (Array.isArray(snap.chats)) {
@@ -394,6 +442,7 @@ export function applySnapshot(state: MonitorUiState, snap: Partial<SnapshotPaylo
     } else if (snap.chatId === null || snap.needsChatId) {
       state.chatId = null;
       state.hasVerifiedChatBinding = false;
+      state.manualChatBinding = false;
       state.needsChatId = Boolean(snap.needsChatId);
     } else if (!state.chatId) {
       state.needsChatId = Boolean(snap.needsChatId);
@@ -529,11 +578,29 @@ export function applyToolResult(
       }
       return { appliedSnapshot: false, shouldFetch: false };
     }
+    if (
+      state.scope === "chat" &&
+      snap.scope === "chat" &&
+      state.hasVerifiedChatBinding &&
+      normalizeChatId(state.chatId) &&
+      !normalizeChatId(snap.chatId) &&
+      snap.needsChatId
+    ) {
+      if (snap.activePreset !== undefined) {
+        state.activePreset = snap.activePreset;
+      }
+      if (Array.isArray(snap.presets)) {
+        state.presets = snap.presets;
+      }
+      return { appliedSnapshot: false, shouldFetch: false };
+    }
     applySnapshot(state, snap);
     if (state.scope === "chat" && normalizeChatId(state.chatId) && !state.needsChatId) {
       state.hasVerifiedChatBinding = true;
+      state.manualChatBinding = false;
     } else {
       state.hasVerifiedChatBinding = false;
+      state.manualChatBinding = false;
     }
     return { appliedSnapshot: true, shouldFetch: false };
   }
@@ -551,6 +618,7 @@ export function applyToolResult(
     state.scopeLocked = true;
     state.chatId = incomingChatId;
     state.hasVerifiedChatBinding = true;
+    state.manualChatBinding = false;
     state.needsChatId = false;
     state.bindingChat = false;
     state.selectedChatFilter = null;

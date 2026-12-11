@@ -541,8 +541,22 @@ html[data-surface="inline"] .output-pre {
 .unbound-actions {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 8px;
   margin-top: 2px;
+}
+.unbound-picker {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 4px;
+  padding-top: 8px;
+  border-top: 1px solid var(--color-border-secondary, rgba(128,128,128,0.16));
+}
+.unbound-chat-select {
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
 }
 .btn-primary {
   color: var(--color-text-info, #60a5fa);

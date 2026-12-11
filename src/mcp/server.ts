@@ -1068,6 +1068,32 @@ export function createAgentMeshServer(opts?: {
   );
 
   server.registerTool(
+    "mesh_app_list_chats",
+    {
+      title: "Agent Mesh Chat Picker (App)",
+      description:
+        "App-only list of active/recent chats for manual side-pane binding while a chat is busy running tools.",
+      inputSchema: {},
+      _meta: APP_ONLY_META,
+    },
+    async () => {
+      const allRuns = listLiveRuns({ ...runsStore, scope: "global", chatId: undefined });
+      const chatIds = allRuns.map((r) => r.chatId);
+      const { titles } = await syncHostChatTitles(chatIds, titlesSyncOpts);
+      const chats = summarizeChats(allRuns, titles).filter(
+        (c): c is ChatSummary & { chatId: string } => {
+          const id = normalizeChatId(c.chatId ?? undefined);
+          return Boolean(id && id !== "__unassigned__");
+        },
+      );
+      return {
+        content: [{ type: "text" as const, text: JSON.stringify({ chats }) }],
+        structuredContent: { chats },
+      };
+    },
+  );
+
+  server.registerTool(
     "mesh_app_run_log",
     {
       title: "Agent Mesh Run Log",

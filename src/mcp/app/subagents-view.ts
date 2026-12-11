@@ -51,6 +51,7 @@ export interface SubagentsViewState {
   renamingChat?: boolean;
   pendingToolInput: PendingToolInput | null;
   canUpdateContext: boolean;
+  manualChatBinding?: boolean;
   statusMessage: string | null;
 }
 
@@ -60,6 +61,7 @@ export interface SubagentsViewCallbacks {
   onSelectChatFilter?: (chatFilter: string) => void;
   onRenameChat?: (chatId: string, title: string) => void;
   onBindChat?: () => void;
+  onBindSpecificChat?: (chatId: string) => void;
   onSelectTab: (tab: DetailTab) => void;
   onLoadFullLog: (runId: string) => void;
   onAttachRun: (runId: string) => void;
@@ -300,6 +302,13 @@ export function createSubagentsView(
   bindChatBtn.textContent = "Bind to this chat";
   unboundActions.appendChild(bindChatBtn);
 
+  const unboundPicker = el("div", "unbound-picker");
+  unboundPicker.hidden = true;
+  const unboundChatSelect = el("select", "select unbound-chat-select");
+  unboundChatSelect.id = "unbound-chat-select";
+  unboundChatSelect.setAttribute("aria-label", "Pick an active chat to bind immediately");
+  unboundPicker.appendChild(unboundChatSelect);
+
   const unboundFallback = el("div", "muted");
   const unboundFallbackPrefix = el("span");
   unboundFallbackPrefix.textContent = "Run ";
@@ -314,6 +323,7 @@ export function createSubagentsView(
   unboundCard.appendChild(unboundTitle);
   unboundCard.appendChild(unboundDesc);
   unboundCard.appendChild(unboundActions);
+  unboundCard.appendChild(unboundPicker);
   unboundCard.appendChild(unboundFallback);
 
   const filtersNav = el("nav", "filters");
@@ -468,6 +478,7 @@ export function createSubagentsView(
   let currentSelectedId: string | null = null;
   let currentDetailOpen = false;
   let currentChats: ChatSummary[] = [];
+  let lastUnboundChatsSignature = "";
   let currentSelectedChatFilter: string | null = null;
   let editingChatId: string | null = null;
   let lastPresetsKey = "";
@@ -545,6 +556,13 @@ export function createSubagentsView(
 
   bindChatBtn.addEventListener("click", () => {
     callbacks.onBindChat?.();
+  });
+
+  unboundChatSelect.addEventListener("change", () => {
+    const selectedChatId = unboundChatSelect.value.trim();
+    if (!selectedChatId) return;
+    unboundChatSelect.value = "";
+    callbacks.onBindSpecificChat?.(selectedChatId);
   });
 
   filtersNav.addEventListener("click", (ev) => {
@@ -961,6 +979,35 @@ export function createSubagentsView(
         bindChatBtn.disabled = Boolean(state.bindingChat);
         setText(bindChatBtn, state.bindingChat ? "Binding…" : "Bind to this chat");
       }
+      const bindableChats = (state.chats ?? []).filter(
+        (c): c is ChatSummary & { chatId: string } =>
+          Boolean(c.chatId && c.chatId.trim() && c.chatId !== UNASSIGNED_CHAT_FILTER),
+      );
+      if (bindableChats.length > 0) {
+        unboundPicker.hidden = false;
+        const sig = bindableChats
+          .map((c) => `${c.chatId}:${c.label}:${c.totalCount}:${c.runningCount}`)
+          .join("|");
+        if (sig !== lastUnboundChatsSignature) {
+          lastUnboundChatsSignature = sig;
+          const opts: HTMLOptionElement[] = [];
+          const placeholderOpt = el("option");
+          placeholderOpt.value = "";
+          placeholderOpt.textContent = "Or pick an active chat to bind now…";
+          opts.push(placeholderOpt);
+          for (const chat of bindableChats) {
+            const opt = el("option");
+            opt.value = chat.chatId;
+            opt.textContent = formatChatOptionLabel(chat);
+            opts.push(opt);
+          }
+          unboundChatSelect.replaceChildren(...opts);
+          unboundChatSelect.value = "";
+        }
+      } else {
+        unboundPicker.hidden = true;
+        lastUnboundChatsSignature = "";
+      }
       currentSelectedId = null;
       currentDetailOpen = false;
       return;
@@ -1119,6 +1166,7 @@ export function createSubagentsView(
       canAttachRunToChat({
         scope: state.scope ?? "chat",
         canUpdateContext: state.canUpdateContext,
+        manualChatBinding: state.manualChatBinding,
       }) && selected.status !== "running";
     attachBtn.hidden = !showAttach;
     if (!attachBtn.hidden) {
