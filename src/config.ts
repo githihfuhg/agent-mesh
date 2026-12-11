@@ -422,6 +422,8 @@ export function deduplicateTargets(targets: RunnerTarget[]): RunnerTarget[] {
   return unique;
 }
 
+const PLACEHOLDER_MODEL_PATTERN = /^(default|auto|inherit|none)$/i;
+
 export function resolveRoleChain(
   config: ProfilesConfig,
   role: string,
@@ -433,9 +435,17 @@ export function resolveRoleChain(
     throw new Error(`Unknown role "${role}". Available roles: ${available}`);
   }
 
+  const trimmedModel = override?.model?.trim();
+  const explicitModel =
+    trimmedModel && !PLACEHOLDER_MODEL_PATTERN.test(trimmedModel) ? trimmedModel : undefined;
+
   if (
     !override ||
-    (!override.runner && !override.model && !override.variant && !override.agent && !override.timeoutMs)
+    (!override.runner &&
+      !explicitModel &&
+      !override.variant &&
+      !override.agent &&
+      !override.timeoutMs)
   ) {
     return {
       roleConfig,
@@ -445,14 +455,35 @@ export function resolveRoleChain(
 
   const baseTarget = roleConfig.chain[0]!;
   const defaultAgent = defaultAgentForRole(role);
-  const runner: RunnerKind = override.runner ?? (override.model ? "opencode" : baseTarget.runner);
+  const runner: RunnerKind = override.runner ?? (explicitModel ? "opencode" : baseTarget.runner);
+  const runnerMatch =
+    roleConfig.chain.find((target) => target.runner === runner && Boolean(target.model)) ??
+    roleConfig.chain.find((target) => target.runner === runner);
+
+  let model: string | undefined;
+  if (explicitModel) {
+    model = explicitModel;
+  } else if (override.runner && override.runner !== baseTarget.runner) {
+    if (runnerMatch?.model) {
+      model = runnerMatch.model;
+    } else {
+      throw new Error(
+        `Runner override "${runner}" requires an explicit model because role "${role}" has no configured "${runner}" target.`,
+      );
+    }
+  } else {
+    model = baseTarget.model;
+  }
+
+  let variant =
+    override.variant ??
+    (override.runner && override.runner !== baseTarget.runner
+      ? runnerMatch?.variant
+      : baseTarget.variant);
 
   let agent =
-    override.agent ?? (runner === "opencode" ? baseTarget.agent ?? defaultAgent : undefined);
-  let variant = override.variant ?? baseTarget.variant;
-  let model =
-    override.model ??
-    (override.runner && override.runner !== baseTarget.runner ? undefined : baseTarget.model);
+    override.agent ??
+    (runner === "opencode" ? runnerMatch?.agent ?? baseTarget.agent ?? defaultAgent : undefined);
 
   if (roleConfig.neverDowngrade) {
     if (runner === "opencode" && (!agent || agent === "research")) {
@@ -464,9 +495,9 @@ export function resolveRoleChain(
     if (variant && VARIANT_ORDER[variant] < baseVariantRank) {
       variant = baseTarget.variant ?? "high";
     }
-    if (override.model && WEAK_MODEL_PATTERN.test(override.model)) {
+    if (explicitModel && WEAK_MODEL_PATTERN.test(explicitModel)) {
       throw new Error(
-        `Role "${role}" has neverDowngrade=true and refuses weaker model override "${override.model}".`,
+        `Role "${role}" has neverDowngrade=true and refuses weaker model override "${explicitModel}".`,
       );
     }
   }

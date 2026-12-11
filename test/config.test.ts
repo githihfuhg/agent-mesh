@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { loadProfiles, resolveRoleChain } from "../src/config.ts";
 import { exampleProfilesPath } from "../src/paths.ts";
+import type { ProfilesConfig } from "../src/types.ts";
 
 describe("config", () => {
   let tempHome = "";
@@ -71,5 +72,132 @@ describe("config", () => {
         model: "opencode/deepseek-v4.1-flash-free",
       }),
     ).toThrow(/neverDowngrade=true/);
+  });
+
+  it("inherits configured runner target model, variant, and agent when overriding runner without model", () => {
+    const customConfig: ProfilesConfig = {
+      version: 1,
+      defaultTimeoutMs: 60_000,
+      roles: {
+        coder_routine: {
+          description: "Routine coding",
+          chain: [
+            {
+              runner: "antigravity",
+              model: "gemini-4-neon-medium",
+              variant: "medium",
+            },
+            {
+              runner: "opencode",
+              model: "opencode-go/qwen3.8-max",
+              variant: "high",
+              agent: "coder",
+            },
+          ],
+        },
+      },
+    };
+
+    const resolved = resolveRoleChain(customConfig, "coder_routine", {
+      runner: "opencode",
+    });
+
+    expect(resolved.chain[0]).toEqual({
+      runner: "opencode",
+      model: "opencode-go/qwen3.8-max",
+      variant: "high",
+      agent: "coder",
+    });
+    expect(resolved.chain[0]?.model).toBeDefined();
+    expect(resolved.chain[1]).toEqual({
+      runner: "antigravity",
+      model: "gemini-4-neon-medium",
+      variant: "medium",
+    });
+    expect(resolved.chain).toHaveLength(2);
+  });
+
+  it("throws when overriding runner without model on a role with no matching runner target", () => {
+    const customConfig: ProfilesConfig = {
+      version: 1,
+      defaultTimeoutMs: 60_000,
+      roles: {
+        coder_routine: {
+          description: "Routine coding",
+          chain: [
+            {
+              runner: "antigravity",
+              model: "gemini-4-neon-medium",
+              variant: "medium",
+            },
+          ],
+        },
+      },
+    };
+
+    expect(() =>
+      resolveRoleChain(customConfig, "coder_routine", {
+        runner: "opencode",
+      }),
+    ).toThrow(/Runner override "opencode" requires an explicit model/);
+  });
+
+  it("ignores placeholder model values like default and never emits model: default", () => {
+    const customConfig: ProfilesConfig = {
+      version: 1,
+      defaultTimeoutMs: 60_000,
+      roles: {
+        coder_routine: {
+          description: "Routine coding",
+          chain: [
+            {
+              runner: "antigravity",
+              model: "gemini-4-neon-medium",
+              variant: "medium",
+            },
+            {
+              runner: "opencode",
+              model: "opencode-go/qwen3.8-max",
+              variant: "high",
+              agent: "coder",
+            },
+          ],
+        },
+        antigravity_only: {
+          description: "Antigravity only",
+          chain: [
+            {
+              runner: "antigravity",
+              model: "gemini-4-neon-medium",
+              variant: "medium",
+            },
+          ],
+        },
+      },
+    };
+
+    const withPlaceholderOnly = resolveRoleChain(customConfig, "coder_routine", {
+      model: "default",
+    });
+    expect(withPlaceholderOnly.chain).toEqual(customConfig.roles.coder_routine!.chain);
+    expect(withPlaceholderOnly.chain[0]?.model).not.toBe("default");
+
+    const withRunnerAndPlaceholder = resolveRoleChain(customConfig, "coder_routine", {
+      runner: "opencode",
+      model: "default",
+    });
+    expect(withRunnerAndPlaceholder.chain[0]).toEqual({
+      runner: "opencode",
+      model: "opencode-go/qwen3.8-max",
+      variant: "high",
+      agent: "coder",
+    });
+
+    expect(() =>
+      resolveRoleChain(customConfig, "antigravity_only", {
+        runner: "opencode",
+        model: "default",
+      }),
+    ).toThrow(/Runner override "opencode" requires an explicit model/);
   });
 });
