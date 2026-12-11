@@ -767,10 +767,21 @@ export function buildHookAdviceFromVerdict(
     // Legacy profiles may predate roles.manual_tester; never emit an unresolvable
     // `role: "manual_tester"` (mesh_delegate would reject it with `Unknown role`).
     const hasManualTester = Boolean(config.roles.manual_tester?.chain?.length);
-    const effectiveRole = hasManualTester ? "manual_tester" : "coder_routine";
-    const primaryTarget = hasManualTester
-      ? config.roles.manual_tester!.chain[0]
-      : config.roles.coder_routine?.chain[0];
+    const effectiveRole = hasManualTester
+      ? "manual_tester"
+      : config.roles.coder_routine?.chain?.length
+        ? "coder_routine"
+        : Object.entries(config.roles).find(([, role]) => role.chain.length > 0)?.[0];
+    if (!effectiveRole) {
+      // Nothing routable to advertise (e.g. `roles: {}`): stay fail-open instead of
+      // instructing the host to call `mesh_delegate` with an unresolvable role.
+      return { intent: "qa", directive: null, verdict };
+    }
+    const primaryTarget =
+      effectiveRole === "manual_tester"
+        ? config.roles.manual_tester?.chain[0]
+        : (config.roles[effectiveRole]?.chain[0] ??
+          config.roles.coder_routine?.chain[0]);
     const primary = formatTarget(primaryTarget);
     if (isOpenCodeHost && primaryTarget?.runner === "opencode") {
       const subagent = hasManualTester
@@ -868,13 +879,22 @@ export function buildHookAdviceFromVerdict(
   const researchPrimary = formatTarget(config.roles.research?.chain[0]);
 
   if (verdict.intent === "general") {
+    // Legacy profiles may predate roles.manual_tester: never advertise `mesh-tester` or
+    // `role: "manual_tester"` when the role cannot resolve.
+    const hasManualTester = Boolean(config.roles.manual_tester?.chain?.length);
+    const openCodeSubagents = hasManualTester
+      ? "(`mesh-research`, `mesh-coder-s2..s5`, `mesh-ui`, `mesh-checker`, `mesh-tester`)"
+      : "(`mesh-research`, `mesh-coder-s2..s5`, `mesh-ui`, `mesh-checker`)";
+    const qaNote = hasManualTester
+      ? 'manual QA/test-environment work to `mesh_delegate` (`role: "manual_tester"`/`mesh-tester`), and'
+      : "and";
     if (isOpenCodeHost) {
       return {
         intent: "general",
         recommendedRole: "mesh-coder",
         preferNativeSubagent: true,
         verdict,
-        directive: `[agent-mesh judge | ${presetTag}] Active OpenCode routing: prefer OpenCode's native \`task\` subagents (\`mesh-research\`, \`mesh-coder-s2..s5\`, \`mesh-ui\`, \`mesh-checker\`, \`mesh-tester\`) for OpenCode-hosted models; use MCP \`mesh_delegate\` only for external harnesses or isolated worktrees.${statusNote}`,
+        directive: `[agent-mesh judge | ${presetTag}] Active OpenCode routing: prefer OpenCode's native \`task\` subagents ${openCodeSubagents} for OpenCode-hosted models; use MCP \`mesh_delegate\` only for external harnesses or isolated worktrees.${statusNote}`,
       };
     }
     return {
@@ -882,7 +902,7 @@ export function buildHookAdviceFromVerdict(
       recommendedTool: "mesh_delegate",
       recommendedRole: router.enabled ? "auto" : "coder_routine",
       verdict,
-      directive: `[agent-mesh judge | ${presetTag}] Active global routing: offload exploration to \`mesh_research\` (${researchPrimary}), implementation to \`mesh_delegate\` (${router.enabled ? "autoRoute: true" : 'role: "coder_routine"'}; pass \`attachments: [...]\` for images/files; prefer ${nativeHint} if the target matches your own active model), manual QA/test-environment work to \`mesh_delegate\` (\`role: "manual_tester"\`/\`mesh-tester\`), and reviews to \`role: "checker"\`.${statusNote}`,
+      directive: `[agent-mesh judge | ${presetTag}] Active global routing: offload exploration to \`mesh_research\` (${researchPrimary}), implementation to \`mesh_delegate\` (${router.enabled ? "autoRoute: true" : 'role: "coder_routine"'}; pass \`attachments: [...]\` for images/files; prefer ${nativeHint} if the target matches your own active model), ${qaNote} reviews to \`role: "checker"\`.${statusNote}`,
     };
   }
 

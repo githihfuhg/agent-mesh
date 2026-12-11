@@ -302,6 +302,13 @@ export async function runJudgeWithFallback<T>(opts: {
       remainingMs ?? Number.POSITIVE_INFINITY,
     );
 
+    // Start the per-attempt clock before invoking the runner: synchronous setup work inside
+    // runTargetFn must consume this attempt's budget, not hide beyond the deadline.
+    const attemptStartedAt = Date.now();
+    const attemptDeadlineAt = attemptStartedAt + attemptTimeoutMs;
+    const effectiveDeadlineAt =
+      deadlineAt !== undefined ? Math.min(attemptDeadlineAt, deadlineAt) : attemptDeadlineAt;
+
     try {
       const attemptPromise = opts.runTargetFn({
         prompt: opts.prompt,
@@ -316,32 +323,30 @@ export async function runJudgeWithFallback<T>(opts: {
 
       let res: RunResult;
       // Synchronous work inside runTargetFn can burn the whole budget before we arm the
-      // timer; always re-derive the remaining time from the absolute deadline.
-      if (deadlineAt !== undefined && Date.now() >= deadlineAt) {
+      // timer; always re-derive the remaining time from the absolute effective deadline.
+      const timerMs = effectiveDeadlineAt - Date.now();
+      if (timerMs <= 0) {
+        // Only the absolute deadline ends the chain; a per-attempt timeout just frees the
+        // remaining budget for the next candidate.
+        const deadlineHit = deadlineAt !== undefined && Date.now() >= deadlineAt;
         attempts.push({
           target,
           outcome: "failed",
-          reason: "deadline exceeded",
+          reason: deadlineHit ? "deadline exceeded" : "attempt timeout",
         });
-        break;
+        if (deadlineHit) {
+          break;
+        }
+        continue;
       }
-      const attemptDeadlineAt = Math.min(
-        deadlineAt ?? Number.POSITIVE_INFINITY,
-        Date.now() + attemptTimeoutMs,
-      );
       const timerSymbol = Symbol("judge-attempt-deadline");
       let timer: ReturnType<typeof setTimeout> | undefined;
       const timerPromise = new Promise<typeof timerSymbol>((resolve) => {
-        timer = setTimeout(
-          () => resolve(timerSymbol),
-          Math.max(0, attemptDeadlineAt - Date.now()),
-        );
+        timer = setTimeout(() => resolve(timerSymbol), timerMs);
       });
       try {
         const raced = await Promise.race([attemptPromise, timerPromise]);
         if (raced === timerSymbol) {
-          // Only the absolute deadline ends the chain; a per-attempt timeout just frees the
-          // remaining budget for the next candidate.
           const deadlineHit = deadlineAt !== undefined && Date.now() >= deadlineAt;
           attempts.push({
             target,
@@ -353,14 +358,18 @@ export async function runJudgeWithFallback<T>(opts: {
           }
           continue;
         }
-        if (deadlineAt !== undefined && Date.now() > deadlineAt) {
-          // The attempt finished, but past the absolute deadline; never accept a late verdict.
+        if (Date.now() > effectiveDeadlineAt) {
+          // The attempt finished, but past its effective deadline; never accept a late verdict.
+          const deadlineHit = deadlineAt !== undefined && Date.now() >= deadlineAt;
           attempts.push({
             target,
             outcome: "failed",
-            reason: "deadline exceeded",
+            reason: deadlineHit ? "deadline exceeded" : "attempt timeout",
           });
-          break;
+          if (deadlineHit) {
+            break;
+          }
+          continue;
         }
         res = raced;
       } finally {

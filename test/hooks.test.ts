@@ -1507,12 +1507,36 @@ describe("LLM-judge hooks across 4 harnesses (antigravity, codex, claude, openco
     expect(legacyOpenCodeAdvice.directive).toContain('subagent_type: "mesh-coder"');
     expect(legacyOpenCodeAdvice.directive).not.toContain("mesh-tester");
 
-    // Even without coder_routine, formatting stays clean instead of throwing.
+    // Even without coder_routine (or any routable role), stay fail-open instead of
+    // advertising a role that cannot resolve.
     const bare = { ...config, roles: {} };
     const bareAdvice = buildHookAdviceFromVerdict(qaVerdict, bare, {}, Date.now(), "codex");
-    expect(bareAdvice.recommendedRole).toBe("coder_routine");
-    expect(bareAdvice.directive).toContain('role: "coder_routine"');
-    expect(bareAdvice.directive).toContain("default");
+    expect(bareAdvice.intent).toBe("qa");
+    expect(bareAdvice.directive).toBeNull();
+    expect(bareAdvice.recommendedRole).toBeUndefined();
+
+    // `general` fail-open on a legacy config must not advertise the missing manual tester.
+    const generalVerdict = { ...qaVerdict, intent: "general" as const };
+    const legacyGeneral = buildHookAdviceFromVerdict(
+      generalVerdict,
+      legacy,
+      {},
+      Date.now(),
+      "codex",
+    );
+    expect(legacyGeneral.directive).toContain("Active global routing");
+    expect(legacyGeneral.directive).not.toContain("manual_tester");
+    expect(legacyGeneral.directive).not.toContain("mesh-tester");
+
+    const legacyGeneralOpenCode = buildHookAdviceFromVerdict(
+      generalVerdict,
+      legacyOpenCode,
+      {},
+      Date.now(),
+      "opencode",
+    );
+    expect(legacyGeneralOpenCode.directive).toContain("Active OpenCode routing");
+    expect(legacyGeneralOpenCode.directive).not.toContain("mesh-tester");
   });
 
   it("falls back to router.judgeFallback[0] when the primary hook judge is rate-limited and caches the winning model", async () => {
@@ -1674,15 +1698,84 @@ describe("LLM-judge hooks across 4 harnesses (antigravity, codex, claude, openco
     const elapsedMs = Date.now() - startedAt;
 
     expect(attemptTimeouts).toHaveLength(2);
-    // The fallback receives only the remaining budget, never the full host budget.
+    // The fallback receives only the remaining budget (after the primary's ~200ms), never
+    // the full host budget.
     expect(attemptTimeouts[1]!).toBeGreaterThan(0);
-    expect(attemptTimeouts[1]!).toBeLessThan(400);
+    expect(attemptTimeouts[1]!).toBeLessThanOrEqual(250);
     // Whole chain is tightly bounded by the 400ms budget (primary ~200ms + fallback share).
     expect(elapsedMs).toBeGreaterThanOrEqual(300);
-    expect(elapsedMs).toBeLessThan(1000);
+    expect(elapsedMs).toBeLessThan(650);
     // Substantive prompt -> fail-open general routing reminder, not {} and not a hang.
     const message = out.injectSteps?.[0]?.systemMessage?.systemMessage ?? "";
     expect(message).toContain("Active global routing");
+  });
+
+  it("uses the default 12s hook budget and reserves a fallback slice without an opts.timeoutMs override", async () => {
+    const cleanEnv = { AGENT_MESH_SUBAGENT: undefined, AGENT_MESH_DISABLE_HOOKS: undefined };
+    // Simulate shipped presets: both judge targets declare timeoutMs: 25_000, well above
+    // the host hook budget, so only the hook's own 12s deadline can bound the chain.
+    const profiles = JSON.parse(readFileSync(profilesFile, "utf8")) as {
+      router?: { judge?: { timeoutMs?: number }; judgeFallback?: Array<{ timeoutMs?: number }> };
+    };
+    profiles.router = profiles.router ?? {};
+    profiles.router.judge = { ...(profiles.router.judge ?? {}), timeoutMs: 25_000 };
+    profiles.router.judgeFallback = (profiles.router.judgeFallback ?? [{}]).map((t) => ({
+      ...t,
+      timeoutMs: 25_000,
+    }));
+    writeFileSync(profilesFile, `${JSON.stringify(profiles, null, 2)}\n`, "utf8");
+
+    const attemptTimeouts: number[] = [];
+    const runJudgeFn = async (req: RunRequest): Promise<RunResult> => {
+      attemptTimeouts.push(req.timeoutMs ?? Number.POSITIVE_INFINITY);
+      if (attemptTimeouts.length === 1) {
+        // Primary fails immediately; no wall-clock delay is needed to prove the budget.
+        return {
+          ok: false,
+          runner: req.target.runner,
+          model: req.target.model,
+          output: "",
+          durationMs: 1,
+          exitCode: 124,
+          rateLimited: false,
+          errorKind: "timeout",
+          error: "timed out",
+        };
+      }
+      return makeMockJudge({
+        delegate: true,
+        intent: "research",
+        score: 2,
+        category: "general",
+        confidence: 0.9,
+        risky: 0.05,
+        reason: "Fallback judge under the default hook budget",
+      }).fn(req);
+    };
+
+    const out = (await evaluateHookPayloadAsync(
+      "antigravity",
+      {
+        invocationNum: 0,
+        lastUserInput: "Find where the quota policy is applied and summarize the call chain",
+      },
+      {
+        env: cleanEnv,
+        profilesPath: profilesFile,
+        quotaPath: quotaFile,
+        cachePath: cacheFile,
+        runJudgeFn,
+      },
+    )) as { injectSteps?: Array<{ systemMessage?: { systemMessage?: string } }> };
+
+    expect(attemptTimeouts).toHaveLength(2);
+    // Candidate 1 gets the reserved per-attempt slice of the default 12s hook budget.
+    expect(attemptTimeouts[0]).toBe(Math.floor(12_000 * 0.55));
+    // Candidate 2 gets the remaining budget, capped by the same 12s hook deadline.
+    expect(attemptTimeouts[1]!).toBeGreaterThan(0);
+    expect(attemptTimeouts[1]!).toBeLessThanOrEqual(12_000);
+    const message = out.injectSteps?.[0]?.systemMessage?.systemMessage ?? "";
+    expect(message).toContain("Fallback judge under the default hook budget");
   });
 
   it("reserves fallback budget below the host hook timeout when presets configure a 25s judge", async () => {
