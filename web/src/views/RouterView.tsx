@@ -160,14 +160,23 @@ export function RouterView({
     }
   };
 
+  const effectiveRole: string | null = config.roles[testRole] ? testRole : roleNames[0] ?? null;
+
   const handleSubmitTest = (e: React.FormEvent) => {
     e.preventDefault();
-    void executeJudgeTest(testPrompt, testRole);
+    if (!effectiveRole) {
+      setTestError('No roles configured.');
+      return;
+    }
+    void executeJudgeTest(testPrompt, effectiveRole);
   };
 
   const handleSampleClick = (sample: (typeof SAMPLE_PROMPTS)[number]) => {
-    const fallbackRole = config.roles[testRole] ? testRole : roleNames[0] ?? 'coder_routine';
-    const targetRole = config.roles[sample.role] ? sample.role : fallbackRole;
+    if (!effectiveRole) {
+      setTestError('No roles configured.');
+      return;
+    }
+    const targetRole = config.roles[sample.role] ? sample.role : effectiveRole;
     setTestRole(targetRole);
     setTestPrompt(sample.prompt);
     void executeJudgeTest(sample.prompt, targetRole);
@@ -472,7 +481,7 @@ export function RouterView({
           <Button
             key={sample.id}
             ghost
-            disabled={runningTest}
+            disabled={runningTest || roleNames.length === 0}
             onClick={() => handleSampleClick(sample)}
           >
             {sample.label}
@@ -498,7 +507,7 @@ export function RouterView({
             />
           </FormField>
 
-          <Button primary type="submit" loading={runningTest}>
+          <Button primary type="submit" loading={runningTest} disabled={roleNames.length === 0}>
             Run test
           </Button>
         </form>
