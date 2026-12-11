@@ -24,8 +24,10 @@ import {
   buildRenameChatArgs,
   buildSnapshotArgs,
   canAttachRunToChat,
+  captureUnboundBaseline,
   computePollDelayMs,
   createInitialUiState,
+  detectAutoBindChatId,
   detectInitialScope,
   detectSurfaceMode,
   FAST_POLL_DELAY_MS,
@@ -1274,6 +1276,134 @@ describe("MCP App UI scope state helpers", () => {
       expect(chats).toHaveLength(1);
       expect(chats[0]?.chatId).toBe("chat-running");
       expect(chats[0]?.runningCount).toBe(1);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("auto-binds unbound side panes on unambiguous new MCP activity without false-binding on log streams", async () => {
+    // 1. Delta detection helpers
+    const existingChatA: UiChatSummary = {
+      chatId: "chat-a",
+      label: "Chat A",
+      runningCount: 1,
+      totalCount: 2,
+      lastActivityAt: "2026-12-11T19:00:00.000Z",
+      mcpActivitySeq: 4,
+    };
+    const baseline = captureUnboundBaseline([
+      existingChatA,
+      {
+        chatId: null,
+        label: "Unassigned / CLI",
+        runningCount: 0,
+        totalCount: 1,
+        lastActivityAt: "2026-12-11T19:00:00.000Z",
+      },
+    ]);
+
+    // Streaming logs in an already-running chat only bump lastActivityAt — MUST NOT auto-bind
+    expect(
+      detectAutoBindChatId(baseline, [
+        { ...existingChatA, lastActivityAt: "2026-12-11T19:00:05.000Z" },
+      ]),
+    ).toBeNull();
+
+    // Brand-new chat appearing after baseline auto-binds immediately
+    const newChatB: UiChatSummary = {
+      chatId: "chat-b",
+      label: "Chat B",
+      runningCount: 1,
+      totalCount: 1,
+      lastActivityAt: "2026-12-11T19:00:06.000Z",
+      mcpActivitySeq: 5,
+    };
+    expect(detectAutoBindChatId(baseline, [existingChatA, newChatB])).toBe("chat-b");
+
+    // Existing chat making a new MCP call (mcpActivitySeq bumped) auto-binds immediately
+    expect(
+      detectAutoBindChatId(baseline, [{ ...existingChatA, mcpActivitySeq: 5 }]),
+    ).toBe("chat-a");
+
+    // Existing chat starting a new run (totalCount bumped) auto-binds immediately
+    expect(
+      detectAutoBindChatId(baseline, [{ ...existingChatA, totalCount: 3 }]),
+    ).toBe("chat-a");
+
+    // Two chats becoming newly active in the same poll is ambiguous — MUST NOT guess
+    const newChatC: UiChatSummary = {
+      chatId: "chat-c",
+      label: "Chat C",
+      runningCount: 0,
+      totalCount: 1,
+      lastActivityAt: "2026-12-11T19:00:06.000Z",
+      mcpActivitySeq: 6,
+    };
+    expect(detectAutoBindChatId(baseline, [existingChatA, newChatB, newChatC])).toBeNull();
+
+    // 2. applyToolInput handles nested Arguments.chatId and lets host rebind provisional bindings
+    const state = createInitialUiState({ scope: "chat", chatId: null, needsChatId: true });
+    expect(bindChatManually(state, "chat-b")).toBe(true);
+    expect(state.manualChatBinding).toBe(true);
+
+    const nestedInput = applyToolInput(state, { Arguments: { chatId: "chat-real" } });
+    expect(nestedInput.changed).toBe(true);
+    expect(state.chatId).toBe("chat-real");
+    expect(state.manualChatBinding).toBe(false);
+
+    // Once host-verified via ontoolresult, cross-chat ontoolinput stays blocked
+    applyToolResult(state, {
+      scope: "chat",
+      chatId: "chat-real",
+      needsChatId: false,
+      runs: [],
+      activePreset: "antigravity-20",
+      presets: [],
+    });
+    expect(state.hasVerifiedChatBinding).toBe(true);
+    expect(state.manualChatBinding).toBe(false);
+    expect(applyToolInput(state, { chatId: "chat-other" })).toEqual({
+      changed: false,
+      shouldFetch: false,
+    });
+    expect(state.chatId).toBe("chat-real");
+
+    // 3. Server-side MCP activity tracking surfaces fresh chats in mesh_app_list_chats
+    const dir = mkdtempSync(join(tmpdir(), "agent-mesh-auto-bind-"));
+    try {
+      const localStore: LiveRunsStoreOptions = {
+        runsPath: join(dir, "state", "active-runs.json"),
+        chatsDir: join(dir, "state", "chats"),
+        logsDir: join(dir, "logs", "runs"),
+      };
+      const srv = createAgentMeshServer({ runsStore: localStore }) as unknown as InspectableMcpServer;
+
+      // Baseline: no chats yet
+      const listBefore = await srv._registeredTools.mesh_app_list_chats!.handler({});
+      const chatsBefore = listBefore.structuredContent?.chats as UiChatSummary[];
+      expect(chatsBefore).toEqual([]);
+      const serverBaseline = captureUnboundBaseline(chatsBefore);
+
+      // Calling mesh_monitor({ chatId }) on a brand-new chat with 0 runs records MCP activity
+      await srv._registeredTools.mesh_monitor!.handler({ chatId: "chat-zero-runs" });
+      const listAfterMonitor = await srv._registeredTools.mesh_app_list_chats!.handler({});
+      const chatsAfterMonitor = listAfterMonitor.structuredContent?.chats as UiChatSummary[];
+      expect(chatsAfterMonitor).toHaveLength(1);
+      expect(chatsAfterMonitor[0]?.chatId).toBe("chat-zero-runs");
+      expect(chatsAfterMonitor[0]?.totalCount).toBe(0);
+      expect(chatsAfterMonitor[0]?.mcpActivitySeq).toBe(1);
+      expect(detectAutoBindChatId(serverBaseline, chatsAfterMonitor)).toBe("chat-zero-runs");
+
+      // Subsequent mesh_wait increments mcpActivitySeq for that chat
+      const baseline2 = captureUnboundBaseline(chatsAfterMonitor);
+      await srv._registeredTools.mesh_wait!.handler({
+        runId: "run_missing",
+        chatId: "chat-zero-runs",
+      });
+      const listAfterWait = await srv._registeredTools.mesh_app_list_chats!.handler({});
+      const chatsAfterWait = listAfterWait.structuredContent?.chats as UiChatSummary[];
+      expect(chatsAfterWait[0]?.mcpActivitySeq).toBe(2);
+      expect(detectAutoBindChatId(baseline2, chatsAfterWait)).toBe("chat-zero-runs");
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

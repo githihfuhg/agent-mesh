@@ -17,8 +17,10 @@ import {
   buildRenameChatArgs,
   buildSnapshotArgs,
   canAttachRunToChat,
+  captureUnboundBaseline,
   computePollDelayMs,
   createInitialUiState,
+  detectAutoBindChatId,
   detectInitialScope,
   detectSurfaceMode,
   formatBindWaitingHint,
@@ -26,9 +28,11 @@ import {
   isUnboundChatView,
   selectGlobalChatFilter,
   shouldApplyResponse,
+  UNBOUND_POLL_DELAY_MS,
   type ChatSummary,
   type LiveRunRecord,
   type SnapshotPayload,
+  type UnboundChatBaselineEntry,
 } from "./state.ts";
 import {
   createSubagentsView,
@@ -43,6 +47,8 @@ let unboundChatsSeq = 0;
 let inFlightGeneration: number | null = null;
 let pendingRefetch = false;
 let bindWaitTimer: number | null = null;
+let unboundPollTimer: number | null = null;
+let unboundBaseline: Record<string, UnboundChatBaselineEntry> | null = null;
 
 function clearBindWaitTimer() {
   if (bindWaitTimer !== null) {
@@ -51,8 +57,31 @@ function clearBindWaitTimer() {
   }
 }
 
+function clearUnboundPollTimer() {
+  if (unboundPollTimer !== null) {
+    window.clearTimeout(unboundPollTimer);
+    unboundPollTimer = null;
+  }
+}
+
+function scheduleUnboundPoll() {
+  clearUnboundPollTimer();
+  if (!isUnboundChatView(state)) {
+    unboundBaseline = null;
+    return;
+  }
+  unboundPollTimer = window.setTimeout(() => {
+    unboundPollTimer = null;
+    void fetchUnboundChats();
+  }, UNBOUND_POLL_DELAY_MS);
+}
+
 async function fetchUnboundChats() {
-  if (!isUnboundChatView(state)) return;
+  if (!isUnboundChatView(state)) {
+    clearUnboundPollTimer();
+    unboundBaseline = null;
+    return;
+  }
   const gen = state.scopeGeneration;
   const seq = ++unboundChatsSeq;
   try {
@@ -65,7 +94,24 @@ async function fetchUnboundChats() {
     }
     const data = extractStructured(res);
     if (Array.isArray(data?.chats)) {
-      state.chats = data.chats as ChatSummary[];
+      const chats = data.chats as ChatSummary[];
+      state.chats = chats;
+      if (unboundBaseline === null) {
+        unboundBaseline = captureUnboundBaseline(chats);
+      } else {
+        const autoChatId = detectAutoBindChatId(unboundBaseline, chats);
+        if (autoChatId && bindChatManually(state, autoChatId)) {
+          unboundBaseline = null;
+          clearUnboundPollTimer();
+          clearBindWaitTimer();
+          snapshotSeq++;
+          scheduleNextPoll();
+          render();
+          void fetchSnapshot(true);
+          return;
+        }
+        unboundBaseline = captureUnboundBaseline(chats);
+      }
       if (state.statusMessage?.startsWith("Waiting for mesh_monitor")) {
         state.statusMessage = formatBindWaitingHint(state.chats.length > 0);
       }
@@ -73,6 +119,10 @@ async function fetchUnboundChats() {
     }
   } catch {
     // Non-fatal: manual chat picker stays hidden if unavailable.
+  } finally {
+    if (seq === unboundChatsSeq && shouldApplyResponse(state, gen) && isUnboundChatView(state)) {
+      scheduleUnboundPoll();
+    }
   }
 }
 
@@ -402,6 +452,8 @@ function mountView() {
     },
     onBindSpecificChat: (chatId) => {
       if (bindChatManually(state, chatId)) {
+        unboundBaseline = null;
+        clearUnboundPollTimer();
         clearBindWaitTimer();
         snapshotSeq++;
         scheduleNextPoll();
@@ -459,6 +511,8 @@ app.ontoolinput = ({ arguments: args }) => {
   }
   if (changed) {
     if (state.scope === "chat" && state.chatId) {
+      unboundBaseline = null;
+      clearUnboundPollTimer();
       clearBindWaitTimer();
       state.fastPollUntil = Date.now() + BIND_FAST_POLL_WINDOW_MS;
     }
@@ -481,6 +535,8 @@ app.ontoolresult = (result) => {
     snapshotSeq++;
   }
   if (state.scope === "chat" && state.chatId && !state.needsChatId) {
+    unboundBaseline = null;
+    clearUnboundPollTimer();
     clearBindWaitTimer();
     state.fastPollUntil = Date.now() + BIND_FAST_POLL_WINDOW_MS;
   }

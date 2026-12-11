@@ -8,6 +8,7 @@ export const BIND_WAIT_HINT_DELAY_MS = 3_500;
 export const BIND_FAST_POLL_WINDOW_MS = 8_000;
 export const FAST_POLL_DELAY_MS = 600;
 export const RUNNING_POLL_DELAY_MS = 1_200;
+export const UNBOUND_POLL_DELAY_MS = 1_500;
 export const IDLE_POLL_DELAY_MS = 5_000;
 
 export function formatBindWaitingHint(hasAvailableChats: boolean): string {
@@ -115,6 +116,13 @@ export interface ChatSummary {
   totalCount: number;
   lastActivityAt: string;
   latestTask?: string;
+  mcpActivitySeq?: number;
+  mcpActivityAt?: number;
+}
+
+export interface UnboundChatBaselineEntry {
+  totalCount: number;
+  mcpActivitySeq: number;
 }
 
 export interface SnapshotPayload {
@@ -374,6 +382,38 @@ function resetScopedData(state: MonitorUiState): void {
   state.loadingFilter = false;
 }
 
+export function captureUnboundBaseline(
+  chats: ChatSummary[],
+): Record<string, UnboundChatBaselineEntry> {
+  const baseline: Record<string, UnboundChatBaselineEntry> = {};
+  for (const chat of chats) {
+    const id = normalizeChatId(chat.chatId);
+    if (!id || id === UNASSIGNED_CHAT_FILTER) continue;
+    baseline[id] = {
+      totalCount: chat.totalCount,
+      mcpActivitySeq: chat.mcpActivitySeq ?? 0,
+    };
+  }
+  return baseline;
+}
+
+export function detectAutoBindChatId(
+  baseline: Record<string, UnboundChatBaselineEntry>,
+  chats: ChatSummary[],
+): string | null {
+  const newlyActive: string[] = [];
+  for (const chat of chats) {
+    const id = normalizeChatId(chat.chatId);
+    if (!id || id === UNASSIGNED_CHAT_FILTER) continue;
+    const prev = baseline[id];
+    const seq = chat.mcpActivitySeq ?? 0;
+    if (!prev || seq > prev.mcpActivitySeq || chat.totalCount > prev.totalCount) {
+      newlyActive.push(id);
+    }
+  }
+  return newlyActive.length === 1 ? newlyActive[0]! : null;
+}
+
 export function bindChatManually(
   state: MonitorUiState,
   chatId: string | null | undefined,
@@ -534,9 +574,16 @@ export function applyToolInput(
   const rec = args as Record<string, unknown>;
   let changed = false;
 
-  const incomingChatId = normalizeChatId(rec.chatId);
+  const nestedArgs =
+    rec.Arguments && typeof rec.Arguments === "object" && !Array.isArray(rec.Arguments)
+      ? (rec.Arguments as Record<string, unknown>)
+      : rec.arguments && typeof rec.arguments === "object" && !Array.isArray(rec.arguments)
+        ? (rec.arguments as Record<string, unknown>)
+        : null;
+  const incomingChatId = normalizeChatId(rec.chatId ?? nestedArgs?.chatId);
   if (
     state.hasVerifiedChatBinding &&
+    !state.manualChatBinding &&
     state.scope === "chat" &&
     incomingChatId &&
     incomingChatId !== state.chatId
@@ -551,6 +598,10 @@ export function applyToolInput(
       state.selectedChatFilter !== null
     ) {
       resetScopedData(state);
+    }
+    if (state.chatId !== incomingChatId) {
+      state.hasVerifiedChatBinding = false;
+      state.manualChatBinding = false;
     }
     state.scope = "chat";
     state.scopeLocked = true;

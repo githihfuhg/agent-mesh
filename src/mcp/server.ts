@@ -366,6 +366,22 @@ export function createAgentMeshServer(opts?: {
   const quotaPath = opts?.quotaPath;
   const ledgerFilePath = opts?.ledgerFilePath;
   const jobRegistry = new McpJobRegistry();
+  let mcpActivitySeq = 0;
+  const mcpActivityByChatId = new Map<
+    string,
+    { seq: number; at: number; cwd?: string }
+  >();
+  const recordChatMcpActivity = (chatId: string | undefined, cwd?: string): void => {
+    const normalized = normalizeChatId(chatId);
+    if (!normalized || normalized === "__unassigned__") return;
+    mcpActivitySeq += 1;
+    const prev = mcpActivityByChatId.get(normalized);
+    mcpActivityByChatId.set(normalized, {
+      seq: mcpActivitySeq,
+      at: Date.now(),
+      cwd: cwd?.trim() || prev?.cwd,
+    });
+  };
   const titlesPath = resolveTitlesPath(opts?.titlesPath, runsStore);
   const titlesSyncOpts: SyncHostChatTitlesOptions = {
     ...opts?.chatTitlesSync,
@@ -508,6 +524,7 @@ export function createAgentMeshServer(opts?: {
         const { config } = loadProfiles(profilesPath);
         const targetRole = role ?? "research";
         const effectiveChatId = extractChatIdFromExtra(extra) ?? normalizeChatId(chatId);
+        recordChatMcpActivity(effectiveChatId, cwd);
         const resolvedAttachments = resolveAttachments(attachments, cwd);
         const runId = generateRunId();
 
@@ -687,6 +704,7 @@ export function createAgentMeshServer(opts?: {
         const worktreePolicy = resolveWorktreeConfig(config);
         const targetRole = role ?? "coder_routine";
         const effectiveChatId = extractChatIdFromExtra(extra) ?? normalizeChatId(chatId);
+        recordChatMcpActivity(effectiveChatId, cwd);
         // Resolve attachments against the ORIGINAL cwd BEFORE creating an isolated worktree.
         const resolvedAttachments = resolveAttachments(attachments, cwd);
         let execCwd = cwd;
@@ -861,6 +879,7 @@ export function createAgentMeshServer(opts?: {
     async ({ runId, chatId, waitMs }, extra) => {
       try {
         const effectiveChatId = extractChatIdFromExtra(extra) ?? normalizeChatId(chatId);
+        recordChatMcpActivity(effectiveChatId);
         const trimmedRunId = runId.trim();
         const job = jobRegistry.get(trimmedRunId);
 
@@ -978,6 +997,7 @@ export function createAgentMeshServer(opts?: {
     },
     async ({ runId, chatId }, extra) => {
       const effectiveChatId = extractChatIdFromExtra(extra) ?? normalizeChatId(chatId);
+      recordChatMcpActivity(effectiveChatId);
       const snapshot = await buildChatMonitorSnapshot(
         effectiveChatId,
         runId,
@@ -1087,14 +1107,49 @@ export function createAgentMeshServer(opts?: {
     },
     async () => {
       const allRuns = listLiveRuns({ ...runsStore, scope: "global", chatId: undefined });
-      const chatIds = allRuns.map((r) => r.chatId);
+      const chatIds = [
+        ...allRuns.map((r) => r.chatId),
+        ...mcpActivityByChatId.keys(),
+      ];
       const { titles } = await syncHostChatTitles(chatIds, titlesSyncOpts);
-      const chats = summarizeChats(allRuns, titles).filter(
-        (c): c is ChatSummary & { chatId: string } => {
-          const id = normalizeChatId(c.chatId ?? undefined);
-          return Boolean(id && id !== "__unassigned__");
-        },
-      );
+      const seenChatIds = new Set<string>();
+      const chats: Array<
+        ChatSummary & { chatId: string; mcpActivitySeq?: number; mcpActivityAt?: number }
+      > = [];
+      for (const c of summarizeChats(allRuns, titles)) {
+        const id = normalizeChatId(c.chatId ?? undefined);
+        if (!id || id === "__unassigned__") continue;
+        seenChatIds.add(id);
+        const activity = mcpActivityByChatId.get(id);
+        chats.push({
+          ...c,
+          chatId: id,
+          ...(activity
+            ? { mcpActivitySeq: activity.seq, mcpActivityAt: activity.at }
+            : {}),
+        });
+      }
+      for (const [id, activity] of mcpActivityByChatId) {
+        if (seenChatIds.has(id)) continue;
+        const titleEntry = titles[id];
+        chats.push({
+          chatId: id,
+          label: formatChatLabel(id, activity.cwd, titleEntry?.title),
+          ...(titleEntry ? { title: titleEntry.title, titleSource: titleEntry.source } : {}),
+          ...(activity.cwd ? { cwd: activity.cwd } : {}),
+          runningCount: 0,
+          totalCount: 0,
+          lastActivityAt: new Date(activity.at).toISOString(),
+          mcpActivitySeq: activity.seq,
+          mcpActivityAt: activity.at,
+        });
+      }
+      chats.sort((a, b) => {
+        if (a.runningCount !== b.runningCount) return b.runningCount - a.runningCount;
+        const aTime = Math.max(Date.parse(a.lastActivityAt) || 0, a.mcpActivityAt ?? 0);
+        const bTime = Math.max(Date.parse(b.lastActivityAt) || 0, b.mcpActivityAt ?? 0);
+        return bTime - aTime;
+      });
       return {
         content: [{ type: "text" as const, text: JSON.stringify({ chats }) }],
         structuredContent: { chats },
