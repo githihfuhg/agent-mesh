@@ -237,6 +237,8 @@ export async function runJudgeWithFallback<T>(opts: {
 }> {
   const attempts: JudgeFallbackAttempt[] = [];
   const startedAt = Date.now();
+  const deadlineAt =
+    typeof opts.totalTimeoutMs === "number" ? startedAt + opts.totalTimeoutMs : undefined;
   const defaultAttemptTimeoutMs = opts.defaultAttemptTimeoutMs ?? 25_000;
   const nowMs = opts.now ?? Date.now();
   const activeQuotaState: Record<string, QuotaEntry> = opts.quotaState
@@ -278,10 +280,9 @@ export async function runJudgeWithFallback<T>(opts: {
 
     let timeoutMs = target.timeoutMs ?? defaultAttemptTimeoutMs;
     let remainingMs: number | undefined;
-    if (opts.totalTimeoutMs !== undefined) {
-      const elapsed = Date.now() - startedAt;
-      remainingMs = opts.totalTimeoutMs - elapsed;
-      if (remainingMs <= 0 || (opts.totalTimeoutMs >= 1_000 && remainingMs < 1_000)) {
+    if (deadlineAt !== undefined) {
+      remainingMs = deadlineAt - Date.now();
+      if (remainingMs <= 0 || (opts.totalTimeoutMs! >= 1_000 && remainingMs < 1_000)) {
         break;
       }
       timeoutMs = Math.min(timeoutMs, remainingMs);
@@ -297,16 +298,36 @@ export async function runJudgeWithFallback<T>(opts: {
       });
 
       let res: RunResult;
-      if (remainingMs !== undefined) {
+      if (deadlineAt !== undefined) {
+        // Synchronous work inside runTargetFn can burn the whole budget before we arm the
+        // timer; always re-derive the remaining time from the absolute deadline.
+        if (Date.now() >= deadlineAt) {
+          attempts.push({
+            target,
+            outcome: "failed",
+            reason: "deadline exceeded",
+          });
+          break;
+        }
+        const timerMs = Math.max(0, deadlineAt - Date.now());
         const deadlineSymbol = Symbol("judge-deadline");
         let timer: ReturnType<typeof setTimeout> | undefined;
         const deadlinePromise = new Promise<typeof deadlineSymbol>((resolve) => {
-          timer = setTimeout(() => resolve(deadlineSymbol), remainingMs);
+          timer = setTimeout(() => resolve(deadlineSymbol), timerMs);
         });
         runPromise.catch(() => {});
         try {
           const raced = await Promise.race([runPromise, deadlinePromise]);
           if (raced === deadlineSymbol) {
+            attempts.push({
+              target,
+              outcome: "failed",
+              reason: "deadline exceeded",
+            });
+            break;
+          }
+          if (Date.now() > deadlineAt) {
+            // The attempt finished, but past the absolute deadline; never accept a late verdict.
             attempts.push({
               target,
               outcome: "failed",
@@ -357,44 +378,54 @@ export async function runJudgeWithFallback<T>(opts: {
 
       const errText = res.error ?? res.output ?? "judge execution failed";
       if (res.errorKind === "auth_error") {
+        // Update in-memory state first so later candidates on the same provider are skipped
+        // even when quota persistence is unavailable (recordQuota + unwritable quotaPath).
+        const pKey = providerKey(target);
+        const updatedAt = new Date(nowMs).toISOString();
+        activeQuotaState[pKey] = {
+          key: pKey,
+          failures: (activeQuotaState[pKey]?.failures ?? 0) + 1,
+          cooldownUntil: 0,
+          authError: true,
+          lastError: errText.slice(0, 500),
+          updatedAt,
+        };
         if (opts.recordQuota) {
-          const entry = recordAuthError(target, errText, opts.quotaPath, opts.now);
-          activeQuotaState[entry.key] = entry;
-        } else {
-          const pKey = providerKey(target);
+          try {
+            const entry = recordAuthError(target, errText, opts.quotaPath, opts.now);
+            activeQuotaState[entry.key] = entry;
+          } catch {
+            // Persistence failed; keep the in-memory block for the rest of this chain.
+          }
+        }
+      } else if (res.rateLimited || res.errorKind === "rate_limited") {
+        // Same ordering for rate limits: block the target (and pool) in memory before persisting.
+        const tKey = targetKey(target);
+        const cooldownUntil = nowMs + 5 * 60_000;
+        const updatedAt = new Date(nowMs).toISOString();
+        activeQuotaState[tKey] = {
+          key: tKey,
+          failures: (activeQuotaState[tKey]?.failures ?? 0) + 1,
+          cooldownUntil,
+          lastError: errText.slice(0, 500),
+          updatedAt,
+        };
+        if (isPoolLevelRateLimit(target, errText)) {
+          const pKey = poolKey(poolIdForTarget(target, errText));
           activeQuotaState[pKey] = {
             key: pKey,
             failures: (activeQuotaState[pKey]?.failures ?? 0) + 1,
-            cooldownUntil: 0,
-            authError: true,
-            lastError: errText.slice(0, 500),
-            updatedAt: new Date(nowMs).toISOString(),
-          };
-        }
-      } else if (res.rateLimited || res.errorKind === "rate_limited") {
-        if (opts.recordQuota) {
-          recordRateLimit(target, errText, opts.quotaPath, opts.now);
-          Object.assign(activeQuotaState, loadQuotaState(opts.quotaPath));
-        } else {
-          const tKey = targetKey(target);
-          const cooldownUntil = nowMs + 5 * 60_000;
-          const updatedAt = new Date(nowMs).toISOString();
-          activeQuotaState[tKey] = {
-            key: tKey,
-            failures: (activeQuotaState[tKey]?.failures ?? 0) + 1,
-            cooldownUntil,
+            cooldownUntil: Math.max(activeQuotaState[pKey]?.cooldownUntil ?? 0, cooldownUntil),
             lastError: errText.slice(0, 500),
             updatedAt,
           };
-          if (isPoolLevelRateLimit(target, errText)) {
-            const pKey = poolKey(poolIdForTarget(target, errText));
-            activeQuotaState[pKey] = {
-              key: pKey,
-              failures: (activeQuotaState[pKey]?.failures ?? 0) + 1,
-              cooldownUntil: Math.max(activeQuotaState[pKey]?.cooldownUntil ?? 0, cooldownUntil),
-              lastError: errText.slice(0, 500),
-              updatedAt,
-            };
+        }
+        if (opts.recordQuota) {
+          try {
+            recordRateLimit(target, errText, opts.quotaPath, opts.now);
+            Object.assign(activeQuotaState, loadQuotaState(opts.quotaPath));
+          } catch {
+            // Persistence failed; keep the in-memory cooldown for the rest of this chain.
           }
         }
       }
