@@ -642,14 +642,14 @@ export function createAgentMeshServer(opts?: {
     {
       title: "Delegate Subagent",
       description:
-        "Delegate a coding, UI/design, review, or verification task to a configured role (e.g. coder_routine, ui_design, checker, auto), with complexity + UI routing, image/file attachments, inherited host skills/MCP, auto-detach for long runs, and automatic worktree cleanup.",
+        "Delegate a coding, UI/design, review, verification, or manual QA/testing task to a configured role (e.g. coder_routine, ui_design, checker, manual_tester, auto), with complexity + UI routing, image/file attachments, inherited host skills/MCP, auto-detach for long runs, and automatic worktree cleanup.",
       inputSchema: {
         task: z.string().min(1).describe("Task specification, acceptance criteria, and test instructions."),
         cwd: z.string().min(1).describe("Absolute path to the target repository or working directory."),
         role: z
           .string()
           .optional()
-          .describe('Role name from profiles.json (default: "coder_routine"; use "ui_design" for frontend/UI, "checker" for review/audit, or "auto" for router classification).'),
+          .describe('Role name from profiles.json (default: "coder_routine"; use "ui_design" for frontend/UI, "checker" for review/audit, "manual_tester" for Playwright / Chrome DevTools verification, test-environment setup, and routine manual QA, or "auto" for router classification).'),
         autoRoute: z
           .boolean()
           .optional()
