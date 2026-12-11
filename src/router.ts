@@ -225,6 +225,8 @@ export async function runJudgeWithFallback<T>(opts: {
   parse: (output: string) => T | null;
   totalTimeoutMs?: number;
   defaultAttemptTimeoutMs?: number;
+  /** Hard cap applied to every single attempt, independent of per-target timeouts. */
+  maxAttemptTimeoutMs?: number;
   quotaState?: Record<string, QuotaEntry>;
   now?: number;
   recordQuota?: boolean;
@@ -240,6 +242,11 @@ export async function runJudgeWithFallback<T>(opts: {
   const deadlineAt =
     typeof opts.totalTimeoutMs === "number" ? startedAt + opts.totalTimeoutMs : undefined;
   const defaultAttemptTimeoutMs = opts.defaultAttemptTimeoutMs ?? 25_000;
+  // Never burn the whole budget on a single attempt when a fallback still has to run.
+  const minAttemptWindowMs =
+    opts.totalTimeoutMs !== undefined
+      ? Math.min(1_000, Math.floor(opts.totalTimeoutMs * 0.2))
+      : 1_000;
   const nowMs = opts.now ?? Date.now();
   const activeQuotaState: Record<string, QuotaEntry> = opts.quotaState
     ? { ...opts.quotaState }
@@ -278,15 +285,22 @@ export async function runJudgeWithFallback<T>(opts: {
       continue;
     }
 
-    let timeoutMs = target.timeoutMs ?? defaultAttemptTimeoutMs;
     let remainingMs: number | undefined;
     if (deadlineAt !== undefined) {
       remainingMs = deadlineAt - Date.now();
-      if (remainingMs <= 0 || (opts.totalTimeoutMs! >= 1_000 && remainingMs < 1_000)) {
+      if (remainingMs <= 0 || remainingMs < minAttemptWindowMs) {
         break;
       }
-      timeoutMs = Math.min(timeoutMs, remainingMs);
     }
+
+    // Cap the attempt itself, not just the shared deadline: candidate 1 must leave room for
+    // candidate 2 even when its configured timeout (e.g. 25s in shipped presets) exceeds the
+    // host hook budget.
+    const attemptTimeoutMs = Math.min(
+      target.timeoutMs ?? defaultAttemptTimeoutMs,
+      opts.maxAttemptTimeoutMs ?? Number.POSITIVE_INFINITY,
+      remainingMs ?? Number.POSITIVE_INFINITY,
+    );
 
     try {
       const attemptPromise = opts.runTargetFn({
@@ -294,17 +308,53 @@ export async function runJudgeWithFallback<T>(opts: {
         cwd: opts.cwd,
         target,
         readOnly: true,
-        timeoutMs,
+        timeoutMs: attemptTimeoutMs,
       });
       // Attach a rejection handler before any early exit below: a runner whose synchronous
       // setup burned the deadline would otherwise leave this promise unhandled.
       void attemptPromise.catch(() => undefined);
 
       let res: RunResult;
-      if (deadlineAt !== undefined) {
-        // Synchronous work inside runTargetFn can burn the whole budget before we arm the
-        // timer; always re-derive the remaining time from the absolute deadline.
-        if (Date.now() >= deadlineAt) {
+      // Synchronous work inside runTargetFn can burn the whole budget before we arm the
+      // timer; always re-derive the remaining time from the absolute deadline.
+      if (deadlineAt !== undefined && Date.now() >= deadlineAt) {
+        attempts.push({
+          target,
+          outcome: "failed",
+          reason: "deadline exceeded",
+        });
+        break;
+      }
+      const attemptDeadlineAt = Math.min(
+        deadlineAt ?? Number.POSITIVE_INFINITY,
+        Date.now() + attemptTimeoutMs,
+      );
+      const timerSymbol = Symbol("judge-attempt-deadline");
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const timerPromise = new Promise<typeof timerSymbol>((resolve) => {
+        timer = setTimeout(
+          () => resolve(timerSymbol),
+          Math.max(0, attemptDeadlineAt - Date.now()),
+        );
+      });
+      try {
+        const raced = await Promise.race([attemptPromise, timerPromise]);
+        if (raced === timerSymbol) {
+          // Only the absolute deadline ends the chain; a per-attempt timeout just frees the
+          // remaining budget for the next candidate.
+          const deadlineHit = deadlineAt !== undefined && Date.now() >= deadlineAt;
+          attempts.push({
+            target,
+            outcome: "failed",
+            reason: deadlineHit ? "deadline exceeded" : "attempt timeout",
+          });
+          if (deadlineHit) {
+            break;
+          }
+          continue;
+        }
+        if (deadlineAt !== undefined && Date.now() > deadlineAt) {
+          // The attempt finished, but past the absolute deadline; never accept a late verdict.
           attempts.push({
             target,
             outcome: "failed",
@@ -312,39 +362,11 @@ export async function runJudgeWithFallback<T>(opts: {
           });
           break;
         }
-        const timerMs = Math.max(0, deadlineAt - Date.now());
-        const deadlineSymbol = Symbol("judge-deadline");
-        let timer: ReturnType<typeof setTimeout> | undefined;
-        const deadlinePromise = new Promise<typeof deadlineSymbol>((resolve) => {
-          timer = setTimeout(() => resolve(deadlineSymbol), timerMs);
-        });
-        try {
-          const raced = await Promise.race([attemptPromise, deadlinePromise]);
-          if (raced === deadlineSymbol) {
-            attempts.push({
-              target,
-              outcome: "failed",
-              reason: "deadline exceeded",
-            });
-            break;
-          }
-          if (Date.now() > deadlineAt) {
-            // The attempt finished, but past the absolute deadline; never accept a late verdict.
-            attempts.push({
-              target,
-              outcome: "failed",
-              reason: "deadline exceeded",
-            });
-            break;
-          }
-          res = raced;
-        } finally {
-          if (timer !== undefined) {
-            clearTimeout(timer);
-          }
+        res = raced;
+      } finally {
+        if (timer !== undefined) {
+          clearTimeout(timer);
         }
-      } else {
-        res = await attemptPromise;
       }
 
       if (res.ok && res.output) {

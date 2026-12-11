@@ -764,11 +764,18 @@ export function buildHookAdviceFromVerdict(
   }
 
   if (verdict.intent === "qa") {
-    const primaryTarget =
-      config.roles.manual_tester?.chain[0] ?? config.roles.coder_routine?.chain[0];
+    // Legacy profiles may predate roles.manual_tester; never emit an unresolvable
+    // `role: "manual_tester"` (mesh_delegate would reject it with `Unknown role`).
+    const hasManualTester = Boolean(config.roles.manual_tester?.chain?.length);
+    const effectiveRole = hasManualTester ? "manual_tester" : "coder_routine";
+    const primaryTarget = hasManualTester
+      ? config.roles.manual_tester!.chain[0]
+      : config.roles.coder_routine?.chain[0];
     const primary = formatTarget(primaryTarget);
     if (isOpenCodeHost && primaryTarget?.runner === "opencode") {
-      const subagent = resolveNativeSubagentName({ intent: "qa" });
+      const subagent = hasManualTester
+        ? resolveNativeSubagentName({ intent: "qa" })
+        : resolveNativeSubagentName({ intent: "coding" });
       return {
         intent: "qa",
         recommendedRole: subagent,
@@ -780,7 +787,7 @@ export function buildHookAdviceFromVerdict(
     if (isSameExecutorModel(harness, callerModel, primaryTarget)) {
       return {
         intent: "qa",
-        recommendedRole: "manual_tester",
+        recommendedRole: effectiveRole,
         preferNativeSubagent: true,
         verdict,
         directive: `[agent-mesh judge | ${presetTag} | ${scoreTag}] Manual QA / test-environment task detected.${reasonNote} Target ${primary} matches your current executor model (${callerModel}). Prefer ${nativeHint} in read-write mode to drive Playwright/Chrome DevTools, run local servers, and seed fixtures instead of a redundant MCP subprocess.${statusNote}`,
@@ -789,9 +796,9 @@ export function buildHookAdviceFromVerdict(
     return {
       intent: "qa",
       recommendedTool: "mesh_delegate",
-      recommendedRole: "manual_tester",
+      recommendedRole: effectiveRole,
       verdict,
-      directive: `[agent-mesh judge | ${presetTag} | ${scoreTag}] Manual QA / test-environment task detected.${reasonNote} Delegate Playwright/Chrome DevTools verification, local test-environment/server setup, and fixture seeding to \`mesh_delegate\` with \`role: "manual_tester"\` (primary: ${primary}; pass \`attachments: [...]\` for screenshots, traces, or videos).${statusNote}`,
+      directive: `[agent-mesh judge | ${presetTag} | ${scoreTag}] Manual QA / test-environment task detected.${reasonNote} Delegate Playwright/Chrome DevTools verification, local test-environment/server setup, and fixture seeding to \`mesh_delegate\` with \`role: "${effectiveRole}"\` (primary: ${primary}; pass \`attachments: [...]\` for screenshots, traces, or videos).${statusNote}`,
     };
   }
 
@@ -1160,20 +1167,33 @@ export async function evaluateHookPayloadAsync(
   const runJudge = opts?.runJudgeFn ?? defaultRunTarget;
   const timeoutMs = opts?.timeoutMs ?? DEFAULT_HOOK_JUDGE_TIMEOUT_MS;
   const cwd = extractCwdFromPayload(payload);
-  const totalTimeoutMs =
-    opts?.timeoutMs ?? (judgeChain.length > 1 ? Math.max(timeoutMs, 18_000) : timeoutMs);
+  // Keep the whole hook comfortably below the host hook timeout (OpenCode 14s, others 15s)
+  // even when shipped presets configure router.judge.timeoutMs = 25_000.
+  const totalTimeoutMs = timeoutMs;
+  // Reserve budget for fallback candidates: a non-last judge may only spend a slice of the
+  // total, otherwise a hanging primary would consume the whole host hook budget.
+  const perAttemptCapMs = Math.max(100, Math.floor(totalTimeoutMs * 0.55));
+  const hookJudgeChain =
+    judgeChain.length > 1
+      ? judgeChain.map((target, idx) => {
+          if (idx >= judgeChain.length - 1) return target;
+          const configured = target.timeoutMs ?? totalTimeoutMs;
+          return { ...target, timeoutMs: Math.min(configured, perAttemptCapMs) };
+        })
+      : judgeChain;
 
   let verdict: HookJudgeVerdict | null = null;
   let judgeModel: string | undefined;
   try {
     const res = await runJudgeWithFallback<HookJudgeVerdict>({
-      targets: judgeChain,
+      targets: hookJudgeChain,
       prompt: judgePrompt,
       cwd,
       runTargetFn: runJudge,
       parse: parseHookJudgeOutput,
       totalTimeoutMs,
       defaultAttemptTimeoutMs: timeoutMs,
+      maxAttemptTimeoutMs: totalTimeoutMs,
       quotaState: quota,
       now,
       recordQuota: Boolean(opts?.quotaPath) || !opts?.runJudgeFn,

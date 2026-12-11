@@ -1473,7 +1473,8 @@ describe("LLM-judge hooks across 4 harnesses (antigravity, codex, claude, openco
     expect(advice.directive).toContain("Playwright");
     expect(advice.directive).toContain("attachments");
 
-    // Legacy configs predating roles.manual_tester must not throw and fall back to coder_routine.
+    // Legacy configs predating roles.manual_tester must not throw — they must emit an executable
+    // route (`coder_routine`) instead of an unresolvable `role: "manual_tester"`.
     const legacy = { ...config, roles: { ...config.roles } };
     delete legacy.roles.manual_tester;
     legacy.roles.coder_routine = {
@@ -1482,13 +1483,35 @@ describe("LLM-judge hooks across 4 harnesses (antigravity, codex, claude, openco
     };
     const legacyAdvice = buildHookAdviceFromVerdict(qaVerdict, legacy, {}, Date.now(), "codex");
     expect(legacyAdvice.recommendedTool).toBe("mesh_delegate");
-    expect(legacyAdvice.recommendedRole).toBe("manual_tester");
+    expect(legacyAdvice.recommendedRole).toBe("coder_routine");
+    expect(legacyAdvice.directive).toContain('role: "coder_routine"');
+    expect(legacyAdvice.directive).not.toContain('role: "manual_tester"');
     expect(legacyAdvice.directive).toContain("gpt-legacy-fallback");
+
+    // On OpenCode, a legacy config must recommend the native mesh-coder, not mesh-tester.
+    const legacyOpenCode = { ...config, roles: { ...config.roles } };
+    delete legacyOpenCode.roles.manual_tester;
+    legacyOpenCode.roles.coder_routine = {
+      description: "legacy coder",
+      chain: [{ runner: "opencode", model: "opencode-go/deepseek-v4.1-flash" }],
+    };
+    const legacyOpenCodeAdvice = buildHookAdviceFromVerdict(
+      qaVerdict,
+      legacyOpenCode,
+      {},
+      Date.now(),
+      "opencode",
+    );
+    expect(legacyOpenCodeAdvice.recommendedRole).toBe("mesh-coder");
+    expect(legacyOpenCodeAdvice.preferNativeSubagent).toBe(true);
+    expect(legacyOpenCodeAdvice.directive).toContain('subagent_type: "mesh-coder"');
+    expect(legacyOpenCodeAdvice.directive).not.toContain("mesh-tester");
 
     // Even without coder_routine, formatting stays clean instead of throwing.
     const bare = { ...config, roles: {} };
     const bareAdvice = buildHookAdviceFromVerdict(qaVerdict, bare, {}, Date.now(), "codex");
-    expect(bareAdvice.directive).toContain("manual_tester");
+    expect(bareAdvice.recommendedRole).toBe("coder_routine");
+    expect(bareAdvice.directive).toContain('role: "coder_routine"');
     expect(bareAdvice.directive).toContain("default");
   });
 
@@ -1610,9 +1633,9 @@ describe("LLM-judge hooks across 4 harnesses (antigravity, codex, claude, openco
 
   it("bounds hook judge fallbacks by opts.timeoutMs and fails open instead of hanging", async () => {
     const cleanEnv = { AGENT_MESH_SUBAGENT: undefined, AGENT_MESH_DISABLE_HOOKS: undefined };
-    let calls = 0;
+    const attemptTimeouts: number[] = [];
     const runJudgeFn = async (req: RunRequest): Promise<RunResult> => {
-      calls += 1;
+      attemptTimeouts.push(req.timeoutMs ?? Number.POSITIVE_INFINITY);
       if (req.target.runner === "opencode") {
         // Primary burns ~half of the total budget, then fails.
         await new Promise((resolve) => setTimeout(resolve, 200));
@@ -1650,10 +1673,78 @@ describe("LLM-judge hooks across 4 harnesses (antigravity, codex, claude, openco
     )) as { injectSteps?: Array<{ systemMessage?: { systemMessage?: string } }> };
     const elapsedMs = Date.now() - startedAt;
 
-    expect(calls).toBe(2);
-    expect(elapsedMs).toBeLessThan(1500);
+    expect(attemptTimeouts).toHaveLength(2);
+    // The fallback receives only the remaining budget, never the full host budget.
+    expect(attemptTimeouts[1]!).toBeGreaterThan(0);
+    expect(attemptTimeouts[1]!).toBeLessThan(400);
+    // Whole chain is tightly bounded by the 400ms budget (primary ~200ms + fallback share).
+    expect(elapsedMs).toBeGreaterThanOrEqual(300);
+    expect(elapsedMs).toBeLessThan(1000);
     // Substantive prompt -> fail-open general routing reminder, not {} and not a hang.
     const message = out.injectSteps?.[0]?.systemMessage?.systemMessage ?? "";
     expect(message).toContain("Active global routing");
+  });
+
+  it("reserves fallback budget below the host hook timeout when presets configure a 25s judge", async () => {
+    const cleanEnv = { AGENT_MESH_SUBAGENT: undefined, AGENT_MESH_DISABLE_HOOKS: undefined };
+    // Simulate shipped presets: judge and fallback both declare timeoutMs: 25_000.
+    const profiles = JSON.parse(readFileSync(profilesFile, "utf8")) as {
+      router?: { judge?: { timeoutMs?: number }; judgeFallback?: Array<{ timeoutMs?: number }> };
+    };
+    profiles.router = profiles.router ?? {};
+    profiles.router.judge = { ...(profiles.router.judge ?? {}), timeoutMs: 25_000 };
+    profiles.router.judgeFallback = (profiles.router.judgeFallback ?? [{}]).map((t) => ({
+      ...t,
+      timeoutMs: 25_000,
+    }));
+    writeFileSync(profilesFile, `${JSON.stringify(profiles, null, 2)}\n`, "utf8");
+
+    const attemptTimeouts: number[] = [];
+    let calls = 0;
+    const runJudgeFn = async (req: RunRequest): Promise<RunResult> => {
+      calls += 1;
+      attemptTimeouts.push(req.timeoutMs ?? Number.POSITIVE_INFINITY);
+      if (calls === 1) {
+        // Primary hangs indefinitely: only its attempt share may elapse.
+        return new Promise<RunResult>(() => undefined);
+      }
+      return makeMockJudge({
+        delegate: true,
+        intent: "qa",
+        score: 4,
+        category: "general",
+        confidence: 0.92,
+        risky: 0.2,
+        reason: "Fallback judge after hanging primary",
+      }).fn(req);
+    };
+
+    const startedAt = Date.now();
+    const out = (await evaluateHookPayloadAsync(
+      "antigravity",
+      {
+        invocationNum: 0,
+        lastUserInput: "Run Playwright against the checkout flow and report any regressions",
+      },
+      {
+        env: cleanEnv,
+        profilesPath: profilesFile,
+        quotaPath: quotaFile,
+        cachePath: cacheFile,
+        timeoutMs: 300,
+        runJudgeFn,
+      },
+    )) as { injectSteps?: Array<{ systemMessage?: { systemMessage?: string } }> };
+    const elapsedMs = Date.now() - startedAt;
+
+    expect(calls).toBe(2);
+    // Primary is capped to its reserved slice (~55% of 300ms); fallback gets what's left.
+    expect(attemptTimeouts[0]!).toBeLessThanOrEqual(165);
+    expect(attemptTimeouts[1]!).toBeGreaterThan(0);
+    expect(attemptTimeouts[1]!).toBeLessThan(300);
+    expect(elapsedMs).toBeLessThan(1000);
+    const message = out.injectSteps?.[0]?.systemMessage?.systemMessage ?? "";
+    expect(message).toContain('role: "manual_tester"');
+    expect(message).toContain("Fallback judge after hanging primary");
   });
 });
