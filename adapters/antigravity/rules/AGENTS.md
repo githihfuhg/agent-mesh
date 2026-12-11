@@ -10,7 +10,7 @@
 - **Review & Verification (`requesting-code-review`, spec compliance & code quality checks):**
   Delegate independent reviews and audits to `mesh_delegate` with `role: "checker"`. This role enforces `neverDowngrade: true` — never downgrade reviewers or checkers to fast/cheap tiers.
 - **Manual QA & Test Environments (`manual_tester`):**
-  Route Playwright / Chrome DevTools browser verification, spinning up local test servers, seeding fixtures, and routine manual QA flows to `mesh_delegate` with `role: "manual_tester"` (cheap model primary, writable so it can drive browsers and run shell commands). Keep complex production debugging, architecture, and feature implementation on `coder_routine`/`autoRoute`, and independent code reviews on `checker`.
+  Route Playwright / Chrome DevTools browser verification, spinning up local test servers, seeding fixtures, and routine manual QA flows to `mesh_delegate` with `role: "manual_tester"` (cheap DeepSeek model primary in shipped presets — DeepSeek V4.1 Flash by default — and writable so it can drive browsers and run shell commands). Keep complex production debugging, architecture, and feature implementation on `coder_routine`/`autoRoute`, and independent code reviews on `checker`.
 - **Long-Running Subagents (`mesh_wait`):**
   Subagents can run well past Antigravity's 3-minute MCP call limit. If `mesh_delegate` or `mesh_research` returns `status: "running"` with a `runId` (auto-detached cleanly before the MCP deadline), do NOT restart or redo the work inline — call `mesh_wait({ runId, chatId })` to continue waiting until it completes.
 - **Live Subagent Monitor & Per-Chat Isolation (`mesh_monitor`):**

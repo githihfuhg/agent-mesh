@@ -12,7 +12,7 @@ Use the `agent-mesh` MCP tools whenever offloading work to external/cheaper mode
 - `mesh_list_models`: Inspect configured roles (`research`, `coder_routine`, `ui_design`, `checker`, `manual_tester`), active preset, complexity router (`1..5`), active cooldowns/auth blocks, and auto-discovered models across `opencode`, `codex`, `antigravity`, `claude`, and `ollama`.
 - `mesh_presets`: List, apply, or save model/role presets (e.g. `antigravity-20`, `antigravity-100`) to switch subscription tiers in one call.
 - `mesh_research`: Run read-only exploration on fast/cheap models (or pass explicit `model` + `variant`). Supports `attachments` (images/files) and `background`. Returns concise `path:line` citations.
-- `mesh_delegate`: Delegate implementation (`role: "coder_routine"`, `role: "ui_design"`, or `autoRoute: true` / `role: "auto"` for 1–5 complexity + UI scoring; supports `attachments` for screenshots/files, `worktree: true` for isolated parallel branches, and `background: true`), independent verification/review (`role: "checker"`), or manual QA / test-environment work (`role: "manual_tester"` for Playwright / Chrome DevTools verification, spinning up test servers, and routine test setup).
+- `mesh_delegate`: Delegate implementation (`role: "coder_routine"`, `role: "ui_design"`, or `autoRoute: true` / `role: "auto"` for 1–5 complexity + UI scoring; supports `attachments` for screenshots/files, `worktree: true` for isolated parallel branches, and `background: true`), independent verification/review (`role: "checker"`), or manual QA / test-environment work (`role: "manual_tester"` — a cheap DeepSeek model by default in shipped presets (DeepSeek V4.1 Flash) — for Playwright / Chrome DevTools verification, spinning up test servers, and routine test setup).
 - `mesh_wait`: Continue waiting on a long-running or background `mesh_delegate`/`mesh_research` run by `runId` (scoped to `chatId`) without hitting the host's 3-minute MCP call timeout.
 - `mesh_monitor`: Inspect live and recent subagents scoped to the current chat (pass `chatId`).
 
@@ -26,7 +26,7 @@ Use the `agent-mesh` MCP tools whenever offloading work to external/cheaper mode
 6. Prefer `mesh_research` for broad repository searches or multi-file tracing so raw file noise stays out of the main context.
 7. For parallel code changes, pass `worktree: true` to `mesh_delegate` so each worker edits an isolated branch under `~/.agent-mesh/worktrees`.
 8. Never downgrade `role: "checker"` to a fast/cheap tier; keep verification on strong models.
-9. Route Playwright / Chrome DevTools verification, local test-environment setup, and routine manual QA flows to `mesh_delegate` (`role: "manual_tester"`); keep complex debugging, architecture, and feature work on `coder_routine`/`autoRoute` and independent code reviews on `checker`.
+9. Route Playwright / Chrome DevTools verification, local test-environment setup, and routine manual QA flows to `mesh_delegate` (`role: "manual_tester"`, which uses a cheap DeepSeek model by default in shipped presets — DeepSeek V4.1 Flash); keep complex debugging, architecture, and feature work on `coder_routine`/`autoRoute` and independent code reviews on `checker`.
 
 ## Pairing with Superpowers Skills
 
