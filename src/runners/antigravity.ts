@@ -1,7 +1,7 @@
 import { appendAttachmentsToPrompt, collectExternalAttachmentDirs } from "../attachments.ts";
 import { resolveBinary } from "../providers.ts";
 import type { RunRequest, RunResult, RunUsage } from "../types.ts";
-import { classifyRunResult, runSubprocess } from "./shared.ts";
+import { classifyRunResult, detectCliEarlyAbort, runSubprocess } from "./shared.ts";
 
 const ANSI_RE = /\x1B\[[0-9;]*[A-Za-z]/g;
 
@@ -293,6 +293,10 @@ export async function runAntigravity(req: RunRequest): Promise<RunResult> {
     const res = await runSubprocess(args, {
       cwd: req.cwd,
       timeoutMs,
+      ...(req.startupTimeoutMs ? { startupTimeoutMs: req.startupTimeoutMs } : {}),
+      ...(req.inactivityTimeoutMs ? { inactivityTimeoutMs: req.inactivityTimeoutMs } : {}),
+      detectEarlyAbort: (stream, chunk, recent) =>
+        detectCliEarlyAbort("antigravity", stream, chunk, recent),
       ...(req.onOutputChunk
         ? {
             onStdoutChunk: (chunk) => req.onOutputChunk?.(chunk, "stdout"),
@@ -302,22 +306,37 @@ export async function runAntigravity(req: RunRequest): Promise<RunResult> {
     });
     const parsed = parseAgyJsonOutput(res.stdout);
     const stderr = res.stderr.trim();
-    const combinedErrors = [stderr, parsed.errorText ?? ""].filter(Boolean).join("\n");
-    const classified = classifyRunResult({
-      runner: "antigravity",
-      timedOut: res.timedOut,
-      exitCode: res.exitCode,
-      hasExplicitError: parsed.isError,
-      errorText: combinedErrors,
-      outputText: parsed.text,
-      structuredOutput: Boolean(parsed.sawJson),
-    });
+    const combinedErrors = [stderr, parsed.errorText ?? "", res.earlyAbort?.reason ?? ""]
+      .filter(Boolean)
+      .join("\n");
+    const classified = res.earlyAbort
+      ? {
+          ok: false,
+          errorKind: res.earlyAbort.errorKind,
+          rateLimited: res.earlyAbort.rateLimited,
+          ...(res.earlyAbort.authFixCommand ? { authFixCommand: res.earlyAbort.authFixCommand } : {}),
+        }
+      : classifyRunResult({
+          runner: "antigravity",
+          timedOut: res.timedOut,
+          exitCode: res.exitCode,
+          hasExplicitError: parsed.isError,
+          errorText: combinedErrors,
+          outputText: parsed.text,
+          structuredOutput: Boolean(parsed.sawJson),
+        });
 
-    const error = res.timedOut
-      ? `agy timed out after ${timeoutMs}ms`
-      : !classified.ok
-        ? combinedErrors || (parsed.isError ? parsed.text : `agy exited with code ${res.exitCode}`)
-        : undefined;
+    const error = res.earlyAbort
+      ? combinedErrors || res.earlyAbort.reason
+      : res.timedOut
+        ? res.stallKind === "startup"
+          ? `agy produced no output within ${Math.round((req.startupTimeoutMs ?? timeoutMs) / 1000)}s (startup stall)`
+          : res.stallKind === "inactivity"
+            ? `agy stalled with no output for ${Math.round((req.inactivityTimeoutMs ?? timeoutMs) / 1000)}s`
+            : `agy timed out after ${timeoutMs}ms`
+        : !classified.ok
+          ? combinedErrors || (parsed.isError ? parsed.text : `agy exited with code ${res.exitCode}`)
+          : undefined;
 
     return {
       ok: classified.ok,

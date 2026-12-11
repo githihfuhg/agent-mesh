@@ -15,6 +15,7 @@ import { ledgerPath, profilesPath, quotaStatePath } from "../paths.ts";
 import { applyPreset, deleteUserPreset, listPresets, saveUserPreset } from "../presets.ts";
 import { discoverProviders } from "../providers.ts";
 import { clearAllCooldowns, clearCooldown, loadQuotaState } from "../quota.ts";
+import { readQuotaBudget, refreshQuotaBudget, startQuotaMonitorPoller } from "../quota-monitor.ts";
 import { classifyTask } from "../router.ts";
 import { defaultRunTarget, type RunTargetFn } from "../runners/index.ts";
 import { listLiveRuns, readRunLog } from "../runs.ts";
@@ -183,7 +184,25 @@ export async function startWebUiServer(opts?: WebUiServerOptions): Promise<WebUi
         try {
           const refresh = url.searchParams.get("refresh") === "1";
           const { harnesses, cached } = await getHarnessQuotas(refresh);
-          return jsonResponse({ harnesses, cached });
+          const quotaBudget = refresh
+            ? await refreshQuotaBudget({ force: true })
+            : readQuotaBudget();
+          return jsonResponse({ harnesses, cached, ...(quotaBudget ? { quotaBudget } : {}) });
+        } catch (error) {
+          return jsonResponse(
+            { error: error instanceof Error ? error.message : String(error) },
+            500,
+          );
+        }
+      }
+
+      if (req.method === "GET" && url.pathname === "/api/quota/budget") {
+        try {
+          const refresh = url.searchParams.get("refresh") === "1";
+          const quotaBudget = refresh
+            ? await refreshQuotaBudget({ force: true })
+            : (readQuotaBudget() ?? (await refreshQuotaBudget()));
+          return jsonResponse({ quotaBudget });
         } catch (error) {
           return jsonResponse(
             { error: error instanceof Error ? error.message : String(error) },
@@ -451,6 +470,7 @@ export async function startWebUiServer(opts?: WebUiServerOptions): Promise<WebUi
   });
 
   const serverUrl = `http://${hostname}:${server.port}`;
+  const poller = !opts?.profilesPath ? startQuotaMonitorPoller() : null;
 
   if (opts?.openBrowser !== false && process.platform === "darwin") {
     try {
@@ -463,6 +483,9 @@ export async function startWebUiServer(opts?: WebUiServerOptions): Promise<WebUi
   return {
     server,
     url: serverUrl,
-    stop: () => server.stop(true),
+    stop: () => {
+      poller?.stop();
+      server.stop(true);
+    },
   };
 }

@@ -1,6 +1,6 @@
 import React from 'react';
 import { Check, Copy, RefreshCw, RotateCcw } from 'lucide-react';
-import type { HarnessQuotaSnapshot, QuotaEntry } from '../api/types';
+import type { HarnessQuotaSnapshot, QuotaBudgetSnapshot, QuotaEntry } from '../api/types';
 import { cx } from '../shared/lib/cn';
 import { formatRemaining, formatResetShort, formatTokens } from '../shared/lib/format';
 import { Button, EmptyState, IconButton, Section, StatusText } from '../shared/ui/ui';
@@ -8,6 +8,7 @@ import { Button, EmptyState, IconButton, Section, StatusText } from '../shared/u
 export function QuotaView({
   quotaState,
   harnessQuotas,
+  quotaBudget,
   loadingQuotas,
   clearing,
   onRefreshQuotas,
@@ -15,11 +16,13 @@ export function QuotaView({
 }: {
   quotaState: Record<string, QuotaEntry>;
   harnessQuotas: HarnessQuotaSnapshot[];
+  quotaBudget?: QuotaBudgetSnapshot;
   loadingQuotas: boolean;
   clearing: boolean;
   onRefreshQuotas: () => void;
   onClearQuota: (key?: string) => void;
 }) {
+  const poolBudgets = quotaBudget ? Object.values(quotaBudget.pools) : [];
   const [copiedKey, setCopiedKey] = React.useState<string | null>(null);
 
   const now = Date.now();
@@ -187,6 +190,61 @@ export function QuotaView({
           </div>
         )}
       </section>
+
+      {poolBudgets.length > 0 ? (
+        <Section title="Concurrency & burn-rate budget" meta={poolBudgets.length}>
+          <div className="surface">
+            <table className="table">
+              <thead>
+                <tr>
+                  <th>Pool</th>
+                  <th>Remaining</th>
+                  <th>Burn rate</th>
+                  <th>Reset / TTE</th>
+                  <th>Slots</th>
+                  <th>State</th>
+                </tr>
+              </thead>
+              <tbody>
+                {poolBudgets.map((p) => {
+                  const tone =
+                    p.state === 'auth_error' || p.state === 'exhausted' || p.state === 'cooldown'
+                      ? 'danger'
+                      : p.state === 'throttled'
+                        ? 'warn'
+                        : p.state === 'unknown'
+                          ? 'muted'
+                          : 'good';
+                  return (
+                    <tr key={p.poolId}>
+                      <td className="mono">{p.poolId}</td>
+                      <td className="mono tabular-nums">
+                        {p.remainingPct !== null ? `${p.remainingPct.toFixed(1)}% (${p.window})` : '—'}
+                      </td>
+                      <td className="mono tabular-nums">
+                        {p.burnRatePctPerHour !== null
+                          ? `${p.burnRatePctPerHour}%/h${p.burnPressure !== null ? ` (${p.burnPressure}x)` : ''}`
+                          : '—'}
+                      </td>
+                      <td className="mono tabular-nums muted">
+                        {p.resetAt ? formatResetShort(p.resetAt) : '—'}
+                        {p.timeToExhaustionHours !== null ? ` · TTE ${p.timeToExhaustionHours}h` : ''}
+                      </td>
+                      <td className="mono tabular-nums">
+                        {p.activeSlots}/{p.allowedConcurrency} (max {p.maxConcurrency})
+                      </td>
+                      <td>
+                        <StatusText tone={tone}>{p.state}</StatusText>
+                        {p.reason ? <span className="muted"> · {p.reason}</span> : null}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        </Section>
+      ) : null}
 
       <Section
         title="Cooldowns and locks"

@@ -5,7 +5,7 @@ import {
 } from "../attachments.ts";
 import { resolveBinary } from "../providers.ts";
 import type { RunRequest, RunResult, RunUsage } from "../types.ts";
-import { classifyRunResult, runSubprocess } from "./shared.ts";
+import { classifyRunResult, detectCliEarlyAbort, runSubprocess } from "./shared.ts";
 
 export function parseCodexJsonOutput(stdout: string): {
   text: string;
@@ -227,6 +227,10 @@ export async function runCodex(req: RunRequest): Promise<RunResult> {
     const res = await runSubprocess(args, {
       cwd: req.cwd,
       timeoutMs,
+      ...(req.startupTimeoutMs ? { startupTimeoutMs: req.startupTimeoutMs } : {}),
+      ...(req.inactivityTimeoutMs ? { inactivityTimeoutMs: req.inactivityTimeoutMs } : {}),
+      detectEarlyAbort: (stream, chunk, recent) =>
+        detectCliEarlyAbort("codex", stream, chunk, recent),
       ...(req.onOutputChunk
         ? {
             onStdoutChunk: (chunk) => req.onOutputChunk?.(chunk, "stdout"),
@@ -237,22 +241,37 @@ export async function runCodex(req: RunRequest): Promise<RunResult> {
     const parsed = parseCodexJsonOutput(res.stdout);
     const stdout = parsed.text;
     const stderr = res.stderr.trim();
-    const combinedErrors = [stderr, parsed.errorText ?? ""].filter(Boolean).join("\n");
-    const classified = classifyRunResult({
-      runner: "codex",
-      timedOut: res.timedOut,
-      exitCode: res.exitCode,
-      hasExplicitError: Boolean(parsed.hasError || parsed.errorText),
-      errorText: combinedErrors,
-      outputText: stdout,
-      structuredOutput: Boolean(parsed.sawJson),
-    });
+    const combinedErrors = [stderr, parsed.errorText ?? "", res.earlyAbort?.reason ?? ""]
+      .filter(Boolean)
+      .join("\n");
+    const classified = res.earlyAbort
+      ? {
+          ok: false,
+          errorKind: res.earlyAbort.errorKind,
+          rateLimited: res.earlyAbort.rateLimited,
+          ...(res.earlyAbort.authFixCommand ? { authFixCommand: res.earlyAbort.authFixCommand } : {}),
+        }
+      : classifyRunResult({
+          runner: "codex",
+          timedOut: res.timedOut,
+          exitCode: res.exitCode,
+          hasExplicitError: Boolean(parsed.hasError || parsed.errorText),
+          errorText: combinedErrors,
+          outputText: stdout,
+          structuredOutput: Boolean(parsed.sawJson),
+        });
 
-    const error = res.timedOut
-      ? `codex exec timed out after ${timeoutMs}ms`
-      : !classified.ok
-        ? combinedErrors || stdout || `codex exec exited with code ${res.exitCode}`
-        : undefined;
+    const error = res.earlyAbort
+      ? combinedErrors || res.earlyAbort.reason
+      : res.timedOut
+        ? res.stallKind === "startup"
+          ? `codex produced no output within ${Math.round((req.startupTimeoutMs ?? timeoutMs) / 1000)}s (startup stall)`
+          : res.stallKind === "inactivity"
+            ? `codex stalled with no output for ${Math.round((req.inactivityTimeoutMs ?? timeoutMs) / 1000)}s`
+            : `codex exec timed out after ${timeoutMs}ms`
+        : !classified.ok
+          ? combinedErrors || stdout || `codex exec exited with code ${res.exitCode}`
+          : undefined;
 
     return {
       ok: classified.ok,

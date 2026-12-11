@@ -19,6 +19,8 @@ import { loadProfiles, resolveRouterConfig } from "./config.ts";
 import { resolveNativeSubagentName } from "./opencode-sync.ts";
 import { chatTitlesPath, hookTurnStatePath } from "./paths.ts";
 import { isCoolingDown, loadQuotaState } from "./quota.ts";
+import { readQuotaBudget } from "./quota-monitor.ts";
+import { formatPoolShortLabel } from "./quota-pools.ts";
 import {
   judgeCacheKey,
   lookupCachedJudge,
@@ -619,6 +621,49 @@ function nativeSubagentHintForHarness(harness?: HookHarness): string {
   return "a native subagent";
 }
 
+export function formatQuotaBudgetAdvice(
+  budget: import("./types.ts").QuotaBudgetSnapshot | null,
+  now: number = Date.now(),
+): string {
+  if (!budget || !budget.pools) return "";
+  const entries = Object.values(budget.pools).filter(
+    (p) =>
+      p.poolId === "opencode:go" ||
+      p.poolId === "antigravity:gemini" ||
+      p.poolId === "antigravity:third-party" ||
+      p.poolId === "codex" ||
+      p.state === "cooldown" ||
+      p.state === "throttled" ||
+      p.state === "exhausted",
+  );
+  if (entries.length === 0) return "";
+
+  const parts: string[] = [];
+  for (const p of entries) {
+    const label = formatPoolShortLabel(p.poolId);
+    if (p.state === "cooldown" && p.cooldownUntil && p.cooldownUntil > now) {
+      const mins = Math.max(1, Math.ceil((p.cooldownUntil - now) / 60_000));
+      const timeStr = mins >= 60 ? `${Math.floor(mins / 60)}h${mins % 60}m` : `${mins}m`;
+      parts.push(`${label}=0/${p.maxConcurrency} (cooldown ${timeStr})`);
+    } else if (p.state === "auth_error") {
+      parts.push(`${label}=0/${p.maxConcurrency} (auth_error)`);
+    } else if (p.state === "exhausted") {
+      parts.push(`${label}=0/${p.maxConcurrency} (${p.remainingPct ?? 0}% ${p.window}, reserve floor)`);
+    } else if (p.remainingPct !== null) {
+      const burnStr = p.burnRatePctPerHour !== null ? `, ${p.burnRatePctPerHour}%/h` : "";
+      const stateTag = p.state === "throttled" ? ", throttled" : "";
+      parts.push(
+        `${label}=${p.availableSlots}/${p.allowedConcurrency} free (${p.remainingPct}% ${p.window}${burnStr}${stateTag})`,
+      );
+    } else {
+      parts.push(`${label}=${p.availableSlots}/${p.allowedConcurrency} free`);
+    }
+  }
+  return parts.length > 0
+    ? ` Quota & parallelism budget: ${parts.join(" | ")}. Scale parallel fan-out to available slots per provider.`
+    : "";
+}
+
 export function buildHookAdviceFromVerdict(
   verdict: HookJudgeVerdict,
   config: ProfilesConfig,
@@ -626,6 +671,7 @@ export function buildHookAdviceFromVerdict(
   now: number = Date.now(),
   harness?: HookHarness,
   callerModel?: string,
+  quotaBudget?: import("./types.ts").QuotaBudgetSnapshot | null,
 ): HookRoutingAdvice {
   if (!verdict.delegate || verdict.intent === "skip") {
     return { intent: "skip", directive: null, verdict };
@@ -636,8 +682,11 @@ export function buildHookAdviceFromVerdict(
   const coolingKeys = Object.values(quotaState)
     .filter((entry) => isCoolingDown(entry, now) || entry.authError)
     .map((entry) => entry.key);
-  const statusNote =
+  const resolvedBudget = quotaBudget !== undefined ? quotaBudget : readQuotaBudget({ nowMs: now });
+  const budgetNote = formatQuotaBudgetAdvice(resolvedBudget, now);
+  const cooldownNote =
     coolingKeys.length > 0 ? ` Active blocks/cooldowns: ${coolingKeys.join(", ")}.` : "";
+  const statusNote = `${cooldownNote}${budgetNote}`;
   const reasonNote = verdict.reason ? ` Reason: ${verdict.reason}.` : "";
   const scoreTag = `score=${verdict.score}/5`;
   const isOpenCodeHost = harness === "opencode";

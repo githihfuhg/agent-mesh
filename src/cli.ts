@@ -25,6 +25,8 @@ import { buildResearchPrompt } from "./mcp/server.ts";
 import { applyPreset, deleteUserPreset, listPresets, saveUserPreset } from "./presets.ts";
 import { discoverProviders } from "./providers.ts";
 import { isCoolingDown, loadQuotaState } from "./quota.ts";
+import { ensureFreshQuotaBudget, refreshQuotaBudget } from "./quota-monitor.ts";
+import { formatPoolShortLabel } from "./quota-pools.ts";
 import { classifyTask } from "./router.ts";
 import { defaultRunTarget, executeWithFallback } from "./runners/index.ts";
 import { listLiveRuns, summarizeChats } from "./runs.ts";
@@ -126,6 +128,7 @@ Usage:
   agent-mesh tui
   agent-mesh setup [--antigravity] [--opencode] [--codex] [--claude] [--force]
   agent-mesh status
+  agent-mesh quota [--refresh] [--json]
   agent-mesh models
   agent-mesh presets [list|use <id>|save <id> [--name <n>] [--description <d>]|delete <id>]
   agent-mesh chats [list|rename <chatId|prefix> "<title>"|reset <chatId|prefix>|sync]
@@ -499,6 +502,44 @@ async function main() {
     case "status":
       await cmdStatus();
       break;
+    case "quota": {
+      const { flags } = parseArgs(rest);
+      const refresh = boolFlag(flags, "refresh");
+      const asJson = boolFlag(flags, "json");
+      const { config } = loadProfiles();
+      const budget = refresh
+        ? await refreshQuotaBudget({ force: true, config })
+        : await ensureFreshQuotaBudget({ config });
+      if (asJson) {
+        console.log(JSON.stringify(budget, null, 2));
+        break;
+      }
+      console.log(`Quota & Concurrency Budget (updated ${budget.updatedAt}):`);
+      for (const p of Object.values(budget.pools)) {
+        const label = `${formatPoolShortLabel(p.poolId)} (${p.poolId})`.padEnd(32);
+        const rem =
+          p.remainingPct !== null
+            ? `${p.remainingPct.toFixed(1)}% ${p.window}`.padEnd(14)
+            : "n/a".padEnd(14);
+        const burn =
+          p.burnRatePctPerHour !== null
+            ? `${p.burnRatePctPerHour}%/h${p.timeToExhaustionHours !== null ? ` (TTE ${p.timeToExhaustionHours}h)` : ""}`.padEnd(
+                22,
+              )
+            : "-".padEnd(22);
+        const resetStr = p.resetAt
+          ? `resets ${new Date(p.resetAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`.padEnd(
+              15,
+            )
+          : "-".padEnd(15);
+        const slots = `slots ${p.activeSlots}/${p.allowedConcurrency} (max ${p.maxConcurrency})`.padEnd(
+          22,
+        );
+        const note = p.reason ? ` — ${p.reason}` : "";
+        console.log(`  ${label} ${rem} ${burn} ${resetStr} ${slots} [${p.state}]${note}`);
+      }
+      break;
+    }
     case "models":
       await cmdModels();
       break;

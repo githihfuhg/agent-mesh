@@ -1,13 +1,30 @@
-import { resolveInheritanceConfig, resolveRoleChain, type RoleOverride } from "../config.ts";
+import { dirname, join } from "node:path";
+import {
+  resolveInheritanceConfig,
+  resolveQuotaPolicyConfig,
+  resolveRoleChain,
+  type RoleOverride,
+} from "../config.ts";
 import { buildInheritedContext } from "../context.ts";
 import { appendLedger } from "../ledger.ts";
 import {
+  getPoolCooldownUntil,
+  isCoolingDown,
+  isPoolAuthBlocked,
   loadQuotaState,
-  orderTargetsByHealth,
+  providerKey,
   recordAuthError,
   recordRateLimit,
   recordSuccess,
+  targetKey,
 } from "../quota.ts";
+import {
+  ensureFreshQuotaBudget,
+  getPoolBudgetFromSnapshot,
+  readQuotaBudget,
+  refreshQuotaBudget,
+} from "../quota-monitor.ts";
+import { formatPoolShortLabel, poolIdForTarget } from "../quota-pools.ts";
 import { classifyTask } from "../router.ts";
 import {
   appendLiveRunChunk,
@@ -16,13 +33,18 @@ import {
   updateLiveRun,
   type LiveRunsStoreOptions,
 } from "../runs.ts";
+import { countActiveSlotsByPool, heartbeatSlot, releaseSlot, tryAcquireSlot } from "../slots.ts";
 import type {
+  FallbackAttemptRecord,
   JudgeSummary,
   ProfilesConfig,
+  QuotaBudgetSnapshot,
+  QuotaPoolId,
   ResolvedAttachment,
   RunRequest,
   RunResult,
   RunnerTarget,
+  SlotLease,
 } from "../types.ts";
 import { runAntigravity } from "./antigravity.ts";
 import { runClaude } from "./claude.ts";
@@ -36,6 +58,9 @@ export interface AttemptSummary {
   rateLimited: boolean;
   errorKind?: RunResult["errorKind"];
   error?: string;
+  poolId?: QuotaPoolId;
+  outcome?: FallbackAttemptRecord["outcome"];
+  reason?: string;
 }
 
 export interface ExecuteResult {
@@ -43,6 +68,7 @@ export interface ExecuteResult {
   chatId?: string;
   result: RunResult;
   attempts: AttemptSummary[];
+  fallbackTrace?: FallbackAttemptRecord[];
   fallbackUsed: boolean;
   judge?: JudgeSummary;
 }
@@ -64,6 +90,22 @@ export async function defaultRunTarget(req: RunRequest): Promise<RunResult> {
   }
 }
 
+function summarizeTaskPrompt(prompt: string): string | undefined {
+  const marker = /Research query:\s*([\s\S]+)/i.exec(prompt);
+  const body = (marker?.[1] ?? prompt).replace(/\s+/g, " ").trim();
+  if (!body) return undefined;
+  return body.length > 100 ? `${body.slice(0, 99)}…` : body;
+}
+
+function formatDurationShort(ms: number): string {
+  const totalSec = Math.max(1, Math.ceil(ms / 1000));
+  const h = Math.floor(totalSec / 3600);
+  const m = Math.floor((totalSec % 3600) / 60);
+  if (h > 0) return m > 0 ? `${h}h${m}m` : `${h}h`;
+  if (m > 0) return `${m}m`;
+  return `${totalSec}s`;
+}
+
 export async function executeWithFallback(opts: {
   op: "research" | "delegate";
   role: string;
@@ -78,6 +120,12 @@ export async function executeWithFallback(opts: {
   override?: RoleOverride;
   config: ProfilesConfig;
   quotaPath?: string;
+  quotaBudgetPath?: string;
+  quotaBudgetSnapshot?: QuotaBudgetSnapshot | null;
+  slotsPath?: string;
+  slotsLockPath?: string;
+  queueTimeoutMs?: number;
+  queuePollMs?: number;
   ledgerFilePath?: string;
   runsStore?: LiveRunsStoreOptions;
   trackLiveRun?: boolean;
@@ -94,6 +142,20 @@ export async function executeWithFallback(opts: {
     ? { ...opts.runsStore, chatId: effectiveChatId }
     : opts.runsStore;
   const runTarget = opts.runTargetFn ?? defaultRunTarget;
+
+  // Keep unit tests with custom quotaPath isolated from real ~/.agent-mesh/state/slots.json
+  const isolatedStateDir = opts.quotaPath ? dirname(opts.quotaPath) : undefined;
+  const effectiveSlotsPath =
+    opts.slotsPath ?? (isolatedStateDir ? join(isolatedStateDir, "slots.json") : undefined);
+  const effectiveSlotsLockPath =
+    opts.slotsLockPath ?? (isolatedStateDir ? join(isolatedStateDir, "slots.lock") : undefined);
+  const effectiveBudgetPath =
+    opts.quotaBudgetPath ??
+    (isolatedStateDir ? join(isolatedStateDir, "quota-budget.json") : undefined);
+
+  const policy = resolveQuotaPolicyConfig(opts.config);
+  const queueTimeoutMs = opts.queueTimeoutMs ?? policy.queueTimeoutMs;
+  const queuePollMs = opts.queuePollMs ?? 2_000;
 
   let { roleConfig, chain } = resolveRoleChain(opts.config, effectiveRole, opts.override);
   let judgeSummary: JudgeSummary | undefined;
@@ -116,52 +178,38 @@ export async function executeWithFallback(opts: {
     chain = routed.chain;
   }
 
-  const state = loadQuotaState(opts.quotaPath);
-  const { ready, coolingDown, blockedAuth } = orderTargetsByHealth(chain, state);
-
-  const ordered =
-    ready.length > 0 ? ready : coolingDown.length > 0 ? [coolingDown[0]!.target] : [];
-
-  if (ordered.length === 0) {
-    const fixes = [...new Set(blockedAuth.map((b) => b.fixCommand).filter(Boolean))];
-    const details = blockedAuth
-      .map(
-        (b) =>
-          `${b.target.runner}:${b.target.model ?? "default"} (${b.fixCommand ? `fix: ${b.fixCommand}` : b.reason})`,
-      )
-      .join("; ");
-    return {
-      ...(effectiveChatId ? { chatId: effectiveChatId } : {}),
-      result: {
-        ok: false,
-        runner: chain[0]!.runner,
-        output: "",
-        durationMs: 0,
-        exitCode: 1,
-        rateLimited: false,
-        errorKind: "auth_error",
-        ...(fixes[0] ? { authFixCommand: fixes[0] } : {}),
-        error: `All configured targets are blocked by authentication errors: ${details}`,
-      },
-      attempts: [],
-      fallbackUsed: false,
-      ...(judgeSummary ? { judge: judgeSummary } : {}),
-    };
+  // Ensure budget snapshot is fresh for real runs (skipped for mocked runTargetFn unless explicitly provided)
+  let initialBudget: QuotaBudgetSnapshot | null = opts.quotaBudgetSnapshot ?? null;
+  if (initialBudget === null) {
+    if (!opts.runTargetFn) {
+      initialBudget = await ensureFreshQuotaBudget({
+        config: opts.config,
+        ...(effectiveBudgetPath ? { budgetPath: effectiveBudgetPath } : {}),
+        ...(opts.quotaPath ? { quotaPath: opts.quotaPath } : {}),
+        ...(effectiveSlotsPath ? { slotsPath: effectiveSlotsPath } : {}),
+      });
+    } else {
+      initialBudget = readQuotaBudget({
+        ...(effectiveBudgetPath ? { budgetPath: effectiveBudgetPath } : {}),
+        ...(opts.quotaPath ? { quotaPath: opts.quotaPath } : {}),
+        ...(effectiveSlotsPath ? { slotsPath: effectiveSlotsPath } : {}),
+      });
+    }
   }
 
   const attempts: AttemptSummary[] = [];
+  const fallbackTrace: FallbackAttemptRecord[] = [];
+  const recordedSkips = new Set<string>();
+  const triedTargetKeys = new Set<string>();
   let lastResult: RunResult | null = null;
+  let executionCount = 0;
+  let fallbackUsed = false;
+  let queueStartedAt: number | null = null;
+  const maxStaleMs = policy.pollIntervalMs * 3;
+
   const inheritance = resolveInheritanceConfig(opts.config);
   const category =
     judgeSummary?.category ?? (effectiveRole === "ui_design" ? "ui" : "general");
-
-function summarizeTaskPrompt(prompt: string): string | undefined {
-  const marker = /Research query:\s*([\s\S]+)/i.exec(prompt);
-  const body = (marker?.[1] ?? prompt).replace(/\s+/g, " ").trim();
-  if (!body) return undefined;
-  return body.length > 100 ? `${body.slice(0, 99)}…` : body;
-}
-
   const taskPreview = summarizeTaskPrompt(opts.prompt);
   const shouldTrackLive =
     opts.trackLiveRun !== undefined
@@ -169,15 +217,16 @@ function summarizeTaskPrompt(prompt: string): string | undefined {
       : Boolean(opts.runsStore) || !opts.runTargetFn;
 
   let liveRunId: string | undefined;
-  if (shouldTrackLive && ordered[0]) {
+  const ensureLiveRun = (target: RunnerTarget) => {
+    if (!shouldTrackLive || liveRunId) return;
     const created = createLiveRun(
       {
         ...(opts.runId ? { id: opts.runId } : {}),
         op: opts.op,
         role: effectiveRole,
-        runner: ordered[0].runner,
-        ...(ordered[0].model ? { model: ordered[0].model } : {}),
-        ...(ordered[0].variant ? { variant: ordered[0].variant } : {}),
+        runner: target.runner,
+        ...(target.model ? { model: target.model } : {}),
+        ...(target.variant ? { variant: target.variant } : {}),
         task: taskPreview ?? opts.prompt.slice(0, 100),
         cwd: opts.cwd,
         ...(effectiveChatId ? { chatId: effectiveChatId } : {}),
@@ -188,67 +237,436 @@ function summarizeTaskPrompt(prompt: string): string | undefined {
       effectiveRunsStore,
     );
     liveRunId = created.id;
-  }
+  };
+
+  const recordSkipOnce = (
+    target: RunnerTarget,
+    poolId: QuotaPoolId,
+    errorKind: RunResult["errorKind"],
+    reason: string,
+  ) => {
+    const key = `${targetKey(target)}:${target.variant ?? ""}`;
+    if (recordedSkips.has(key)) return;
+    recordedSkips.add(key);
+    fallbackTrace.push({
+      runner: target.runner,
+      ...(target.model ? { model: target.model } : {}),
+      ...(target.variant ? { variant: target.variant } : {}),
+      poolId,
+      outcome: "skipped",
+      errorKind,
+      durationMs: 0,
+      reason,
+    });
+  };
 
   try {
-    for (let i = 0; i < ordered.length; i++) {
-      const target = ordered[i]!;
-      if (liveRunId && i > 0) {
-        updateLiveRun(
-          liveRunId,
-          {
-            runner: target.runner,
-            model: target.model,
-            variant: target.variant,
-            attempt: i + 1,
-            fallbackUsed: true,
-          },
-          effectiveRunsStore,
-        );
-      }
-      const timeoutMs = target.timeoutMs ?? opts.config.defaultTimeoutMs;
-      const inherited =
-        opts.inheritContext === false
-          ? { augmentedPrompt: opts.prompt, portableMcp: [], inlinedSkills: [] }
-          : buildInheritedContext({
-              prompt: opts.prompt,
-              cwd: opts.cwd,
-              runner: target.runner,
-              category,
-              requestedSkills: opts.skills,
-              inheritance,
-              homeDir: opts.homeDir,
+    while (true) {
+      const nowMs = Date.now();
+      const quotaState = loadQuotaState(opts.quotaPath);
+      const diskBudget =
+        opts.quotaBudgetSnapshot !== undefined
+          ? opts.quotaBudgetSnapshot
+          : readQuotaBudget({
+              ...(effectiveBudgetPath ? { budgetPath: effectiveBudgetPath } : {}),
+              ...(opts.quotaPath ? { quotaPath: opts.quotaPath } : {}),
+              ...(effectiveSlotsPath ? { slotsPath: effectiveSlotsPath } : {}),
+              config: opts.config,
+              nowMs,
             });
-
-      const result = await runTarget({
-        prompt: inherited.augmentedPrompt,
-        cwd: opts.cwd,
-        target,
-        readOnly: opts.readOnly ?? roleConfig.readOnly,
-        timeoutMs,
-        ...(opts.attachments && opts.attachments.length > 0 ? { attachments: opts.attachments } : {}),
-        ...(inherited.portableMcp.length > 0 ? { mcpServers: inherited.portableMcp } : {}),
-        ...(liveRunId
-          ? {
-              onOutputChunk: (chunk, stream) =>
-                appendLiveRunChunk(liveRunId!, target.runner, chunk, stream, effectiveRunsStore),
-            }
-          : {}),
+      // Do not overwrite a conservative fallback with an expired disk snapshot.
+      const diskIsFresh =
+        diskBudget !== null &&
+        Number.isFinite(Date.parse(diskBudget.updatedAt)) &&
+        nowMs - Date.parse(diskBudget.updatedAt) <= maxStaleMs;
+      const budgetSnap =
+        opts.quotaBudgetSnapshot !== undefined
+          ? opts.quotaBudgetSnapshot
+          : diskIsFresh
+            ? diskBudget
+            : initialBudget;
+      const slotCounts = countActiveSlotsByPool({
+        ...(effectiveSlotsPath ? { slotsPath: effectiveSlotsPath } : {}),
+        nowMs,
       });
+
+      let chosen: { target: RunnerTarget; poolId: QuotaPoolId; lease: SlotLease } | null = null;
+      const saturatedTargets: Array<{ target: RunnerTarget; poolId: QuotaPoolId; reason: string }> =
+        [];
+      const unavailableReasons: string[] = [];
+      const blockedAuthDetails: Array<{ target: RunnerTarget; reason: string; fixCommand?: string }> =
+        [];
+
+      for (let idx = 0; idx < chain.length; idx++) {
+        const target = chain[idx]!;
+        const tId = `${targetKey(target)}:${target.variant ?? ""}`;
+        if (triedTargetKeys.has(tId)) continue;
+
+        const poolId = poolIdForTarget(target);
+        const pEntry = quotaState[providerKey(target)];
+        const tEntry = quotaState[targetKey(target)];
+        const poolAuth = isPoolAuthBlocked(poolId, quotaState);
+        const authBlocked = pEntry?.authError
+          ? pEntry
+          : tEntry?.authError
+            ? tEntry
+            : poolAuth;
+
+        if (authBlocked) {
+          const reason = authBlocked.lastError ?? "Authentication error";
+          blockedAuthDetails.push({
+            target,
+            reason,
+            ...(authBlocked.authFixCommand ? { fixCommand: authBlocked.authFixCommand } : {}),
+          });
+          recordSkipOnce(target, poolId, "auth_error", reason);
+          unavailableReasons.push(`${formatPoolShortLabel(poolId)} (auth error)`);
+          continue;
+        }
+
+        const targetCd = isCoolingDown(tEntry, nowMs) && tEntry ? tEntry.cooldownUntil : 0;
+        const poolCd = getPoolCooldownUntil(poolId, quotaState, nowMs);
+        const effectiveCd = Math.max(targetCd, poolCd);
+        if (effectiveCd > nowMs) {
+          const rem = formatDurationShort(effectiveCd - nowMs);
+          const reason = `cooldown ${rem}`;
+          recordSkipOnce(target, poolId, "rate_limited", reason);
+          unavailableReasons.push(`${formatPoolShortLabel(poolId)} (resets in ${rem})`);
+          continue;
+        }
+
+        const poolBudget = getPoolBudgetFromSnapshot(
+          budgetSnap,
+          poolId,
+          policy,
+          quotaState,
+          slotCounts[poolId] ?? 0,
+          nowMs,
+        );
+
+        if (poolBudget.allowedConcurrency <= 0) {
+          const reason = poolBudget.reason ?? `quota ${poolBudget.state}`;
+          recordSkipOnce(target, poolId, "rate_limited", reason);
+          unavailableReasons.push(`${formatPoolShortLabel(poolId)} (${reason})`);
+          continue;
+        }
+
+        const slotRes = tryAcquireSlot({
+          poolId,
+          runner: target.runner,
+          ...(target.model ? { model: target.model } : {}),
+          role: effectiveRole,
+          runId: liveRunId ?? opts.runId ?? `run_${nowMs.toString(36)}`,
+          ...(effectiveChatId ? { chatId: effectiveChatId } : {}),
+          allowedConcurrency: poolBudget.allowedConcurrency,
+          ...(roleConfig.maxConcurrency ? { roleMaxConcurrency: roleConfig.maxConcurrency } : {}),
+          ...(effectiveSlotsPath ? { slotsPath: effectiveSlotsPath } : {}),
+          ...(effectiveSlotsLockPath ? { lockPath: effectiveSlotsLockPath } : {}),
+          nowMs,
+        });
+
+        if (slotRes.acquired && slotRes.lease) {
+          chosen = { target, poolId, lease: slotRes.lease };
+          if (idx > 0 || saturatedTargets.length > 0 || recordedSkips.size > 0) {
+            fallbackUsed = true;
+          }
+          // Record spillover entries for any higher-priority saturated targets we bypassed
+          for (const sat of saturatedTargets) {
+            fallbackTrace.push({
+              runner: sat.target.runner,
+              ...(sat.target.model ? { model: sat.target.model } : {}),
+              ...(sat.target.variant ? { variant: sat.target.variant } : {}),
+              poolId: sat.poolId,
+              outcome: "spillover",
+              durationMs: 0,
+              reason: sat.reason,
+            });
+          }
+          break;
+        }
+
+        // Pool or role is temporarily saturated (healthy, allowedConcurrency > 0)
+        saturatedTargets.push({
+          target,
+          poolId,
+          reason: slotRes.reason ?? `pool ${poolId} saturated`,
+        });
+
+        // neverDowngrade guard: do NOT spill over to lower-priority candidates when a higher-priority pool is merely busy
+        if (roleConfig.neverDowngrade) {
+          break;
+        }
+      }
+
+      if (!chosen) {
+        // If any eligible candidate is saturated, enter bounded wait queue (holding NO slot lease)
+        const elapsedQueueMs = queueStartedAt !== null ? Date.now() - queueStartedAt : 0;
+        if (saturatedTargets.length > 0 && elapsedQueueMs < queueTimeoutMs) {
+          const firstWait = queueStartedAt === null;
+          if (firstWait) {
+            queueStartedAt = Date.now();
+          }
+          ensureLiveRun(saturatedTargets[0]!.target);
+          const waitPools = [...new Set(saturatedTargets.map((s) => formatPoolShortLabel(s.poolId)))].join(
+            ", ",
+          );
+          if (liveRunId && firstWait) {
+            appendLiveRunChunk(
+              liveRunId,
+              saturatedTargets[0]!.target.runner,
+              `[queued] waiting for free slot on ${waitPools}...\n`,
+              "stderr",
+              effectiveRunsStore,
+            );
+          }
+          const remainingQueueMs = Math.max(1, queueTimeoutMs - (Date.now() - queueStartedAt!));
+          const stepMs = Math.min(queuePollMs, remainingQueueMs);
+          await new Promise((resolve) => setTimeout(resolve, stepMs));
+          // Check wall-clock deadline before retrying slot acquisition
+          if (Date.now() - queueStartedAt! < queueTimeoutMs) {
+            continue;
+          }
+        }
+
+        // Queue timed out while waiting for saturated pools
+        if (saturatedTargets.length > 0) {
+          const totalWaitMs = queueStartedAt !== null ? Date.now() - queueStartedAt : 0;
+          const waitPools = [...new Set(saturatedTargets.map((s) => s.reason))].join("; ");
+          const queueErr: RunResult = {
+            ok: false,
+            runner: saturatedTargets[0]!.target.runner,
+            ...(saturatedTargets[0]!.target.model ? { model: saturatedTargets[0]!.target.model } : {}),
+            output: "",
+            durationMs: totalWaitMs,
+            exitCode: 1,
+            rateLimited: true,
+            errorKind: "rate_limited",
+            error: `Queue timed out after ${Math.round(totalWaitMs / 1000)}s waiting for a free slot: ${waitPools}`,
+          };
+          if (liveRunId) {
+            finishLiveRun(
+              liveRunId,
+              {
+                ok: false,
+                runner: queueErr.runner,
+                ...(queueErr.model ? { model: queueErr.model } : {}),
+                durationMs: queueErr.durationMs,
+                fallbackUsed,
+                fallbackTrace,
+                output: "",
+                error: queueErr.error,
+                errorKind: queueErr.errorKind,
+                ...(opts.worktreeBranch ? { worktreeBranch: opts.worktreeBranch } : {}),
+              },
+              effectiveRunsStore,
+            );
+          }
+          return {
+            ...(liveRunId ? { runId: liveRunId } : {}),
+            ...(effectiveChatId ? { chatId: effectiveChatId } : {}),
+            result: queueErr,
+            attempts,
+            fallbackTrace,
+            fallbackUsed,
+            ...(judgeSummary ? { judge: judgeSummary } : {}),
+          };
+        }
+
+        // No runnable or saturated targets left -> fail fast (never blindly run coolingDown[0])
+        if (attempts.length === 0 && blockedAuthDetails.length === chain.length && blockedAuthDetails.length > 0) {
+          const fixes = [...new Set(blockedAuthDetails.map((b) => b.fixCommand).filter(Boolean))];
+          const details = blockedAuthDetails
+            .map(
+              (b) =>
+                `${b.target.runner}:${b.target.model ?? "default"} (${b.fixCommand ? `fix: ${b.fixCommand}` : b.reason})`,
+            )
+            .join("; ");
+          return {
+            ...(effectiveChatId ? { chatId: effectiveChatId } : {}),
+            result: {
+              ok: false,
+              runner: chain[0]!.runner,
+              output: "",
+              durationMs: 0,
+              exitCode: 1,
+              rateLimited: false,
+              errorKind: "auth_error",
+              ...(fixes[0] ? { authFixCommand: fixes[0] } : {}),
+              error: `All configured targets are blocked by authentication errors: ${details}`,
+            },
+            attempts,
+            fallbackTrace,
+            fallbackUsed: false,
+            ...(judgeSummary ? { judge: judgeSummary } : {}),
+          };
+        }
+
+        const summary =
+          unavailableReasons.length > 0
+            ? `All targets exhausted or cooling down: ${[...new Set(unavailableReasons)].join(", ")}`
+            : "No targets available in role chain.";
+
+        const finalFailure: RunResult = lastResult
+          ? {
+              ...lastResult,
+              error: lastResult.error
+                ? `${lastResult.error}${unavailableReasons.length > 0 ? ` (${summary})` : ""}`
+                : summary,
+            }
+          : {
+              ok: false,
+              runner: chain[0]!.runner,
+              ...(chain[0]?.model ? { model: chain[0].model } : {}),
+              output: "",
+              durationMs: 0,
+              exitCode: 1,
+              rateLimited: true,
+              errorKind: "rate_limited",
+              error: summary,
+            };
+
+        if (liveRunId) {
+          finishLiveRun(
+            liveRunId,
+            {
+              ok: false,
+              runner: finalFailure.runner,
+              ...(finalFailure.model ? { model: finalFailure.model } : {}),
+              ...(finalFailure.variant ? { variant: finalFailure.variant } : {}),
+              durationMs: finalFailure.durationMs,
+              fallbackUsed,
+              fallbackTrace,
+              output: finalFailure.output,
+              ...(finalFailure.usage ? { usage: finalFailure.usage } : {}),
+              ...(finalFailure.error ? { error: finalFailure.error } : {}),
+              ...(finalFailure.errorKind ? { errorKind: finalFailure.errorKind } : {}),
+              ...(opts.worktreeBranch ? { worktreeBranch: opts.worktreeBranch } : {}),
+            },
+            effectiveRunsStore,
+          );
+        }
+
+        return {
+          ...(liveRunId ? { runId: liveRunId } : {}),
+          ...(effectiveChatId ? { chatId: effectiveChatId } : {}),
+          result: finalFailure,
+          attempts,
+          fallbackTrace,
+          fallbackUsed,
+          ...(judgeSummary ? { judge: judgeSummary } : {}),
+        };
+      }
+
+      // Execute chosen target while holding slot lease + periodic heartbeat.
+      // Everything after acquiring `lease` runs inside try/finally so the slot can never leak,
+      // and cooldown/auth state is persisted BEFORE releasing the slot.
+      const { target, poolId, lease } = chosen;
+      triedTargetKeys.add(`${targetKey(target)}:${target.variant ?? ""}`);
+      executionCount += 1;
+
+      const heartbeatTimer = setInterval(() => {
+        heartbeatSlot(lease.slotId, {
+          ...(effectiveSlotsPath ? { slotsPath: effectiveSlotsPath } : {}),
+          ...(effectiveSlotsLockPath ? { lockPath: effectiveSlotsLockPath } : {}),
+        });
+      }, 30_000);
+      if (typeof heartbeatTimer === "object" && heartbeatTimer !== null && "unref" in heartbeatTimer) {
+        (heartbeatTimer as { unref: () => void }).unref();
+      }
+
+      let result: RunResult;
+      try {
+        ensureLiveRun(target);
+        if (liveRunId && (executionCount > 1 || fallbackUsed)) {
+          updateLiveRun(
+            liveRunId,
+            {
+              runner: target.runner,
+              model: target.model,
+              variant: target.variant,
+              attempt: executionCount,
+              fallbackUsed,
+              fallbackTrace,
+            },
+            effectiveRunsStore,
+          );
+        }
+
+        const timeoutMs = target.timeoutMs ?? opts.config.defaultTimeoutMs;
+        const inherited =
+          opts.inheritContext === false
+            ? { augmentedPrompt: opts.prompt, portableMcp: [], inlinedSkills: [] }
+            : buildInheritedContext({
+                prompt: opts.prompt,
+                cwd: opts.cwd,
+                runner: target.runner,
+                category,
+                requestedSkills: opts.skills,
+                inheritance,
+                homeDir: opts.homeDir,
+              });
+
+        result = await runTarget({
+          prompt: inherited.augmentedPrompt,
+          cwd: opts.cwd,
+          target,
+          readOnly: opts.readOnly ?? roleConfig.readOnly,
+          timeoutMs,
+          startupTimeoutMs: policy.startupTimeoutMs,
+          inactivityTimeoutMs: policy.inactivityTimeoutMs,
+          ...(opts.attachments && opts.attachments.length > 0
+            ? { attachments: opts.attachments }
+            : {}),
+          ...(inherited.portableMcp.length > 0 ? { mcpServers: inherited.portableMcp } : {}),
+          ...(liveRunId
+            ? {
+                onOutputChunk: (chunk, stream) =>
+                  appendLiveRunChunk(liveRunId!, target.runner, chunk, stream, effectiveRunsStore),
+              }
+            : {}),
+        });
+
+        // Persist cooldown/auth/success BEFORE releasing the slot so waiting runs see updated health immediately.
+        if (result.ok) {
+          recordSuccess(target, opts.quotaPath);
+        } else if (result.errorKind === "auth_error") {
+          recordAuthError(target, result.error ?? result.output, opts.quotaPath);
+        } else if (result.rateLimited || result.errorKind === "rate_limited") {
+          recordRateLimit(target, result.error ?? result.output, opts.quotaPath);
+          if (!opts.runTargetFn) {
+            void refreshQuotaBudget({ force: true, config: opts.config }).catch(() => {});
+          }
+        }
+      } finally {
+        clearInterval(heartbeatTimer);
+        releaseSlot(lease.slotId, {
+          ...(effectiveSlotsPath ? { slotsPath: effectiveSlotsPath } : {}),
+          ...(effectiveSlotsLockPath ? { lockPath: effectiveSlotsLockPath } : {}),
+        });
+      }
 
       lastResult = result;
       attempts.push({
         target,
         ok: result.ok,
         rateLimited: result.rateLimited,
+        poolId,
+        outcome: result.ok ? "ok" : "failed",
         ...(result.errorKind ? { errorKind: result.errorKind } : {}),
         ...(result.error ? { error: result.error } : {}),
       });
-
-      const fallbackUsed = i > 0 || ready.length === 0 || blockedAuth.length > 0;
+      fallbackTrace.push({
+        runner: target.runner,
+        ...(target.model ? { model: target.model } : {}),
+        ...(target.variant ? { variant: target.variant } : {}),
+        poolId,
+        outcome: result.ok ? "ok" : "failed",
+        ...(result.errorKind ? { errorKind: result.errorKind } : {}),
+        durationMs: result.durationMs,
+        ...(result.error ? { reason: result.error.slice(0, 160) } : {}),
+      });
 
       if (result.ok) {
-        recordSuccess(target, opts.quotaPath);
         if (liveRunId) {
           finishLiveRun(
             liveRunId,
@@ -259,6 +677,7 @@ function summarizeTaskPrompt(prompt: string): string | undefined {
               ...(target.variant ? { variant: target.variant } : {}),
               durationMs: result.durationMs,
               fallbackUsed,
+              fallbackTrace,
               output: result.output,
               ...(result.usage ? { usage: result.usage } : {}),
               ...(opts.worktreeBranch ? { worktreeBranch: opts.worktreeBranch } : {}),
@@ -291,15 +710,10 @@ function summarizeTaskPrompt(prompt: string): string | undefined {
           ...(effectiveChatId ? { chatId: effectiveChatId } : {}),
           result,
           attempts,
+          fallbackTrace,
           fallbackUsed,
           ...(judgeSummary ? { judge: judgeSummary } : {}),
         };
-      }
-
-      if (result.errorKind === "auth_error") {
-        recordAuthError(target, result.error ?? result.output, opts.quotaPath);
-      } else if (result.rateLimited || result.errorKind === "rate_limited") {
-        recordRateLimit(target, result.error ?? result.output, opts.quotaPath);
       }
 
       await appendLedger(
@@ -330,10 +744,11 @@ function summarizeTaskPrompt(prompt: string): string | undefined {
         liveRunId,
         {
           ok: false,
-          runner: ordered[0]?.runner ?? chain[0]!.runner,
-          ...(ordered[0]?.model ? { model: ordered[0].model } : {}),
+          runner: chain[0]!.runner,
+          ...(chain[0]?.model ? { model: chain[0].model } : {}),
           durationMs: 0,
-          fallbackUsed: attempts.length > 1 || ready.length === 0 || blockedAuth.length > 0,
+          fallbackUsed,
+          fallbackTrace,
           output: "",
           error: message,
           errorKind: "execution_error",
@@ -344,44 +759,4 @@ function summarizeTaskPrompt(prompt: string): string | undefined {
     }
     throw error;
   }
-
-  const finalFailure = lastResult ?? {
-    ok: false,
-    runner: chain[0]!.runner,
-    output: "",
-    durationMs: 0,
-    exitCode: 1,
-    rateLimited: false,
-    errorKind: "execution_error" as const,
-    error: "No targets available in role chain.",
-  };
-
-  if (liveRunId) {
-    finishLiveRun(
-      liveRunId,
-      {
-        ok: false,
-        runner: finalFailure.runner,
-        ...(finalFailure.model ? { model: finalFailure.model } : {}),
-        ...(finalFailure.variant ? { variant: finalFailure.variant } : {}),
-        durationMs: finalFailure.durationMs,
-        fallbackUsed: attempts.length > 1 || ready.length === 0 || blockedAuth.length > 0,
-        output: finalFailure.output,
-        ...(finalFailure.usage ? { usage: finalFailure.usage } : {}),
-        ...(finalFailure.error ? { error: finalFailure.error } : {}),
-        ...(finalFailure.errorKind ? { errorKind: finalFailure.errorKind } : {}),
-        ...(opts.worktreeBranch ? { worktreeBranch: opts.worktreeBranch } : {}),
-      },
-      effectiveRunsStore,
-    );
-  }
-
-  return {
-    ...(liveRunId ? { runId: liveRunId } : {}),
-    ...(effectiveChatId ? { chatId: effectiveChatId } : {}),
-    result: finalFailure,
-    attempts,
-    fallbackUsed: attempts.length > 1 || ready.length === 0 || blockedAuth.length > 0,
-    ...(judgeSummary ? { judge: judgeSummary } : {}),
-  };
 }

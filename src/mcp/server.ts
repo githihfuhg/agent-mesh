@@ -23,6 +23,7 @@ import { chatTitlesPath, repoRoot } from "../paths.ts";
 import { applyPreset, deleteUserPreset, listPresets, saveUserPreset } from "../presets.ts";
 import { discoverProviders } from "../providers.ts";
 import { isCoolingDown, loadQuotaState } from "../quota.ts";
+import { readQuotaBudget, refreshQuotaBudget, startQuotaMonitorPoller } from "../quota-monitor.ts";
 import { executeWithFallback, type RunTargetFn } from "../runners/index.ts";
 import {
   findLiveRun,
@@ -208,6 +209,7 @@ async function buildChatMonitorSnapshot(
     focusedRunId && runs.some((r) => r.id === focusedRunId)
       ? focusedRunId
       : undefined;
+  const quotaBudget = readQuotaBudget();
   return {
     scope: "chat" as const,
     chatId: normalizedChatId,
@@ -217,6 +219,7 @@ async function buildChatMonitorSnapshot(
     runs,
     activePreset,
     presets,
+    ...(quotaBudget ? { quotaBudgets: Object.values(quotaBudget.pools) } : {}),
     ...(verifiedFocusedRunId ? { focusedRunId: verifiedFocusedRunId } : {}),
   };
 }
@@ -244,6 +247,7 @@ async function buildGlobalMonitorSnapshot(
     focusedRunId && runs.some((r) => r.id === focusedRunId)
       ? focusedRunId
       : undefined;
+  const quotaBudget = readQuotaBudget();
   return {
     scope: "global" as const,
     runs,
@@ -251,6 +255,7 @@ async function buildGlobalMonitorSnapshot(
     selectedChatId: normalizedSelected,
     activePreset,
     presets,
+    ...(quotaBudget ? { quotaBudgets: Object.values(quotaBudget.pools) } : {}),
     ...(verifiedFocusedRunId ? { focusedRunId: verifiedFocusedRunId } : {}),
   };
 }
@@ -416,6 +421,9 @@ export function createAgentMeshServer(opts?: {
         const worktreePolicy = resolveWorktreeConfig(config);
         const context = captureContextSnapshot({ cwd, inheritance });
         const worktrees = listManagedWorktrees();
+        const quotaBudget = refresh
+          ? await refreshQuotaBudget({ force: true, config })
+          : readQuotaBudget();
 
         const payload = {
           profilesSource: source,
@@ -426,6 +434,7 @@ export function createAgentMeshServer(opts?: {
           router: resolveRouterConfig(config),
           inheritance,
           worktreePolicy,
+          quotaBudgets: quotaBudget ? Object.values(quotaBudget.pools) : [],
           context: {
             skillCount: context.skills.length,
             skills: context.skills.map((s) => ({
@@ -1384,6 +1393,7 @@ export function createAgentMeshServer(opts?: {
 }
 
 async function main() {
+  startQuotaMonitorPoller();
   const server = createAgentMeshServer();
   const transport = new StdioServerTransport();
   await server.connect(transport);

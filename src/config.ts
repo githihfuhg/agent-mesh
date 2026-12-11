@@ -4,7 +4,9 @@ import { z } from "zod";
 import { exampleProfilesPath, profilesPath } from "./paths.ts";
 import type {
   InheritanceConfig,
+  PoolPolicyConfig,
   ProfilesConfig,
+  QuotaPolicyConfig,
   RoleConfig,
   RouterConfig,
   RunnerKind,
@@ -72,6 +74,19 @@ export const WorktreePolicyConfigSchema = z.object({
   autoPruneStaleHours: z.number().min(0),
 });
 
+export const PoolPolicyConfigSchema = z.object({
+  maxConcurrency: z.number().int().min(1).max(64),
+  reserveFloorPct: z.number().min(0).max(95),
+});
+
+export const QuotaPolicyConfigSchema = z.object({
+  pollIntervalMs: z.number().int().min(5_000).max(600_000).optional(),
+  queueTimeoutMs: z.number().int().min(1_000).max(600_000).optional(),
+  startupTimeoutMs: z.number().int().min(5_000).max(600_000).optional(),
+  inactivityTimeoutMs: z.number().int().min(10_000).max(900_000).optional(),
+  pools: z.record(z.string().min(1), PoolPolicyConfigSchema).optional(),
+});
+
 export const RouterConfigSchema = z.object({
   enabled: z.boolean(),
   judge: RunnerTargetSchema,
@@ -97,6 +112,7 @@ export const ProfilesConfigSchema = z.object({
   router: RouterConfigSchema.optional(),
   inheritance: InheritanceConfigSchema.optional(),
   worktree: WorktreePolicyConfigSchema.optional(),
+  quotaPolicy: QuotaPolicyConfigSchema.optional(),
 });
 
 export function defaultUiRouteConfig(): SpecializedRouteConfig {
@@ -252,6 +268,69 @@ export function resolveWorktreeConfig(config: ProfilesConfig): WorktreePolicyCon
   return {
     ...defaults,
     ...config.worktree,
+  };
+}
+
+export function defaultPoolPoliciesForPreset(presetId?: string): Record<string, PoolPolicyConfig> {
+  if (presetId === "antigravity-100") {
+    return {
+      "opencode:go": { maxConcurrency: 10, reserveFloorPct: 5 },
+      "opencode:zen": { maxConcurrency: 6, reserveFloorPct: 5 },
+      "opencode:default": { maxConcurrency: 4, reserveFloorPct: 10 },
+      "antigravity:gemini": { maxConcurrency: 4, reserveFloorPct: 15 },
+      "antigravity:third-party": { maxConcurrency: 3, reserveFloorPct: 15 },
+      codex: { maxConcurrency: 4, reserveFloorPct: 15 },
+      claude: { maxConcurrency: 3, reserveFloorPct: 15 },
+      ollama: { maxConcurrency: 2, reserveFloorPct: 0 },
+    };
+  }
+  if (presetId === "opencode-ultra") {
+    return {
+      "opencode:go": { maxConcurrency: 12, reserveFloorPct: 5 },
+      "opencode:zen": { maxConcurrency: 8, reserveFloorPct: 5 },
+      "opencode:default": { maxConcurrency: 6, reserveFloorPct: 10 },
+      "antigravity:gemini": { maxConcurrency: 2, reserveFloorPct: 15 },
+      "antigravity:third-party": { maxConcurrency: 1, reserveFloorPct: 15 },
+      codex: { maxConcurrency: 4, reserveFloorPct: 15 },
+      claude: { maxConcurrency: 3, reserveFloorPct: 15 },
+      ollama: { maxConcurrency: 2, reserveFloorPct: 0 },
+    };
+  }
+  return {
+    "opencode:go": { maxConcurrency: 10, reserveFloorPct: 5 },
+    "opencode:zen": { maxConcurrency: 6, reserveFloorPct: 5 },
+    "opencode:default": { maxConcurrency: 4, reserveFloorPct: 10 },
+    "antigravity:gemini": { maxConcurrency: 2, reserveFloorPct: 15 },
+    "antigravity:third-party": { maxConcurrency: 1, reserveFloorPct: 15 },
+    codex: { maxConcurrency: 4, reserveFloorPct: 15 },
+    claude: { maxConcurrency: 3, reserveFloorPct: 15 },
+    ollama: { maxConcurrency: 2, reserveFloorPct: 0 },
+  };
+}
+
+export function defaultQuotaPolicyConfig(presetId?: string): QuotaPolicyConfig {
+  return {
+    pollIntervalMs: 45_000,
+    queueTimeoutMs: 120_000,
+    startupTimeoutMs: 60_000,
+    inactivityTimeoutMs: 180_000,
+    pools: defaultPoolPoliciesForPreset(presetId),
+  };
+}
+
+export function resolveQuotaPolicyConfig(config?: ProfilesConfig): QuotaPolicyConfig {
+  const defaults = defaultQuotaPolicyConfig(config?.activePreset);
+  const raw = config?.quotaPolicy;
+  if (!raw) return defaults;
+  return {
+    pollIntervalMs: raw.pollIntervalMs ?? defaults.pollIntervalMs,
+    queueTimeoutMs: raw.queueTimeoutMs ?? defaults.queueTimeoutMs,
+    startupTimeoutMs: raw.startupTimeoutMs ?? defaults.startupTimeoutMs,
+    inactivityTimeoutMs: raw.inactivityTimeoutMs ?? defaults.inactivityTimeoutMs,
+    pools: {
+      ...defaults.pools,
+      ...(raw.pools ?? {}),
+    },
   };
 }
 

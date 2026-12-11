@@ -1,7 +1,7 @@
 import { appendAttachmentsToPrompt } from "../attachments.ts";
 import { resolveBinary, resolveOpenCodeGoogleModel } from "../providers.ts";
 import type { RunRequest, RunResult, RunUsage } from "../types.ts";
-import { classifyRunResult, runSubprocess } from "./shared.ts";
+import { classifyRunResult, detectCliEarlyAbort, runSubprocess } from "./shared.ts";
 
 export interface ParsedOpenCodeEvents {
   text: string;
@@ -406,6 +406,10 @@ export async function runOpenCode(req: RunRequest): Promise<RunResult> {
     let res = await runSubprocess(args, {
       cwd: req.cwd,
       timeoutMs,
+      ...(req.startupTimeoutMs ? { startupTimeoutMs: req.startupTimeoutMs } : {}),
+      ...(req.inactivityTimeoutMs ? { inactivityTimeoutMs: req.inactivityTimeoutMs } : {}),
+      detectEarlyAbort: (stream, chunk, recent) =>
+        detectCliEarlyAbort("opencode", stream, chunk, recent),
       ...(envOverlay ? { env: envOverlay } : {}),
       ...(req.onOutputChunk
         ? {
@@ -491,21 +495,35 @@ export async function runOpenCode(req: RunRequest): Promise<RunResult> {
       }
     }
 
-    const classified = classifyRunResult({
-      runner: "opencode",
-      timedOut: res.timedOut,
-      exitCode: res.exitCode,
-      hasExplicitError: Boolean(parsed.errorText),
-      errorText: combinedErrors,
-      outputText: parsed.text,
-      structuredOutput: parsed.events.length > 0,
-    });
+    const allErrors = [combinedErrors, res.earlyAbort?.reason ?? ""].filter(Boolean).join("\n");
+    const classified = res.earlyAbort
+      ? {
+          ok: false,
+          errorKind: res.earlyAbort.errorKind,
+          rateLimited: res.earlyAbort.rateLimited,
+          ...(res.earlyAbort.authFixCommand ? { authFixCommand: res.earlyAbort.authFixCommand } : {}),
+        }
+      : classifyRunResult({
+          runner: "opencode",
+          timedOut: res.timedOut,
+          exitCode: res.exitCode,
+          hasExplicitError: Boolean(parsed.errorText),
+          errorText: allErrors,
+          outputText: parsed.text,
+          structuredOutput: parsed.events.length > 0,
+        });
 
-    const error = res.timedOut
-      ? `opencode run timed out after ${timeoutMs}ms`
-      : !classified.ok
-        ? combinedErrors || `opencode run failed with exit code ${res.exitCode}`
-        : undefined;
+    const error = res.earlyAbort
+      ? allErrors || res.earlyAbort.reason
+      : res.timedOut
+        ? res.stallKind === "startup"
+          ? `opencode produced no output within ${Math.round((req.startupTimeoutMs ?? timeoutMs) / 1000)}s (startup stall)`
+          : res.stallKind === "inactivity"
+            ? `opencode stalled with no output for ${Math.round((req.inactivityTimeoutMs ?? timeoutMs) / 1000)}s`
+            : `opencode run timed out after ${timeoutMs}ms`
+        : !classified.ok
+          ? allErrors || `opencode run failed with exit code ${res.exitCode}`
+          : undefined;
 
     return {
       ok: classified.ok,

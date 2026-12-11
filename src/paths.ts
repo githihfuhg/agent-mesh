@@ -14,6 +14,26 @@ export function quotaStatePath(): string {
   return join(meshHome(), "state", "quota.json");
 }
 
+export function quotaHistoryPath(): string {
+  return join(meshHome(), "state", "quota-history.jsonl");
+}
+
+export function quotaBudgetPath(): string {
+  return join(meshHome(), "state", "quota-budget.json");
+}
+
+export function quotaRefreshLockPath(): string {
+  return join(meshHome(), "state", "quota-refresh.lock");
+}
+
+export function slotsStatePath(): string {
+  return join(meshHome(), "state", "slots.json");
+}
+
+export function slotsLockPath(): string {
+  return join(meshHome(), "state", "slots.lock");
+}
+
 export function hookJudgeCachePath(): string {
   return join(meshHome(), "state", "hook-judge-cache.json");
 }

@@ -552,6 +552,7 @@ export function finishLiveRun(
     variant?: string;
     durationMs: number;
     fallbackUsed: boolean;
+    fallbackTrace?: import("./types.ts").FallbackAttemptRecord[];
     output: string;
     usage?: RunUsage;
     error?: string;
@@ -591,6 +592,9 @@ export function finishLiveRun(
       finishedAt: nowIso,
       durationMs: outcome.durationMs,
       fallbackUsed: outcome.fallbackUsed,
+      ...(outcome.fallbackTrace && outcome.fallbackTrace.length > 0
+        ? { fallbackTrace: outcome.fallbackTrace }
+        : {}),
       ...(outcome.usage ? { usage: outcome.usage } : {}),
       ...(outcome.error ? { error: outcome.error } : {}),
       ...(outcome.errorKind ? { errorKind: outcome.errorKind } : {}),

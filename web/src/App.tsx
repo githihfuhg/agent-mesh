@@ -495,6 +495,7 @@ export function App() {
         <QuotaView
           quotaState={quotaState}
           harnessQuotas={usageQuery.data?.harnesses ?? []}
+          quotaBudget={usageQuery.data?.quotaBudget}
           loadingQuotas={usageQuery.isLoading || refreshingUsage}
           clearing={clearing}
           onRefreshQuotas={handleRefreshUsage}

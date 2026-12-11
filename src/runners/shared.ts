@@ -6,25 +6,164 @@ import {
 } from "../quota.ts";
 import type { ErrorKind, RunnerKind } from "../types.ts";
 
+export interface EarlyAbortMatch {
+  errorKind: ErrorKind;
+  rateLimited: boolean;
+  reason: string;
+  authFixCommand?: string;
+}
+
 export interface SubprocessOutput {
   exitCode: number;
   stdout: string;
   stderr: string;
   durationMs: number;
   timedOut: boolean;
+  stallKind?: "startup" | "inactivity";
+  earlyAbort?: EarlyAbortMatch;
+}
+
+const STREAM_TAIL_LIMIT = 4096;
+
+const CODEX_RECONNECT_RE = /\breconnecting\b/i;
+
+/**
+ * Inspect streaming CLI output for deterministic rate-limit / quota / auth errors.
+ * - stderr: checks AGY_ERROR envelopes and CLI rate-limit / auth error patterns.
+ * - stdout: ONLY checks structured protocol error envelopes (never arbitrary assistant prose).
+ */
+export function detectCliEarlyAbort(
+  runner: RunnerKind,
+  stream: "stdout" | "stderr",
+  chunk: string,
+  recentText: string,
+): EarlyAbortMatch | null {
+  if (!chunk && !recentText) return null;
+
+  if (stream === "stderr") {
+    if (runner === "codex" && CODEX_RECONNECT_RE.test(chunk) && !/failed|exhausted/i.test(chunk)) {
+      return null;
+    }
+    const agyIdx = recentText.lastIndexOf("AGY_ERROR:");
+    if (agyIdx !== -1) {
+      const snippet = recentText.slice(agyIdx);
+      if (isRateLimitError(snippet)) {
+        return {
+          errorKind: "rate_limited",
+          rateLimited: true,
+          reason: snippet.trim().slice(0, 1500),
+        };
+      }
+      if (isAuthError(snippet)) {
+        return {
+          errorKind: "auth_error",
+          rateLimited: false,
+          authFixCommand: authFixCommandFor(runner),
+          reason: snippet.trim().slice(0, 1500),
+        };
+      }
+    }
+    if (isRateLimitError(recentText)) {
+      return {
+        errorKind: "rate_limited",
+        rateLimited: true,
+        reason: recentText.trim().slice(-1500),
+      };
+    }
+    if (isAuthError(recentText)) {
+      return {
+        errorKind: "auth_error",
+        rateLimited: false,
+        authFixCommand: authFixCommandFor(runner),
+        reason: recentText.trim().slice(-1500),
+      };
+    }
+    return null;
+  }
+
+  // stdout: inspect recentText line-by-line so JSON envelopes split across chunks are still caught.
+  // Strictly structured protocol error envelopes only (never assistant prose).
+  const lines = recentText.split("\n");
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line) continue;
+
+    if (line.startsWith("AGY_ERROR:")) {
+      const jsonPart = line.slice("AGY_ERROR:".length).trim();
+      if (jsonPart.startsWith("{") && jsonPart.endsWith("}")) {
+        if (isRateLimitError(jsonPart)) {
+          return { errorKind: "rate_limited", rateLimited: true, reason: line.slice(0, 1500) };
+        }
+        if (isAuthError(jsonPart)) {
+          return {
+            errorKind: "auth_error",
+            rateLimited: false,
+            authFixCommand: authFixCommandFor(runner),
+            reason: line.slice(0, 1500),
+          };
+        }
+      }
+      continue;
+    }
+
+    if (line.startsWith("{") && line.endsWith("}")) {
+      try {
+        const obj = JSON.parse(line) as Record<string, unknown>;
+        const isStructuredErr =
+          obj.type === "error" ||
+          obj.type === "turn.failed" ||
+          obj.is_error === true ||
+          obj.status === "RESOURCE_EXHAUSTED" ||
+          obj.status === "UNAUTHENTICATED" ||
+          obj.status === "PERMISSION_DENIED";
+        if (!isStructuredErr) continue;
+
+        const errBlob = JSON.stringify(obj);
+        if (runner === "codex" && CODEX_RECONNECT_RE.test(errBlob)) {
+          continue;
+        }
+        if (isRateLimitError(errBlob)) {
+          return { errorKind: "rate_limited", rateLimited: true, reason: errBlob.slice(0, 1500) };
+        }
+        if (isAuthError(errBlob)) {
+          return {
+            errorKind: "auth_error",
+            rateLimited: false,
+            authFixCommand: authFixCommandFor(runner),
+            reason: errBlob.slice(0, 1500),
+          };
+        }
+      } catch {
+        // Incomplete or non-JSON line; ignore.
+      }
+    }
+  }
+
+  return null;
 }
 
 async function readStreamWithCallback(
   stream: ReadableStream<Uint8Array> | null,
   onChunk?: (chunk: string) => void,
+  signal?: AbortSignal,
 ): Promise<string> {
   if (!stream) return "";
-  if (!onChunk) {
+  if (!onChunk && !signal) {
     return new Response(stream).text();
   }
   const reader = stream.getReader();
   const decoder = new TextDecoder();
   const parts: string[] = [];
+  const onAbort = () => {
+    void reader.cancel().catch(() => {});
+  };
+  if (signal) {
+    if (signal.aborted) {
+      onAbort();
+    } else {
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+  }
   try {
     while (true) {
       const { value, done } = await reader.read();
@@ -34,7 +173,7 @@ async function readStreamWithCallback(
         if (text) {
           parts.push(text);
           try {
-            onChunk(text);
+            onChunk?.(text);
           } catch {
             // Never let observer callbacks abort subprocess execution.
           }
@@ -45,12 +184,15 @@ async function readStreamWithCallback(
     if (tail) {
       parts.push(tail);
       try {
-        onChunk(tail);
+        onChunk?.(tail);
       } catch {
         // Ignore callback error.
       }
     }
+  } catch {
+    // Stream cancelled on early abort / timeout.
   } finally {
+    signal?.removeEventListener("abort", onAbort);
     reader.releaseLock();
   }
   return parts.join("");
@@ -61,13 +203,33 @@ export async function runSubprocess(
   opts: {
     cwd: string;
     timeoutMs: number;
+    startupTimeoutMs?: number;
+    inactivityTimeoutMs?: number;
+    earlyAbortGraceMs?: number;
     env?: Record<string, string | undefined>;
     onStdoutChunk?: (chunk: string) => void;
     onStderrChunk?: (chunk: string) => void;
+    detectEarlyAbort?: (
+      stream: "stdout" | "stderr",
+      chunk: string,
+      recentText: string,
+    ) => EarlyAbortMatch | null;
   },
 ): Promise<SubprocessOutput> {
   const startedAt = Date.now();
   let timedOut = false;
+  let stallKind: "startup" | "inactivity" | undefined;
+  let earlyAbort: EarlyAbortMatch | undefined;
+  let sawAnyOutput = false;
+  let stdoutTail = "";
+  let stderrTail = "";
+  let abortScheduled = false;
+  let graceTimer: ReturnType<typeof setTimeout> | undefined;
+  let sigkillTimer: ReturnType<typeof setTimeout> | undefined;
+  let startupTimer: ReturnType<typeof setTimeout> | undefined;
+  let inactivityTimer: ReturnType<typeof setTimeout> | undefined;
+  let streamDrainTimer: ReturnType<typeof setTimeout> | undefined;
+  const streamAbort = new AbortController();
 
   const proc = Bun.spawn(command, {
     cwd: opts.cwd,
@@ -77,30 +239,132 @@ export async function runSubprocess(
     env: { ...process.env, AGENT_MESH_SUBAGENT: "1", ...(opts.env ?? {}) },
   });
 
+  const abortStreamsSoon = (delayMs = 150) => {
+    if (streamDrainTimer) return;
+    streamDrainTimer = setTimeout(() => {
+      streamAbort.abort();
+    }, delayMs);
+  };
+
+  const killGracefully = () => {
+    try {
+      proc.kill("SIGTERM");
+    } catch {
+      // Process already exited.
+    }
+    abortStreamsSoon(200);
+    sigkillTimer = setTimeout(() => {
+      try {
+        proc.kill("SIGKILL");
+      } catch {
+        // Process already exited.
+      }
+    }, 1_000);
+  };
+
+  const resetInactivityTimer = () => {
+    if (inactivityTimer) clearTimeout(inactivityTimer);
+    if (!opts.inactivityTimeoutMs || opts.inactivityTimeoutMs <= 0) return;
+    inactivityTimer = setTimeout(() => {
+      if (earlyAbort || timedOut) return;
+      timedOut = true;
+      stallKind = "inactivity";
+      killGracefully();
+    }, opts.inactivityTimeoutMs);
+  };
+
+  const handleChunk = (stream: "stdout" | "stderr", chunk: string) => {
+    if (!sawAnyOutput) {
+      sawAnyOutput = true;
+      if (startupTimer) {
+        clearTimeout(startupTimer);
+        startupTimer = undefined;
+      }
+    }
+    resetInactivityTimer();
+
+    if (stream === "stdout") {
+      stdoutTail = (stdoutTail + chunk).slice(-STREAM_TAIL_LIMIT);
+      opts.onStdoutChunk?.(chunk);
+    } else {
+      stderrTail = (stderrTail + chunk).slice(-STREAM_TAIL_LIMIT);
+      opts.onStderrChunk?.(chunk);
+    }
+
+    if (!abortScheduled && opts.detectEarlyAbort) {
+      const recent = stream === "stdout" ? stdoutTail : stderrTail;
+      const match = opts.detectEarlyAbort(stream, chunk, recent);
+      if (match) {
+        abortScheduled = true;
+        earlyAbort = match;
+        const graceMs = opts.earlyAbortGraceMs ?? 500;
+        graceTimer = setTimeout(() => {
+          killGracefully();
+        }, graceMs);
+      }
+    }
+  };
+
+  if (opts.startupTimeoutMs && opts.startupTimeoutMs > 0) {
+    startupTimer = setTimeout(() => {
+      if (sawAnyOutput || earlyAbort || timedOut) return;
+      timedOut = true;
+      stallKind = "startup";
+      killGracefully();
+    }, opts.startupTimeoutMs);
+  }
+
   const timer = setTimeout(() => {
+    if (earlyAbort) return;
     timedOut = true;
     try {
       proc.kill("SIGKILL");
     } catch {
       // Process already exited.
     }
+    abortStreamsSoon(150);
   }, opts.timeoutMs);
 
+  const needsCallbacks = Boolean(
+    opts.onStdoutChunk ||
+      opts.onStderrChunk ||
+      opts.detectEarlyAbort ||
+      opts.startupTimeoutMs ||
+      opts.inactivityTimeoutMs,
+  );
+
   try {
-    const [stdout, stderr, exitCode] = await Promise.all([
-      readStreamWithCallback(proc.stdout, opts.onStdoutChunk),
-      readStreamWithCallback(proc.stderr, opts.onStderrChunk),
-      proc.exited,
-    ]);
+    const stdoutPromise = readStreamWithCallback(
+      proc.stdout,
+      needsCallbacks ? (chunk) => handleChunk("stdout", chunk) : undefined,
+      streamAbort.signal,
+    );
+    const stderrPromise = readStreamWithCallback(
+      proc.stderr,
+      needsCallbacks ? (chunk) => handleChunk("stderr", chunk) : undefined,
+      streamAbort.signal,
+    );
+
+    const exitCode = await proc.exited;
+    // Always bound post-exit pipe drain so orphaned child processes retaining stdio cannot hang past exit or hard timeout.
+    abortStreamsSoon(earlyAbort || timedOut ? 150 : 250);
+    const [stdout, stderr] = await Promise.all([stdoutPromise, stderrPromise]);
     return {
-      exitCode: timedOut ? 124 : exitCode,
+      exitCode: timedOut ? 124 : earlyAbort ? 1 : exitCode,
       stdout,
       stderr,
       durationMs: Date.now() - startedAt,
       timedOut,
+      ...(stallKind ? { stallKind } : {}),
+      ...(earlyAbort ? { earlyAbort } : {}),
     };
   } finally {
     clearTimeout(timer);
+    if (startupTimer) clearTimeout(startupTimer);
+    if (inactivityTimer) clearTimeout(inactivityTimer);
+    if (graceTimer) clearTimeout(graceTimer);
+    if (sigkillTimer) clearTimeout(sigkillTimer);
+    if (streamDrainTimer) clearTimeout(streamDrainTimer);
   }
 }
 

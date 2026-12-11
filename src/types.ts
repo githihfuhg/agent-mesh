@@ -139,6 +139,98 @@ export interface ProfilesConfig {
   router?: RouterConfig;
   inheritance?: InheritanceConfig;
   worktree?: WorktreePolicyConfig;
+  quotaPolicy?: Partial<QuotaPolicyConfig>;
+}
+
+export type QuotaPoolId =
+  | "antigravity:gemini"
+  | "antigravity:third-party"
+  | "opencode:go"
+  | "opencode:zen"
+  | "codex"
+  | "claude"
+  | "ollama"
+  | `opencode:${string}`;
+
+export interface PoolPolicyConfig {
+  maxConcurrency: number;
+  reserveFloorPct: number;
+}
+
+export interface QuotaPolicyConfig {
+  pollIntervalMs: number;
+  queueTimeoutMs: number;
+  startupTimeoutMs: number;
+  inactivityTimeoutMs: number;
+  pools: Record<string, PoolPolicyConfig>;
+}
+
+export interface QuotaHistorySample {
+  ts: number;
+  poolId: QuotaPoolId;
+  window: "5h" | "weekly" | "monthly" | "custom";
+  remainingPct: number;
+  resetAt?: string;
+  activeSlots: number;
+}
+
+export type PoolBudgetState =
+  | "healthy"
+  | "throttled"
+  | "exhausted"
+  | "cooldown"
+  | "auth_error"
+  | "unknown";
+
+export interface PoolBudget {
+  poolId: QuotaPoolId;
+  runner: RunnerKind;
+  window: "5h" | "weekly" | "monthly" | "custom" | "none";
+  remainingPct: number | null;
+  weeklyRemainingPct: number | null;
+  resetAt?: string;
+  burnRatePctPerHour: number | null;
+  safeBurnRatePctPerHour: number | null;
+  burnPressure: number | null;
+  timeToExhaustionHours: number | null;
+  maxConcurrency: number;
+  allowedConcurrency: number;
+  activeSlots: number;
+  availableSlots: number;
+  state: PoolBudgetState;
+  cooldownUntil?: number;
+  reason?: string;
+  updatedAt: string;
+}
+
+export interface QuotaBudgetSnapshot {
+  updatedAt: string;
+  lastForcedRefreshAt?: string;
+  pools: Record<string, PoolBudget>;
+}
+
+export interface SlotLease {
+  slotId: string;
+  runId: string;
+  poolId: QuotaPoolId;
+  runner: RunnerKind;
+  model?: string;
+  role?: string;
+  pid: number;
+  chatId?: string;
+  acquiredAt: number;
+  heartbeatAt: number;
+}
+
+export interface FallbackAttemptRecord {
+  runner: RunnerKind;
+  model?: string;
+  variant?: VariantLevel;
+  poolId: QuotaPoolId;
+  outcome: "ok" | "failed" | "skipped" | "spillover";
+  errorKind?: ErrorKind;
+  durationMs: number;
+  reason?: string;
 }
 
 export interface PresetSummary {
@@ -168,6 +260,8 @@ export interface RunRequest {
   target: RunnerTarget;
   readOnly?: boolean;
   timeoutMs?: number;
+  startupTimeoutMs?: number;
+  inactivityTimeoutMs?: number;
   attachments?: ResolvedAttachment[];
   mcpServers?: DiscoveredMcpServer[];
   onOutputChunk?: (chunk: string, stream: "stdout" | "stderr") => void;
@@ -294,6 +388,7 @@ export interface LiveRunRecord {
   durationMs?: number;
   attempt: number;
   fallbackUsed: boolean;
+  fallbackTrace?: FallbackAttemptRecord[];
   judge?: JudgeSummary;
   usage?: RunUsage;
   worktreeBranch?: string;

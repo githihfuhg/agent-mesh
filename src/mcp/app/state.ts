@@ -43,6 +43,33 @@ export interface RunUsage {
   costUsd?: number;
 }
 
+export interface FallbackTraceEntry {
+  runner: string;
+  model?: string;
+  variant?: string;
+  poolId: string;
+  outcome: "ok" | "failed" | "skipped" | "spillover";
+  errorKind?: string;
+  durationMs: number;
+  reason?: string;
+}
+
+export interface PoolBudgetView {
+  poolId: string;
+  runner: string;
+  window: "5h" | "weekly" | "monthly" | "custom" | "none";
+  remainingPct: number | null;
+  burnRatePctPerHour: number | null;
+  burnPressure: number | null;
+  maxConcurrency: number;
+  allowedConcurrency: number;
+  activeSlots: number;
+  availableSlots: number;
+  state: "healthy" | "throttled" | "exhausted" | "cooldown" | "auth_error" | "unknown";
+  cooldownUntil?: number;
+  reason?: string;
+}
+
 export interface LiveRunRecord {
   id: string;
   status: "running" | "ok" | "failed";
@@ -61,6 +88,7 @@ export interface LiveRunRecord {
   durationMs?: number;
   attempt: number;
   fallbackUsed: boolean;
+  fallbackTrace?: FallbackTraceEntry[];
   judge?: JudgeSummary;
   usage?: RunUsage;
   worktreeBranch?: string;
@@ -100,6 +128,7 @@ export interface SnapshotPayload {
   selectedChatId?: string | null;
   activePreset: string | null;
   presets: PresetOption[];
+  quotaBudgets?: PoolBudgetView[];
   focusedRunId?: string;
 }
 
@@ -124,6 +153,7 @@ export interface MonitorUiState {
   runs: LiveRunRecord[];
   activePreset: string | null;
   presets: PresetOption[];
+  quotaBudgets: PoolBudgetView[];
   selectedRunId: string | null;
   filter: "all" | "running" | "ok" | "failed";
   detailTab: "result" | "log";
@@ -161,6 +191,7 @@ export function createInitialUiState(
     runs: [],
     activePreset: null,
     presets: [],
+    quotaBudgets: [],
     selectedRunId: null,
     filter: "all",
     detailTab: "log",
@@ -461,6 +492,9 @@ export function applySnapshot(state: MonitorUiState, snap: Partial<SnapshotPaylo
   }
   if (Array.isArray(snap.presets)) {
     state.presets = snap.presets;
+  }
+  if (Array.isArray(snap.quotaBudgets)) {
+    state.quotaBudgets = snap.quotaBudgets;
   }
   if (typeof snap.focusedRunId === "string" && snap.focusedRunId) {
     state.selectedRunId = snap.focusedRunId;

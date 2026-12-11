@@ -12,6 +12,7 @@ import {
   type LiveRunRecord,
   type MonitorScope,
   type PendingToolInput,
+  type PoolBudgetView,
   type PresetOption,
   type RunUsage,
 } from "./state.ts";
@@ -41,6 +42,7 @@ export interface SubagentsViewState {
   runs: LiveRunRecord[];
   activePreset: string | null;
   presets: PresetOption[];
+  quotaBudgets?: PoolBudgetView[];
   selectedRunId: string | null;
   filter: RunFilter;
   detailTab: DetailTab;
@@ -277,6 +279,15 @@ export function createSubagentsView(
   topbar.appendChild(topbarLeft);
   topbar.appendChild(topbarRight);
 
+  const quotaBar = el("div", "quota-strip");
+  quotaBar.hidden = true;
+  quotaBar.style.display = "flex";
+  quotaBar.style.flexWrap = "wrap";
+  quotaBar.style.gap = "6px";
+  quotaBar.style.padding = "4px 12px 6px";
+  quotaBar.style.fontSize = "11px";
+  quotaBar.style.borderBottom = "1px solid var(--border, rgba(255,255,255,0.08))";
+
   const noticeEl = el("div", "notice");
   noticeEl.hidden = true;
 
@@ -466,6 +477,7 @@ export function createSubagentsView(
   workspace.appendChild(detailPane);
 
   shell.appendChild(topbar);
+  shell.appendChild(quotaBar);
   shell.appendChild(noticeEl);
   shell.appendChild(pendingBanner);
   shell.appendChild(unboundCard);
@@ -482,6 +494,7 @@ export function createSubagentsView(
   let currentSelectedChatFilter: string | null = null;
   let editingChatId: string | null = null;
   let lastPresetsKey = "";
+  let lastQuotaBarKey = "";
   let lastChatFilterKey = "";
   let lastFilesKey = "";
   let lastOutputKey = "";
@@ -751,7 +764,7 @@ export function createSubagentsView(
     const tokText = formatTokens(run.usage, run.runner);
     const tokTitle = tokText ? formatTokensTooltip(run.usage, run.runner) : "";
     const branchText = run.worktreeBranch ? `branch ${run.worktreeBranch}` : "";
-    const fallbackText = run.fallbackUsed ? `fallback #${run.attempt}` : "";
+    const fallbackText = formatFallbackBadge(run);
 
     if (
       row.lastChatBadge !== chatBadgeText ||
@@ -782,6 +795,108 @@ export function createSubagentsView(
       row.lastBranch = branchText;
       row.lastFallback = fallbackText;
     }
+  }
+
+  function formatPoolShort(poolId: string): string {
+    switch (poolId) {
+      case "antigravity:gemini":
+        return "AG-Gem";
+      case "antigravity:third-party":
+        return "AG-3P";
+      case "opencode:go":
+        return "OC-Go";
+      case "opencode:zen":
+        return "OC-Zen";
+      case "codex":
+        return "Codex";
+      case "claude":
+        return "Claude";
+      case "ollama":
+        return "Ollama";
+      default:
+        return poolId;
+    }
+  }
+
+  function formatFallbackBadge(run: LiveRunRecord): string {
+    if (!run.fallbackUsed) return "";
+    const trace = run.fallbackTrace;
+    if (!trace || trace.length === 0) {
+      return `fallback #${run.attempt}`;
+    }
+    const spillover = trace.find((t) => t.outcome === "spillover");
+    const failed = trace.find((t) => t.outcome === "failed" || t.outcome === "skipped");
+    const active = trace.find((t) => t.outcome === "ok") ?? trace[trace.length - 1];
+    if (spillover && active) {
+      return `spillover: ${formatPoolShort(spillover.poolId)} → ${formatPoolShort(active.poolId)}`;
+    }
+    if (failed && active) {
+      const tag = failed.errorKind === "rate_limited" ? "429" : failed.errorKind || "err";
+      const fromLabel =
+        failed.poolId !== active.poolId
+          ? formatPoolShort(failed.poolId)
+          : (failed.model ?? formatPoolShort(failed.poolId));
+      const toLabel =
+        failed.poolId !== active.poolId
+          ? formatPoolShort(active.poolId)
+          : (active.model ?? formatPoolShort(active.poolId));
+      return `fallback: ${fromLabel} (${tag}) → ${toLabel}`;
+    }
+    return `fallback #${run.attempt}`;
+  }
+
+  function syncQuotaBar(budgets: PoolBudgetView[] | undefined) {
+    const items = (budgets ?? []).filter(
+      (b) =>
+        b.remainingPct !== null ||
+        b.state === "cooldown" ||
+        b.state === "auth_error" ||
+        b.activeSlots > 0,
+    );
+    if (items.length === 0) {
+      quotaBar.hidden = true;
+      lastQuotaBarKey = "";
+      return;
+    }
+    const key = items
+      .map(
+        (b) =>
+          `${b.poolId}:${b.remainingPct}:${b.burnRatePctPerHour}:${b.activeSlots}/${b.allowedConcurrency}:${b.state}:${b.cooldownUntil ?? 0}`,
+      )
+      .join("|");
+    if (key === lastQuotaBarKey) return;
+    lastQuotaBarKey = key;
+    quotaBar.hidden = false;
+
+    const now = Date.now();
+    const frag = document.createDocumentFragment();
+    for (const b of items) {
+      const pill = el("span", "chip");
+      const label = formatPoolShort(b.poolId);
+      let detail: string;
+      if (b.state === "cooldown" && b.cooldownUntil && b.cooldownUntil > now) {
+        const mins = Math.max(1, Math.ceil((b.cooldownUntil - now) / 60_000));
+        const dur = mins >= 60 ? `${Math.floor(mins / 60)}h${mins % 60}m` : `${mins}m`;
+        detail = `CD ${dur}`;
+      } else if (b.state === "auth_error") {
+        detail = "AUTH";
+      } else if (b.remainingPct !== null) {
+        const burn = b.burnRatePctPerHour ? ` · ${b.burnRatePctPerHour}%/h` : "";
+        detail = `${Math.round(b.remainingPct)}% · ${b.activeSlots}/${b.allowedConcurrency}${burn}`;
+      } else {
+        detail = `${b.activeSlots}/${b.allowedConcurrency}`;
+      }
+      pill.textContent = `${label} ${detail}`;
+      pill.title = b.reason ? `${b.poolId}: ${b.reason}` : `${b.poolId} (${b.state})`;
+      if (b.state === "cooldown" || b.state === "exhausted" || b.state === "auth_error") {
+        pill.style.opacity = "0.75";
+        pill.style.borderColor = "var(--danger, #e5534b)";
+      } else if (b.state === "throttled") {
+        pill.style.borderColor = "var(--warn, #d29922)";
+      }
+      frag.appendChild(pill);
+    }
+    quotaBar.replaceChildren(frag);
   }
 
   function syncPresets(state: SubagentsViewState) {
@@ -946,6 +1061,7 @@ export function createSubagentsView(
     setText(countPill, countText);
 
     syncPresets(state);
+    syncQuotaBar(state.quotaBudgets);
 
     if (state.statusMessage) {
       noticeEl.hidden = false;

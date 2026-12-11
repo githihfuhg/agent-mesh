@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { appendAttachmentsToPrompt, collectExternalAttachmentDirs } from "../attachments.ts";
 import { resolveBinary } from "../providers.ts";
 import type { DiscoveredMcpServer, RunRequest, RunResult, RunUsage } from "../types.ts";
-import { classifyRunResult, runSubprocess } from "./shared.ts";
+import { classifyRunResult, detectCliEarlyAbort, runSubprocess } from "./shared.ts";
 
 function finiteNonNeg(value: unknown): number | undefined {
   return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined;
@@ -195,6 +195,10 @@ export async function runClaude(req: RunRequest): Promise<RunResult> {
     const res = await runSubprocess(args, {
       cwd: req.cwd,
       timeoutMs,
+      ...(req.startupTimeoutMs ? { startupTimeoutMs: req.startupTimeoutMs } : {}),
+      ...(req.inactivityTimeoutMs ? { inactivityTimeoutMs: req.inactivityTimeoutMs } : {}),
+      detectEarlyAbort: (stream, chunk, recent) =>
+        detectCliEarlyAbort("claude", stream, chunk, recent),
       ...(req.onOutputChunk
         ? {
             onStdoutChunk: (chunk) => req.onOutputChunk?.(chunk, "stdout"),
@@ -204,21 +208,41 @@ export async function runClaude(req: RunRequest): Promise<RunResult> {
     });
     const parsed = parseClaudeJson(res.stdout);
     const stderr = res.stderr.trim();
-    const classified = classifyRunResult({
-      runner: "claude",
-      timedOut: res.timedOut,
-      exitCode: res.exitCode,
-      hasExplicitError: parsed.isError,
-      errorText: stderr,
-      outputText: parsed.text,
-      structuredOutput: parsed.raw !== undefined,
-    });
+    const combinedErrors = [
+      stderr,
+      parsed.isError ? parsed.text : "",
+      res.earlyAbort?.reason ?? "",
+    ]
+      .filter(Boolean)
+      .join("\n");
+    const classified = res.earlyAbort
+      ? {
+          ok: false,
+          errorKind: res.earlyAbort.errorKind,
+          rateLimited: res.earlyAbort.rateLimited,
+          ...(res.earlyAbort.authFixCommand ? { authFixCommand: res.earlyAbort.authFixCommand } : {}),
+        }
+      : classifyRunResult({
+          runner: "claude",
+          timedOut: res.timedOut,
+          exitCode: res.exitCode,
+          hasExplicitError: parsed.isError,
+          errorText: combinedErrors,
+          outputText: parsed.text,
+          structuredOutput: parsed.raw !== undefined,
+        });
 
-    const error = res.timedOut
-      ? `claude timed out after ${timeoutMs}ms`
-      : !classified.ok
-        ? stderr || (parsed.isError ? parsed.text : `claude exited with code ${res.exitCode}`)
-        : undefined;
+    const error = res.earlyAbort
+      ? combinedErrors || res.earlyAbort.reason
+      : res.timedOut
+        ? res.stallKind === "startup"
+          ? `claude produced no output within ${Math.round((req.startupTimeoutMs ?? timeoutMs) / 1000)}s (startup stall)`
+          : res.stallKind === "inactivity"
+            ? `claude stalled with no output for ${Math.round((req.inactivityTimeoutMs ?? timeoutMs) / 1000)}s`
+            : `claude timed out after ${timeoutMs}ms`
+        : !classified.ok
+          ? combinedErrors || (parsed.isError ? parsed.text : `claude exited with code ${res.exitCode}`)
+          : undefined;
 
     return {
       ok: classified.ok,

@@ -277,9 +277,37 @@ export interface HarnessQuotaSnapshot {
   };
 }
 
+export interface PoolBudget {
+  poolId: string;
+  runner: RunnerKind;
+  window: '5h' | 'weekly' | 'monthly' | 'custom' | 'none';
+  remainingPct: number | null;
+  weeklyRemainingPct: number | null;
+  resetAt?: string;
+  burnRatePctPerHour: number | null;
+  safeBurnRatePctPerHour: number | null;
+  burnPressure: number | null;
+  timeToExhaustionHours: number | null;
+  maxConcurrency: number;
+  allowedConcurrency: number;
+  activeSlots: number;
+  availableSlots: number;
+  state: 'healthy' | 'throttled' | 'exhausted' | 'cooldown' | 'auth_error' | 'unknown';
+  cooldownUntil?: number;
+  reason?: string;
+  updatedAt: string;
+}
+
+export interface QuotaBudgetSnapshot {
+  updatedAt: string;
+  lastForcedRefreshAt?: string;
+  pools: Record<string, PoolBudget>;
+}
+
 export interface HarnessUsageResponse {
   harnesses: HarnessQuotaSnapshot[];
   cached: boolean;
+  quotaBudget?: QuotaBudgetSnapshot;
 }
 
 export interface LiveRunRecord {
