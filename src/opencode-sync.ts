@@ -186,7 +186,11 @@ function renderOpenCodeInstructions(
     "- **Scoped Coding (by complexity score 2..5):** Use native `task` with `subagent_type: \"mesh-coder-s2\"` (small edits/tests), `\"mesh-coder-s3\"` (routine features), `\"mesh-coder-s4\"` (multi-file logic), or `\"mesh-coder-s5\"` (architecture/security).",
     "- **UI / Visual Design:** Use native `task` with `subagent_type: \"mesh-ui\"`.",
     "- **Code Review & Audits:** Use native `task` with `subagent_type: \"mesh-checker\"` when `mesh-checker` is primary, OR call MCP `mesh_delegate` with `role: \"checker\"` when cross-harness review (e.g. Codex CLI `gpt-6.2-sol#max`) is desired.",
-    "- **Manual QA & Test Environments (`mesh-tester`):** Use native `task` with `subagent_type: \"mesh-tester\"` for manual/interactive testing, Playwright or Chrome DevTools browser verification, spinning up local servers, and seeding fixtures; pass relevant screenshots/traces via `attachments` when delegating cross-harness with `role: \"manual_tester\"`.",
+    ...(config.roles.manual_tester?.chain?.length
+      ? [
+          "- **Manual QA & Test Environments (`mesh-tester`):** Use native `task` with `subagent_type: \"mesh-tester\"` for manual/interactive testing, Playwright or Chrome DevTools browser verification, spinning up local servers, and seeding fixtures; pass relevant screenshots/traces via `attachments` when delegating cross-harness with `role: \"manual_tester\"`.",
+        ]
+      : []),
     "- **Cross-Harness Delegation & Worktrees:** Use MCP `mesh_delegate` only when delegating to an external CLI harness outside OpenCode (Codex, Antigravity, Claude Code) or when isolated `worktree: true` branch execution is needed.",
     "- **Presets:** Call MCP `mesh_presets` (`apply` / `list` / `save`) to switch between `opencode-ultra`, `antigravity-20`, `antigravity-100`, or custom presets; switching automatically updates all `@mesh-*` subagents for both CLI and Desktop.",
     "",
@@ -284,6 +288,8 @@ export function syncOpenCodeNativeSetup(
   const router = resolveRouterConfig(config);
   const force = Boolean(opts?.force);
 
+  const hasManualTester = Boolean(config.roles.manual_tester?.chain?.length);
+
   const specs: Array<{
     name: string;
     description: string;
@@ -338,7 +344,12 @@ export function syncOpenCodeNativeSetup(
         "Never modify repository files. Report concrete bugs, race conditions, security flaws, and spec gaps with exact `path:line` citations.",
       ].join("\n"),
     },
-    {
+  ];
+
+  // Only emit `mesh-tester` when the profile actually defines a manual_tester chain; legacy
+  // profiles would otherwise get an empty, unpinned agent file.
+  if (hasManualTester) {
+    specs.push({
       name: "mesh-tester",
       description:
         "Manual QA & test-environment subagent for Playwright / Chrome DevTools browser verification, local servers, and fixture seeding.",
@@ -349,8 +360,8 @@ export function syncOpenCodeNativeSetup(
         "You may start and stop local test environments/servers and seed fixtures, but keep production code changes minimal and scoped to testability fixes.",
         "Never modify release artifacts or production data; clean up background servers before reporting.",
       ].join("\n"),
-    },
-  ];
+    });
+  }
 
   for (const level of ["2", "3", "4", "5"] as ScoreLevel[]) {
     const tier = router.scoreMap[level];

@@ -382,7 +382,11 @@ export async function runJudgeWithFallback<T>(opts: {
         const parsed = opts.parse(res.output);
         if (parsed !== null) {
           if (opts.recordQuota) {
-            recordSuccess(target, opts.quotaPath, opts.now);
+            try {
+              recordSuccess(target, opts.quotaPath, opts.now);
+            } catch {
+              // A failed quota write must never discard a valid verdict.
+            }
           }
           attempts.push({ target, outcome: "ok" });
           return {
@@ -678,8 +682,22 @@ export async function classifyTask(opts: {
   const totalTimeoutMs =
     opts.totalTimeoutMs ??
     Math.max(primaryTimeoutMs, Math.min(primaryTimeoutMs * Math.max(targets.length, 1), 45_000));
+  // Reserve budget for fallbacks: a primary configured with a large timeout (e.g. 45s) must not
+  // consume the whole shared deadline before the later candidates get a chance to run.
+  const judgeTargets =
+    targets.length > 1
+      ? targets.map((target, idx) => {
+          if (idx >= targets.length - 1) return target;
+          const capMs =
+            targets.length === 2
+              ? Math.floor(totalTimeoutMs * 0.6)
+              : Math.floor(totalTimeoutMs / targets.length);
+          const configured = target.timeoutMs ?? totalTimeoutMs;
+          return { ...target, timeoutMs: Math.min(configured, capMs) };
+        })
+      : targets;
   const fallbackRes = await runJudgeWithFallback({
-    targets,
+    targets: judgeTargets,
     prompt,
     cwd: opts.cwd,
     runTargetFn: opts.runTargetFn,

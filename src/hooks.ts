@@ -15,7 +15,7 @@ import {
   normalizeChatTitle,
   recordChatTitle,
 } from "./chat-titles.ts";
-import { loadProfiles, resolveRouterConfig } from "./config.ts";
+import { deduplicateTargets, loadProfiles, resolveRouterConfig } from "./config.ts";
 import { resolveNativeSubagentName } from "./opencode-sync.ts";
 import { chatTitlesPath, hookTurnStatePath } from "./paths.ts";
 import { isCoolingDown, loadQuotaState } from "./quota.ts";
@@ -604,7 +604,7 @@ export function parseHookJudgeOutput(text: string): HookJudgeVerdict | null {
 
 export function selectHookJudgeChain(config: ProfilesConfig): RunnerTarget[] {
   const router = resolveRouterConfig(config);
-  return resolveJudgeChain(router).map((target) => {
+  const stripped = resolveJudgeChain(router).map((target) => {
     const judge: RunnerTarget = { ...target };
     // For fast hook-time classification, drop heavy reasoning suffixes on flash models.
     if (
@@ -617,6 +617,9 @@ export function selectHookJudgeChain(config: ProfilesConfig): RunnerTarget[] {
     }
     return judge;
   });
+  // Re-deduplicate AFTER stripping variants: two entries that collapse to the same target
+  // must not consume two fallback slots.
+  return deduplicateTargets(stripped);
 }
 
 export function selectHookJudgeTarget(config: ProfilesConfig): RunnerTarget {
@@ -767,23 +770,27 @@ export function buildHookAdviceFromVerdict(
     // Legacy profiles may predate roles.manual_tester; never emit an unresolvable
     // `role: "manual_tester"` (mesh_delegate would reject it with `Unknown role`).
     const hasManualTester = Boolean(config.roles.manual_tester?.chain?.length);
+    // Manual QA needs a writable executor: never fall back to read-only `checker`/`research`.
     const effectiveRole = hasManualTester
       ? "manual_tester"
       : config.roles.coder_routine?.chain?.length
         ? "coder_routine"
-        : Object.entries(config.roles).find(([, role]) => role.chain.length > 0)?.[0];
+        : Object.entries(config.roles).find(
+            ([, role]) => !role.readOnly && role.chain.length > 0,
+          )?.[0];
     if (!effectiveRole) {
-      // Nothing routable to advertise (e.g. `roles: {}`): stay fail-open instead of
-      // instructing the host to call `mesh_delegate` with an unresolvable role.
+      // Nothing writable to advertise (e.g. `roles: {}` or read-only-only profiles): stay
+      // fail-open instead of instructing the host to call `mesh_delegate` with an
+      // unresolvable/read-only role.
       return { intent: "qa", directive: null, verdict };
     }
-    const primaryTarget =
-      effectiveRole === "manual_tester"
-        ? config.roles.manual_tester?.chain[0]
-        : (config.roles[effectiveRole]?.chain[0] ??
-          config.roles.coder_routine?.chain[0]);
+    const primaryTarget = config.roles[effectiveRole]?.chain[0];
     const primary = formatTarget(primaryTarget);
-    if (isOpenCodeHost && primaryTarget?.runner === "opencode") {
+    if (
+      isOpenCodeHost &&
+      primaryTarget?.runner === "opencode" &&
+      (hasManualTester || effectiveRole === "coder_routine")
+    ) {
       const subagent = hasManualTester
         ? resolveNativeSubagentName({ intent: "qa" })
         : resolveNativeSubagentName({ intent: "coding" });
@@ -1191,14 +1198,18 @@ export async function evaluateHookPayloadAsync(
   // even when shipped presets configure router.judge.timeoutMs = 25_000.
   const totalTimeoutMs = timeoutMs;
   // Reserve budget for fallback candidates: a non-last judge may only spend a slice of the
-  // total, otherwise a hanging primary would consume the whole host hook budget.
-  const perAttemptCapMs = Math.max(100, Math.floor(totalTimeoutMs * 0.55));
+  // total, otherwise a hanging primary would consume the whole host hook budget. With 3+
+  // candidates every non-last attempt is capped so no single one can starve the last fallback.
   const hookJudgeChain =
     judgeChain.length > 1
       ? judgeChain.map((target, idx) => {
           if (idx >= judgeChain.length - 1) return target;
+          const capMs =
+            judgeChain.length === 2
+              ? Math.max(100, Math.floor(totalTimeoutMs * 0.55))
+              : Math.max(100, Math.floor(totalTimeoutMs / judgeChain.length));
           const configured = target.timeoutMs ?? totalTimeoutMs;
-          return { ...target, timeoutMs: Math.min(configured, perAttemptCapMs) };
+          return { ...target, timeoutMs: Math.min(configured, capMs) };
         })
       : judgeChain;
 

@@ -13,14 +13,15 @@ import {
   isSameExecutorModel,
   parseHookJudgeOutput,
   readLastUserInputStepIndex,
+  selectHookJudgeChain,
   selectHookJudgeTarget,
 } from "../src/hooks.ts";
 import { loadChatTitles } from "../src/chat-titles.ts";
-import { loadProfiles } from "../src/config.ts";
+import { loadProfiles, resolveRouterConfig } from "../src/config.ts";
 import { installHooks } from "../src/installer.ts";
 import { applyPreset } from "../src/presets.ts";
 import { classifyTask } from "../src/router.ts";
-import type { RunRequest, RunResult, RunnerTarget } from "../src/types.ts";
+import type { ProfilesConfig, RunRequest, RunResult, RunnerTarget } from "../src/types.ts";
 
 function makeMockJudge(jsonPayload: Record<string, unknown>) {
   let calls = 0;
@@ -104,6 +105,39 @@ describe("LLM-judge hooks across 4 harnesses (antigravity, codex, claude, openco
     const skipped = parseHookJudgeOutput('{"delegate":false,"intent":"skip","score":1,"reason":"greeting"}');
     expect(skipped?.delegate).toBe(false);
     expect(skipped?.intent).toBe("skip");
+  });
+
+  it("deduplicates the hook judge chain after stripping flash reasoning variants", () => {
+    const { config } = loadProfiles(profilesFile);
+    const flashHigh: RunnerTarget = {
+      runner: "opencode",
+      model: "opencode-go/deepseek-v4.1-flash",
+      variant: "high",
+    };
+    const flashMax: RunnerTarget = {
+      runner: "opencode",
+      model: "opencode-go/deepseek-v4.1-flash",
+      variant: "max",
+    };
+    const other: RunnerTarget = { runner: "codex", model: "gpt-6.1-sol-mini" };
+    const dedupConfig = {
+      ...config,
+      router: {
+        ...resolveRouterConfig(config),
+        judge: flashHigh,
+        judgeFallback: [flashMax, other],
+      },
+    };
+
+    const chain = selectHookJudgeChain(dedupConfig);
+    // `flash#high` and `flash#max` collapse to the same stripped target, so the second entry
+    // must not consume a fallback slot.
+    expect(chain).toHaveLength(2);
+    expect(chain[0]).toEqual({
+      runner: "opencode",
+      model: "opencode-go/deepseek-v4.1-flash",
+    });
+    expect(chain[1]).toEqual(other);
   });
 
   it("emits exact per-harness JSON contracts, caches verdicts for router reuse, and honors guards", async () => {
@@ -1515,6 +1549,34 @@ describe("LLM-judge hooks across 4 harnesses (antigravity, codex, claude, openco
     expect(bareAdvice.directive).toBeNull();
     expect(bareAdvice.recommendedRole).toBeUndefined();
 
+    // Legacy profiles with only read-only roles must never route writable QA to
+    // `checker`/`research`; stay fail-open instead.
+    const readOnlyOnly: ProfilesConfig = {
+      ...config,
+      roles: {
+        research: {
+          description: "legacy research",
+          readOnly: true,
+          chain: [{ runner: "codex", model: "gpt-6.1-sol-mini" }],
+        },
+        checker: {
+          description: "legacy checker",
+          readOnly: true,
+          chain: [{ runner: "codex", model: "gpt-6.2-sol" }],
+        },
+      },
+    };
+    const readOnlyAdvice = buildHookAdviceFromVerdict(
+      qaVerdict,
+      readOnlyOnly,
+      {},
+      Date.now(),
+      "codex",
+    );
+    expect(readOnlyAdvice.intent).toBe("qa");
+    expect(readOnlyAdvice.directive).toBeNull();
+    expect(readOnlyAdvice.recommendedRole).toBeUndefined();
+
     // `general` fail-open on a legacy config must not advertise the missing manual tester.
     const generalVerdict = { ...qaVerdict, intent: "general" as const };
     const legacyGeneral = buildHookAdviceFromVerdict(
@@ -1776,6 +1838,76 @@ describe("LLM-judge hooks across 4 harnesses (antigravity, codex, claude, openco
     expect(attemptTimeouts[1]!).toBeLessThanOrEqual(12_000);
     const message = out.injectSteps?.[0]?.systemMessage?.systemMessage ?? "";
     expect(message).toContain("Fallback judge under the default hook budget");
+  });
+
+  it("reserves an even budget slice per candidate for 3-target hook judge chains", async () => {
+    const cleanEnv = { AGENT_MESH_SUBAGENT: undefined, AGENT_MESH_DISABLE_HOOKS: undefined };
+    const profiles = JSON.parse(readFileSync(profilesFile, "utf8")) as {
+      router?: Record<string, unknown>;
+    };
+    profiles.router = profiles.router ?? {};
+    profiles.router.judge = {
+      runner: "opencode",
+      model: "opencode-go/hook-primary",
+      timeoutMs: 45_000,
+    };
+    profiles.router.judgeFallback = [
+      { runner: "codex", model: "gpt-6.1-sol-mini", timeoutMs: 45_000 },
+      { runner: "antigravity", model: "gemini-4-hydrogen-low", timeoutMs: 45_000 },
+    ];
+    writeFileSync(profilesFile, `${JSON.stringify(profiles, null, 2)}\n`, "utf8");
+
+    const attemptTimeouts: number[] = [];
+    const runJudgeFn = async (req: RunRequest): Promise<RunResult> => {
+      attemptTimeouts.push(req.timeoutMs ?? Number.POSITIVE_INFINITY);
+      if (attemptTimeouts.length < 3) {
+        return {
+          ok: false,
+          runner: req.target.runner,
+          model: req.target.model,
+          output: "",
+          durationMs: 1,
+          exitCode: 124,
+          rateLimited: false,
+          errorKind: "timeout",
+          error: "timed out",
+        };
+      }
+      return makeMockJudge({
+        delegate: true,
+        intent: "research",
+        score: 2,
+        category: "general",
+        confidence: 0.9,
+        risky: 0.05,
+        reason: "Third judge under an even budget slice",
+      }).fn(req);
+    };
+
+    const out = (await evaluateHookPayloadAsync(
+      "antigravity",
+      {
+        invocationNum: 0,
+        lastUserInput: "Find where the quota policy is applied and summarize the call chain",
+      },
+      {
+        env: cleanEnv,
+        profilesPath: profilesFile,
+        quotaPath: quotaFile,
+        cachePath: cacheFile,
+        timeoutMs: 9_000,
+        runJudgeFn,
+      },
+    )) as { injectSteps?: Array<{ systemMessage?: { systemMessage?: string } }> };
+
+    expect(attemptTimeouts).toHaveLength(3);
+    // Each non-last candidate is capped to an even 1/3 slice: no single one can starve the last.
+    expect(attemptTimeouts[0]).toBe(3_000);
+    expect(attemptTimeouts[1]).toBe(3_000);
+    expect(attemptTimeouts[2]!).toBeGreaterThan(0);
+    expect(attemptTimeouts[2]!).toBeLessThanOrEqual(9_000);
+    const message = out.injectSteps?.[0]?.systemMessage?.systemMessage ?? "";
+    expect(message).toContain("Third judge under an even budget slice");
   });
 
   it("reserves fallback budget below the host hook timeout when presets configure a 25s judge", async () => {

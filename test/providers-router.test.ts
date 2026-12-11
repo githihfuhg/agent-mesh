@@ -26,7 +26,7 @@ import { buildAntigravityRunArgs, parseAgyJsonOutput, parseAgyModelsOutput } fro
 import { parseCodexJsonOutput } from "../src/runners/codex.ts";
 import { executeWithFallback } from "../src/runners/index.ts";
 import { classifyRunResult } from "../src/runners/shared.ts";
-import type { QuotaEntry, RoleConfig, RunnerTarget } from "../src/types.ts";
+import type { QuotaEntry, RoleConfig, RunRequest, RunResult, RunnerTarget } from "../src/types.ts";
 
 describe("providers, auth errors & complexity router", () => {
   let tempHome = "";
@@ -535,6 +535,140 @@ Available models:
     expect(calledModels).toEqual([primary.model!, fallback1.model!]);
     expect(routed.judge.effectiveScore).toBe(2);
     expect(routed.judge.judgeModel).toBe(fallback1.model);
+  });
+
+  it("classifyTask caps a 45s primary so 2- and 3-target judge chains leave fallback budget", async () => {
+    const { config } = loadProfiles(exampleProfilesPath());
+    const makeOk = (req: RunRequest): RunResult => ({
+      ok: true,
+      runner: req.target.runner,
+      model: req.target.model,
+      output: '{"score": 3, "category": "general", "confidence": 0.9, "risky": 0.2, "reason": "budget test"}',
+      durationMs: 5,
+      exitCode: 0,
+      rateLimited: false,
+      errorKind: "none",
+    });
+
+    // 2-target chain: the primary may only spend 60% of the shared 45s budget.
+    const primary2: RunnerTarget = {
+      runner: "opencode",
+      model: "opencode-go/primary-judge",
+      timeoutMs: 45_000,
+    };
+    const fallback2: RunnerTarget = {
+      runner: "codex",
+      model: "gpt-6.1-sol-mini",
+      timeoutMs: 45_000,
+    };
+    const twoConfig = {
+      ...config,
+      router: {
+        ...resolveRouterConfig(config),
+        judge: primary2,
+        judgeFallback: [fallback2],
+      },
+    };
+    const twoTimeouts: number[] = [];
+    await classifyTask({
+      task: "Add a helper function",
+      role: "coder_routine",
+      cwd: tempHome,
+      config: twoConfig,
+      totalTimeoutMs: 45_000,
+      runTargetFn: async (req) => {
+        twoTimeouts.push(req.timeoutMs ?? Number.POSITIVE_INFINITY);
+        return makeOk(req);
+      },
+    });
+    expect(twoTimeouts[0]).toBe(Math.floor(45_000 * 0.6));
+    expect(twoTimeouts).toHaveLength(1);
+
+    // 3-target chain: every non-last candidate is capped to an even slice of the budget.
+    const primary3: RunnerTarget = {
+      runner: "opencode",
+      model: "opencode-go/primary-judge",
+      timeoutMs: 45_000,
+    };
+    const fallback3a: RunnerTarget = {
+      runner: "codex",
+      model: "gpt-6.1-sol-mini",
+      timeoutMs: 45_000,
+    };
+    const fallback3b: RunnerTarget = {
+      runner: "antigravity",
+      model: "gemini-4-hydrogen-low",
+      timeoutMs: 45_000,
+    };
+    const threeConfig = {
+      ...config,
+      router: {
+        ...resolveRouterConfig(config),
+        judge: primary3,
+        judgeFallback: [fallback3a, fallback3b],
+      },
+    };
+    const threeTimeouts: number[] = [];
+    await classifyTask({
+      task: "Add a helper function",
+      role: "coder_routine",
+      cwd: tempHome,
+      config: threeConfig,
+      totalTimeoutMs: 45_000,
+      runTargetFn: async (req) => {
+        threeTimeouts.push(req.timeoutMs ?? Number.POSITIVE_INFINITY);
+        // Force the first two candidates to fail so the last one always runs.
+        if (threeTimeouts.length < 3) {
+          return {
+            ok: false,
+            runner: req.target.runner,
+            model: req.target.model,
+            output: "",
+            durationMs: 1,
+            exitCode: 1,
+            rateLimited: false,
+            errorKind: "timeout" as const,
+            error: "timed out",
+          };
+        }
+        return makeOk(req);
+      },
+    });
+    expect(threeTimeouts[0]).toBe(Math.floor(45_000 / 3));
+    expect(threeTimeouts[1]).toBe(Math.floor(45_000 / 3));
+    expect(threeTimeouts).toHaveLength(3);
+  });
+
+  it("returns a valid judge verdict even when quota persistence is unwritable", async () => {
+    // quotaPath lives under a regular file, so any quota write fails with ENOTDIR.
+    const blockerPath = join(tempHome, "quota-not-a-dir");
+    writeFileSync(blockerPath, "blocked");
+    const unwritableQuotaPath = join(blockerPath, "quota.json");
+
+    const target: RunnerTarget = { runner: "codex", model: "gpt-6.1-sol-mini" };
+    const res = await runJudgeWithFallback({
+      targets: [target],
+      prompt: "Classify task",
+      cwd: tempHome,
+      recordQuota: true,
+      quotaPath: unwritableQuotaPath,
+      parse: parseJudgeOutput,
+      runTargetFn: async (req) => ({
+        ok: true,
+        runner: req.target.runner,
+        model: req.target.model,
+        output: '{"score": 5, "category": "general", "confidence": 0.95, "risky": 0.9, "reason": "risky refactor"}',
+        durationMs: 10,
+        exitCode: 0,
+        rateLimited: false,
+        errorKind: "none" as const,
+      }),
+    });
+
+    expect(res.parsed).not.toBeNull();
+    expect(res.parsed?.score).toBe(5);
+    expect(res.parsed?.risky).toBe(0.9);
+    expect(res.attempts.map((a) => a.outcome)).toEqual(["ok"]);
   });
 
   it("classifyTask falls back to judgeFallback[0] when primary judge returns unparseable output", async () => {

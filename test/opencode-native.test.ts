@@ -187,6 +187,26 @@ describe("OpenCode native subagents, Google AI Ultra, and Desktop support", () =
     expect(existsSync(synced.instructionsPath)).toBe(true);
   });
 
+  it("skips mesh-tester sync entirely for legacy profiles without manual_tester", () => {
+    const fakeHome = join(tempDir, "legacy-home");
+    const preset = getPreset("opencode-ultra")!;
+    const { manual_tester: _omit, ...legacyRoles } = preset.config.roles;
+    const synced = syncOpenCodeNativeSetup(
+      { ...preset.config, roles: legacyRoles, activePreset: "legacy" },
+      {
+        homeDir: fakeHome,
+        discoveredModels: ["opencode-go/deepseek-v4.1-flash"],
+      },
+    );
+
+    expect(synced.agents.map((a) => a.name)).not.toContain("mesh-tester");
+    expect(
+      existsSync(join(fakeHome, ".config", "opencode", "agents", "mesh-tester.md")),
+    ).toBe(false);
+    const instructions = readFileSync(synced.instructionsPath, "utf8");
+    expect(instructions).not.toContain("mesh-tester");
+  });
+
   it("routes OpenCode hooks natively to OpenCode task subagents on opencode-ultra and to MCP only for external harnesses", async () => {
     const profilesFile = join(tempDir, "profiles.json");
     const quotaFile = join(tempDir, "quota.json");

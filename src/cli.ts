@@ -718,6 +718,10 @@ async function main() {
     }
     case "hook":
       await cmdHook(rest);
+      // Flush stdout, then exit immediately: a timed-out judge child subprocess must never
+      // keep the hook CLI alive past the host's 14s/15s deadline.
+      await new Promise<void>((resolve) => process.stdout.write("", () => resolve()));
+      process.exit(0);
       break;
     case "sync-superpowers": {
       const { flags } = parseArgs(rest);
