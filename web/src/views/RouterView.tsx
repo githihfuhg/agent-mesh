@@ -160,7 +160,7 @@ export function RouterView({
     }
   };
 
-  const effectiveRole: string | null = config.roles[testRole] ? testRole : roleNames[0] ?? null;
+  const effectiveRole: string | null = roleNames.includes(testRole) ? testRole : roleNames[0] ?? null;
 
   const handleSubmitTest = (e: React.FormEvent) => {
     e.preventDefault();
@@ -176,7 +176,7 @@ export function RouterView({
       setTestError('No roles configured.');
       return;
     }
-    const targetRole = config.roles[sample.role] ? sample.role : effectiveRole;
+    const targetRole = roleNames.includes(sample.role) ? sample.role : effectiveRole;
     setTestRole(targetRole);
     setTestPrompt(sample.prompt);
     void executeJudgeTest(sample.prompt, targetRole);
