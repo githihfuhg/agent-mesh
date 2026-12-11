@@ -9,7 +9,7 @@
     ],
     "PreToolUse": [
       {
-        "matcher": "call_mcp_tool|mcp_tool|.*mesh_(research|delegate|monitor|global_monitor|app_.*)",
+        "matcher": "call_mcp_tool|mcp_tool|.*mesh_(research|delegate|monitor|wait|global_monitor|app_.*)",
         "hooks": [
           {
             "type": "command",

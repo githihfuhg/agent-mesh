@@ -1,3 +1,8 @@
+import {
+  appendAttachmentsToPrompt,
+  collectExternalAttachmentDirs,
+  isCodexNativeImage,
+} from "../attachments.ts";
 import { resolveBinary } from "../providers.ts";
 import type { RunRequest, RunResult, RunUsage } from "../types.ts";
 import { classifyRunResult, runSubprocess } from "./shared.ts";
@@ -78,24 +83,10 @@ function codexEffortForVariant(variant: RunRequest["target"]["variant"]): string
   return variant === "max" ? "xhigh" : variant;
 }
 
-export async function runCodex(req: RunRequest): Promise<RunResult> {
-  const binary = resolveBinary("codex");
-  if (!binary) {
-    return {
-      ok: false,
-      runner: "codex",
-      ...(req.target.model ? { model: req.target.model } : {}),
-      ...(req.target.variant ? { variant: req.target.variant } : {}),
-      output: "",
-      durationMs: 0,
-      exitCode: 127,
-      rateLimited: false,
-      errorKind: "not_installed",
-      error: "codex CLI is not installed or not found in PATH.",
-    };
-  }
-
-  const timeoutMs = req.timeoutMs ?? req.target.timeoutMs ?? 240_000;
+export function buildCodexExecArgs(
+  binary: string,
+  req: Pick<RunRequest, "prompt" | "cwd" | "target" | "readOnly" | "mcpServers" | "attachments">,
+): string[] {
   const args = [binary, "exec", "--json", "-C", req.cwd];
 
   if (req.target.model) {
@@ -107,6 +98,19 @@ export async function runCodex(req: RunRequest): Promise<RunResult> {
   }
   if (req.readOnly) {
     args.push("-s", "read-only");
+  }
+
+  for (const att of req.attachments ?? []) {
+    if (isCodexNativeImage(att)) {
+      args.push("-i", att.path);
+    }
+  }
+  // Codex's `--add-dir` grants writable access in workspace-write mode, so only pass it
+  // in read-only mode (`-s read-only`) to never break worktree write isolation.
+  if (req.readOnly) {
+    for (const dir of collectExternalAttachmentDirs(req.attachments, req.cwd)) {
+      args.push("--add-dir", dir);
+    }
   }
 
   const bridgeServers = (req.mcpServers ?? []).filter(
@@ -130,7 +134,29 @@ export async function runCodex(req: RunRequest): Promise<RunResult> {
     }
   }
 
-  args.push(req.prompt);
+  args.push(appendAttachmentsToPrompt(req.prompt, req.attachments));
+  return args;
+}
+
+export async function runCodex(req: RunRequest): Promise<RunResult> {
+  const binary = resolveBinary("codex");
+  if (!binary) {
+    return {
+      ok: false,
+      runner: "codex",
+      ...(req.target.model ? { model: req.target.model } : {}),
+      ...(req.target.variant ? { variant: req.target.variant } : {}),
+      output: "",
+      durationMs: 0,
+      exitCode: 127,
+      rateLimited: false,
+      errorKind: "not_installed",
+      error: "codex CLI is not installed or not found in PATH.",
+    };
+  }
+
+  const timeoutMs = req.timeoutMs ?? req.target.timeoutMs ?? 900_000;
+  const args = buildCodexExecArgs(binary, req);
 
   try {
     const res = await runSubprocess(args, {

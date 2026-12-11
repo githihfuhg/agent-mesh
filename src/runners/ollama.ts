@@ -1,8 +1,46 @@
+import {
+  appendAttachmentsToPrompt,
+  DEFAULT_MAX_TOTAL_IMAGE_BYTES,
+  readImageBase64,
+} from "../attachments.ts";
 import { authFixCommandFor, isRateLimitError } from "../quota.ts";
 import type { RunRequest, RunResult } from "../types.ts";
 
+export function buildOllamaChatPayload(
+  req: Pick<RunRequest, "prompt" | "cwd" | "target" | "attachments">,
+): {
+  model: string;
+  messages: Array<{ role: "user"; content: string; images?: string[] }>;
+  stream: false;
+} {
+  let remainingImageBudget = DEFAULT_MAX_TOTAL_IMAGE_BYTES;
+  const images: string[] = [];
+  for (const att of req.attachments ?? []) {
+    if (att.kind !== "image" || remainingImageBudget <= 0) continue;
+    const b64 = readImageBase64(att, Math.min(10 * 1024 * 1024, remainingImageBudget));
+    if (b64) {
+      images.push(b64);
+      remainingImageBudget -= Math.ceil((b64.length * 3) / 4);
+    }
+  }
+  const content = appendAttachmentsToPrompt(req.prompt, req.attachments, {
+    inlineTextFiles: true,
+  });
+  return {
+    model: req.target.model ?? "",
+    messages: [
+      {
+        role: "user",
+        content,
+        ...(images.length > 0 ? { images } : {}),
+      },
+    ],
+    stream: false,
+  };
+}
+
 export async function runOllama(req: RunRequest): Promise<RunResult> {
-  const timeoutMs = req.timeoutMs ?? req.target.timeoutMs ?? 120_000;
+  const timeoutMs = req.timeoutMs ?? req.target.timeoutMs ?? 900_000;
   const model = req.target.model;
   if (!model) {
     return {
@@ -22,11 +60,7 @@ export async function runOllama(req: RunRequest): Promise<RunResult> {
     const resp = await fetch("http://127.0.0.1:11434/api/chat", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        model,
-        messages: [{ role: "user", content: req.prompt }],
-        stream: false,
-      }),
+      body: JSON.stringify(buildOllamaChatPayload(req)),
       signal: AbortSignal.timeout(timeoutMs),
     });
 

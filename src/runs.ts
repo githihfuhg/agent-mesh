@@ -14,6 +14,7 @@ import { basename, dirname, join } from "node:path";
 import { activeRunsPath, chatRunsDir, runLogsDir } from "./paths.ts";
 import type {
   ChatSummary,
+  ChatTitlesMap,
   ErrorKind,
   JudgeSummary,
   LiveRunRecord,
@@ -718,14 +719,32 @@ export function readScopedRunLog(
   return { allowed: true, log: readRunLog(id, opts) };
 }
 
-function formatChatLabel(chatId: string | null, cwd?: string): string {
+export function shortChatId(chatId: string): string {
+  return chatId.length > 12 ? chatId.slice(0, 8) : chatId;
+}
+
+export function formatChatLabel(
+  chatId: string | null,
+  cwd?: string,
+  title?: string,
+): string {
   if (!chatId) return "Unassigned / CLI";
-  const shortId = chatId.length > 12 ? chatId.slice(0, 8) : chatId;
   const dirName = cwd ? basename(cwd) : "";
+  const cleanTitle = title?.trim();
+  if (cleanTitle) {
+    if (dirName && cleanTitle.toLowerCase() !== dirName.toLowerCase()) {
+      return `${cleanTitle} · ${dirName}`;
+    }
+    return cleanTitle;
+  }
+  const shortId = shortChatId(chatId);
   return dirName ? `${dirName} · ${shortId}` : shortId;
 }
 
-export function summarizeChats(runs: LiveRunRecord[]): ChatSummary[] {
+export function summarizeChats(
+  runs: LiveRunRecord[],
+  titles?: ChatTitlesMap,
+): ChatSummary[] {
   const groups = new Map<string | null, LiveRunRecord[]>();
   for (const run of runs) {
     const key = normalizeChatId(run.chatId) ?? null;
@@ -760,15 +779,31 @@ export function summarizeChats(runs: LiveRunRecord[]): ChatSummary[] {
       }
     }
 
+    const titleEntry = chatId ? titles?.[chatId] : undefined;
     summaries.push({
       chatId,
-      label: formatChatLabel(chatId, latestStartedRun.cwd),
+      label: formatChatLabel(chatId, latestStartedRun.cwd, titleEntry?.title),
+      ...(titleEntry ? { title: titleEntry.title, titleSource: titleEntry.source } : {}),
       ...(latestStartedRun.cwd ? { cwd: latestStartedRun.cwd } : {}),
       runningCount,
       totalCount: groupRuns.length,
       lastActivityAt,
       ...(latestStartedRun.task ? { latestTask: latestStartedRun.task } : {}),
     });
+  }
+
+  // Disambiguate distinct chats that ended up with identical labels.
+  const labelCounts = new Map<string, number>();
+  for (const summary of summaries) {
+    if (!summary.chatId) continue;
+    const key = summary.label.toLowerCase();
+    labelCounts.set(key, (labelCounts.get(key) ?? 0) + 1);
+  }
+  for (const summary of summaries) {
+    if (!summary.chatId) continue;
+    if ((labelCounts.get(summary.label.toLowerCase()) ?? 0) > 1) {
+      summary.label = `${summary.label} · ${shortChatId(summary.chatId)}`;
+    }
   }
 
   return summaries.sort((a, b) => {

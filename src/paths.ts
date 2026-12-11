@@ -26,6 +26,10 @@ export function chatRunsDir(): string {
   return join(meshHome(), "state", "chats");
 }
 
+export function chatTitlesPath(): string {
+  return join(meshHome(), "state", "chat-titles.json");
+}
+
 export function ledgerPath(): string {
   return join(meshHome(), "logs", "ledger.jsonl");
 }

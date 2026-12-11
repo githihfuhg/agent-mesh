@@ -30,6 +30,7 @@ export interface CachedJudgeEntry {
   ts: number;
   delegate?: boolean;
   intent?: string;
+  title?: string;
   parsed: ParsedJudge;
 }
 

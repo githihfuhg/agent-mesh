@@ -1,4 +1,5 @@
 export type MonitorScope = "chat" | "global";
+export type SurfaceMode = "fill" | "inline";
 
 export const UNASSIGNED_CHAT_FILTER = "__unassigned__";
 export const BIND_CHAT_MESSAGE = "Open Agent Mesh monitor for this chat (call mesh_monitor).";
@@ -62,6 +63,8 @@ export interface PresetOption {
 export interface ChatSummary {
   chatId: string | null;
   label: string;
+  title?: string;
+  titleSource?: "manual" | "host" | "judge" | "prompt";
   cwd?: string;
   runningCount: number;
   totalCount: number;
@@ -72,6 +75,8 @@ export interface ChatSummary {
 export interface SnapshotPayload {
   scope?: MonitorScope;
   chatId?: string | null;
+  chatTitle?: string;
+  chatLabel?: string;
   needsChatId?: boolean;
   runs: LiveRunRecord[];
   chats?: ChatSummary[];
@@ -109,6 +114,7 @@ export interface MonitorUiState {
   loadingLog: boolean;
   loadingFilter: boolean;
   switchingPreset: boolean;
+  renamingChat: boolean;
   bindingChat: boolean;
   pendingToolInput: PendingToolInput | null;
   canUpdateContext: boolean;
@@ -144,6 +150,7 @@ export function createInitialUiState(
     loadingLog: false,
     loadingFilter: false,
     switchingPreset: false,
+    renamingChat: false,
     bindingChat: false,
     pendingToolInput: null,
     canUpdateContext: false,
@@ -169,6 +176,13 @@ export function detectInitialScope(
   const canUpdateContext = Boolean(caps?.updateModelContext);
   const canSendMessage = Boolean(caps?.message);
   return !canUpdateContext && !canSendMessage ? "global" : "chat";
+}
+
+export function detectSurfaceMode(
+  hostContext?: { containerDimensions?: { maxHeight?: number } } | null,
+): SurfaceMode {
+  const dims = hostContext?.containerDimensions;
+  return dims && "maxHeight" in dims && dims.maxHeight !== undefined ? "inline" : "fill";
 }
 
 export function buildSnapshotArgs(
@@ -209,6 +223,25 @@ export function buildPresetArgs(
   return chatId ? { preset, scope: "chat", chatId } : { preset, scope: "chat" };
 }
 
+export function buildRenameChatArgs(
+  chatId: string,
+  title: string,
+  state: Pick<MonitorUiState, "scope" | "selectedChatFilter">,
+): {
+  chatId: string;
+  title: string;
+  scope: MonitorScope;
+  selectedChatId?: string;
+} {
+  const selected = normalizeChatId(state.selectedChatFilter);
+  return {
+    chatId,
+    title,
+    scope: state.scope,
+    ...(state.scope === "global" && selected ? { selectedChatId: selected } : {}),
+  };
+}
+
 export function formatChatBadge(chatId?: string | null, chats?: ChatSummary[]): string {
   const id = normalizeChatId(chatId);
   if (!id || id === UNASSIGNED_CHAT_FILTER) return "Unassigned / CLI";
@@ -217,6 +250,16 @@ export function formatChatBadge(chatId?: string | null, chats?: ChatSummary[]): 
     if (match?.label) return match.label;
   }
   return id.length > 12 ? id.slice(0, 8) : id;
+}
+
+export function formatChatTooltip(chatId?: string | null, chats?: ChatSummary[]): string {
+  const id = normalizeChatId(chatId);
+  if (!id || id === UNASSIGNED_CHAT_FILTER) return "Unassigned / CLI";
+  const match = chats?.find((c) => c.chatId === id);
+  if (match?.label && match.label !== id) {
+    return `${match.label} (${id})`;
+  }
+  return id;
 }
 
 export function formatChatOptionLabel(chat: ChatSummary): string {

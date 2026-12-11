@@ -1,5 +1,12 @@
+import { dirname, join } from "node:path";
+import {
+  fetchAntigravityConversationTitle,
+  normalizeChatTitle,
+  recordChatTitle,
+} from "./chat-titles.ts";
 import { loadProfiles, resolveRouterConfig } from "./config.ts";
 import { resolveNativeSubagentName } from "./opencode-sync.ts";
+import { chatTitlesPath } from "./paths.ts";
 import { isCoolingDown, loadQuotaState } from "./quota.ts";
 import {
   lookupCachedJudge,
@@ -27,6 +34,7 @@ export interface HookJudgeVerdict {
   confidence: number | null;
   risky: number | null;
   reason: string;
+  title?: string;
   source: "judge" | "cache" | "fallback";
 }
 
@@ -35,6 +43,7 @@ export interface HookRoutingAdvice {
   directive: string | null;
   recommendedTool?: "mesh_research" | "mesh_delegate";
   recommendedRole?: string;
+  preferNativeSubagent?: boolean;
   verdict?: HookJudgeVerdict;
 }
 
@@ -101,13 +110,88 @@ export function extractChatIdFromPayload(
   return undefined;
 }
 
-const SCOPED_MESH_TOOLS = new Set(["mesh_research", "mesh_delegate", "mesh_monitor"]);
+const GENERIC_MODEL_PLACEHOLDERS = new Set(["auto", "default", "inherit", "none"]);
+
+export function extractModelFromPayload(
+  _harness: HookHarness,
+  payload: Record<string, unknown>,
+): string | undefined {
+  const candidates = [
+    payload.modelName,
+    payload.model,
+    payload.model_name,
+    payload.modelId,
+    payload.model_id,
+  ];
+  for (const val of candidates) {
+    if (typeof val === "string") {
+      const trimmed = val.trim();
+      if (trimmed.length > 0 && !GENERIC_MODEL_PLACEHOLDERS.has(trimmed.toLowerCase())) {
+        return trimmed;
+      }
+    }
+  }
+  return undefined;
+}
+
+export function isSameExecutorModel(
+  harness: HookHarness | undefined,
+  callerModel: string | undefined,
+  target: RunnerTarget | undefined,
+): boolean {
+  if (!harness || !callerModel || !target || !target.model) return false;
+  if (target.runner !== harness) return false;
+
+  const normCaller = callerModel.trim().toLowerCase();
+  const normTargetModel = target.model.trim().toLowerCase();
+  const normVariant = target.variant?.trim().toLowerCase();
+  if (!normCaller || !normTargetModel) return false;
+
+  const targetCandidates = new Set<string>();
+  const targetHasPinnedVariant = Boolean(normVariant && !normTargetModel.includes("#"));
+  if (targetHasPinnedVariant) {
+    // When target pins a variant (e.g. model + variant: "high"), require the varianted form
+    // so we never falsely match a different reasoning tier or un-varianted model.
+    targetCandidates.add(`${normTargetModel}#${normVariant}`);
+    targetCandidates.add(`${normTargetModel}-${normVariant}`);
+  } else {
+    targetCandidates.add(normTargetModel);
+  }
+
+  if (targetCandidates.has(normCaller)) return true;
+
+  // For non-OpenCode harnesses (which don't distinguish multiple sub-providers in one model ID),
+  // allow matching when only one side carries a provider prefix (never match providerA/x === providerB/x).
+  if (harness !== "opencode") {
+    const callerHasSlash = normCaller.includes("/");
+    const targetHasSlash = normTargetModel.includes("/");
+    if (callerHasSlash !== targetHasSlash) {
+      const bareCaller = callerHasSlash
+        ? normCaller.slice(normCaller.lastIndexOf("/") + 1)
+        : normCaller;
+      const bareTarget = targetHasSlash
+        ? normTargetModel.slice(normTargetModel.lastIndexOf("/") + 1)
+        : normTargetModel;
+      if (targetHasPinnedVariant) {
+        return (
+          bareCaller === `${bareTarget}#${normVariant}` ||
+          bareCaller === `${bareTarget}-${normVariant}`
+        );
+      }
+      return bareCaller === bareTarget;
+    }
+  }
+
+  return false;
+}
+
+const SCOPED_MESH_TOOLS = new Set(["mesh_research", "mesh_delegate", "mesh_monitor", "mesh_wait"]);
 const BARE_MESH_TOOL_RE =
-  /^(mesh_(?:research|delegate|monitor|global_monitor|app_[a-zA-Z0-9_-]+))$/;
+  /^(mesh_(?:research|delegate|monitor|wait|global_monitor|app_[a-zA-Z0-9_-]+))$/;
 const PREFIXED_MCP_TOOL_RE =
-  /^mcp__(.+)__(mesh_(?:research|delegate|monitor|global_monitor|app_[a-zA-Z0-9_-]+))$/;
+  /^mcp__(.+)__(mesh_(?:research|delegate|monitor|wait|global_monitor|app_[a-zA-Z0-9_-]+))$/;
 const PREFIXED_SERVER_TOOL_RE =
-  /^(.+?)(?:__|:|_)(mesh_(?:research|delegate|monitor|global_monitor|app_[a-zA-Z0-9_-]+))$/;
+  /^(.+?)(?:__|:|_)(mesh_(?:research|delegate|monitor|wait|global_monitor|app_[a-zA-Z0-9_-]+))$/;
 const AGENT_MESH_SERVER_RE = /(?:^|[_:/.-])agent[-_]mesh(?:$|[_:/.-])/i;
 const BLOCKED_PRE_TOOL_REASON =
   "Direct model access to agent-mesh global/app tools is blocked to enforce per-chat isolation.";
@@ -327,7 +411,7 @@ export function buildHookJudgePrompt(prompt: string, config: ProfilesConfig): st
     rubric,
     "",
     "Reply with a SINGLE JSON object and nothing else:",
-    '{"delegate": true|false, "intent": "skip"|"research"|"coding"|"ui"|"review", "score": 1..5, "category": "general"|"ui", "confidence": 0..1, "risky": 0..1, "reason": "short phrase"}',
+    '{"delegate": true|false, "intent": "skip"|"research"|"coding"|"ui"|"review", "score": 1..5, "category": "general"|"ui", "confidence": 0..1, "risky": 0..1, "title": "3-6 word chat title in same language", "reason": "short phrase"}',
     "",
     `<user_message>\n${safeMessage}${truncated ? "\n[truncated]" : ""}\n</user_message>`,
   ].join("\n");
@@ -383,6 +467,9 @@ export function parseHookJudgeOutput(text: string): HookJudgeVerdict | null {
   const category: TaskCategory =
     rawCategory === "ui" || intent === "ui" ? "ui" : "general";
 
+  const title =
+    typeof rec.title === "string" ? normalizeChatTitle(rec.title) : undefined;
+
   return {
     delegate: delegate && intent !== "skip",
     intent: delegate ? intent : "skip",
@@ -391,6 +478,7 @@ export function parseHookJudgeOutput(text: string): HookJudgeVerdict | null {
     confidence: clampUnit(rec.confidence),
     risky: clampUnit(rec.risky),
     reason: typeof rec.reason === "string" ? rec.reason.trim().slice(0, 180) : "",
+    ...(title ? { title } : {}),
     source: "judge",
   };
 }
@@ -410,12 +498,20 @@ export function selectHookJudgeTarget(config: ProfilesConfig): RunnerTarget {
   return judge;
 }
 
+function nativeSubagentHintForHarness(harness?: HookHarness): string {
+  if (harness === "antigravity") return "Antigravity's native subagent (`invoke_subagent`)";
+  if (harness === "claude") return "Claude's native subagent (`Agent`/`Task`)";
+  if (harness === "opencode") return "OpenCode's native `task` subagent";
+  return "a native subagent";
+}
+
 export function buildHookAdviceFromVerdict(
   verdict: HookJudgeVerdict,
   config: ProfilesConfig,
   quotaState: Record<string, QuotaEntry>,
   now: number = Date.now(),
   harness?: HookHarness,
+  callerModel?: string,
 ): HookRoutingAdvice {
   if (!verdict.delegate || verdict.intent === "skip") {
     return { intent: "skip", directive: null, verdict };
@@ -431,6 +527,7 @@ export function buildHookAdviceFromVerdict(
   const reasonNote = verdict.reason ? ` Reason: ${verdict.reason}.` : "";
   const scoreTag = `score=${verdict.score}/5`;
   const isOpenCodeHost = harness === "opencode";
+  const nativeHint = nativeSubagentHintForHarness(harness);
 
   if (verdict.intent === "research") {
     const primaryTarget = config.roles.research?.chain[0];
@@ -440,8 +537,18 @@ export function buildHookAdviceFromVerdict(
       return {
         intent: "research",
         recommendedRole: subagent,
+        preferNativeSubagent: true,
         verdict,
         directive: `[agent-mesh judge | ${presetTag} | ${scoreTag}] Research/context task detected.${reasonNote} Use OpenCode's native \`task\` tool with \`subagent_type: "${subagent}"\` (pinned to ${primary}) instead of reading many files in main context or spawning external MCP subprocesses.${statusNote}`,
+      };
+    }
+    if (isSameExecutorModel(harness, callerModel, primaryTarget)) {
+      return {
+        intent: "research",
+        recommendedRole: "research",
+        preferNativeSubagent: true,
+        verdict,
+        directive: `[agent-mesh judge | ${presetTag} | ${scoreTag}] Research/context task detected.${reasonNote} Target ${primary} matches your current executor model (${callerModel}). Prefer ${nativeHint} for isolated exploration instead of a redundant MCP subprocess.${statusNote}`,
       };
     }
     return {
@@ -449,7 +556,7 @@ export function buildHookAdviceFromVerdict(
       recommendedTool: "mesh_research",
       recommendedRole: "research",
       verdict,
-      directive: `[agent-mesh judge | ${presetTag} | ${scoreTag}] Research/context task detected.${reasonNote} Delegate repo/log/dialog exploration to \`mesh_research\` (primary: ${primary}) instead of reading many files in the main context.${statusNote}`,
+      directive: `[agent-mesh judge | ${presetTag} | ${scoreTag}] Research/context task detected.${reasonNote} Delegate repo/log/dialog exploration to \`mesh_research\` (primary: ${primary}; pass \`attachments: [...]\` for any screenshots/files) instead of reading many files in the main context.${statusNote}`,
     };
   }
 
@@ -461,8 +568,18 @@ export function buildHookAdviceFromVerdict(
       return {
         intent: "review",
         recommendedRole: subagent,
+        preferNativeSubagent: true,
         verdict,
         directive: `[agent-mesh judge | ${presetTag} | ${scoreTag}] Review/audit task detected.${reasonNote} Use OpenCode's native \`task\` tool with \`subagent_type: "${subagent}"\` (read-only, pinned to ${primary}) for independent review.${statusNote}`,
+      };
+    }
+    if (isSameExecutorModel(harness, callerModel, primaryTarget)) {
+      return {
+        intent: "review",
+        recommendedRole: "checker",
+        preferNativeSubagent: true,
+        verdict,
+        directive: `[agent-mesh judge | ${presetTag} | ${scoreTag}] Review/audit task detected.${reasonNote} Target ${primary} matches your current executor model (${callerModel}). Prefer ${nativeHint} in read-only mode for independent review instead of a redundant MCP subprocess.${statusNote}`,
       };
     }
     return {
@@ -470,7 +587,7 @@ export function buildHookAdviceFromVerdict(
       recommendedTool: "mesh_delegate",
       recommendedRole: "checker",
       verdict,
-      directive: `[agent-mesh judge | ${presetTag} | ${scoreTag}] Review/audit task detected.${reasonNote} Delegate independent review via \`mesh_delegate\` with \`role: "checker"\` (read-only, neverDowngrade, primary: ${primary}).${statusNote}`,
+      directive: `[agent-mesh judge | ${presetTag} | ${scoreTag}] Review/audit task detected.${reasonNote} Delegate independent review via \`mesh_delegate\` with \`role: "checker"\` (read-only, neverDowngrade, primary: ${primary}; pass \`attachments: [...]\` for any visual references).${statusNote}`,
     };
   }
 
@@ -484,22 +601,59 @@ export function buildHookAdviceFromVerdict(
       return {
         intent: "ui",
         recommendedRole: subagent,
+        preferNativeSubagent: true,
         verdict,
         directive: `[agent-mesh judge | ${presetTag} | ${scoreTag}] UI/design task detected.${reasonNote} Use OpenCode's native \`task\` tool with \`subagent_type: "${subagent}"\` (pinned to ${uiTarget}) for native child-session execution in CLI & Desktop.${statusNote}`,
       };
     }
+    if (isSameExecutorModel(harness, callerModel, uiTargetObj)) {
+      return {
+        intent: "ui",
+        recommendedRole: "ui_design",
+        preferNativeSubagent: true,
+        verdict,
+        directive: `[agent-mesh judge | ${presetTag} | ${scoreTag}] UI/design task detected.${reasonNote} Target ${uiTarget} matches your current executor model (${callerModel}). Prefer ${nativeHint} instead of spawning a redundant MCP subprocess; use \`mesh_delegate\` only when you need isolated git \`worktree: true\` or a different model/provider.${statusNote}`,
+      };
+    }
+    const selfCheckNote =
+      !callerModel && uiTargetObj?.runner === harness
+        ? ` (If your active model is already ${uiTarget}, prefer ${nativeHint} instead.)`
+        : "";
     return {
       intent: "ui",
       recommendedTool: "mesh_delegate",
       recommendedRole: "ui_design",
       verdict,
-      directive: `[agent-mesh judge | ${presetTag} | ${scoreTag}] UI/design task detected.${reasonNote} Delegate visual work via \`mesh_delegate\` with \`role: "ui_design"\` (primary: ${uiTarget}) or \`autoRoute: true\`; use \`worktree: true\` for isolated edits.${statusNote}`,
+      directive: `[agent-mesh judge | ${presetTag} | ${scoreTag}] UI/design task detected.${reasonNote} Delegate visual/UI work via \`mesh_delegate\` with \`role: "ui_design"\` (primary: ${uiTarget}) or \`autoRoute: true\` — pass any user screenshots/mockups/files via \`attachments: [...]\` and \`worktree: true\` for isolated edits.${selfCheckNote}${statusNote}`,
     };
   }
 
-  const tier = router.scoreMap[String(verdict.score) as ScoreLevel];
+  // Compute effective score using the same guardrails as applyRouterPolicy
+  // (risk escalation, coding floor, low-confidence hold) so same-model comparison
+  // matches the actual execution route.
+  let effectiveCodingScore = verdict.score;
+  if (
+    verdict.risky !== null &&
+    verdict.risky >= router.riskEscalationThreshold &&
+    effectiveCodingScore < 5
+  ) {
+    effectiveCodingScore = 5;
+  }
+  if (effectiveCodingScore < router.minCodingScore) {
+    effectiveCodingScore = router.minCodingScore;
+  }
+  if (
+    verdict.confidence !== null &&
+    verdict.confidence < router.minDowngradeConfidence &&
+    effectiveCodingScore < 3
+  ) {
+    effectiveCodingScore = 3;
+  }
+
+  const tier = router.scoreMap[String(effectiveCodingScore) as ScoreLevel];
   const tierTargetObj = tier?.target ?? config.roles.coder_routine?.chain[0];
   const tierTarget = formatTarget(tierTargetObj);
+  const effectiveScoreTag = `score=${effectiveCodingScore}/5`;
   const researchPrimary = formatTarget(config.roles.research?.chain[0]);
 
   if (verdict.intent === "general") {
@@ -507,6 +661,7 @@ export function buildHookAdviceFromVerdict(
       return {
         intent: "general",
         recommendedRole: "mesh-coder",
+        preferNativeSubagent: true,
         verdict,
         directive: `[agent-mesh judge | ${presetTag}] Active OpenCode routing: prefer OpenCode's native \`task\` subagents (\`mesh-research\`, \`mesh-coder-s2..s5\`, \`mesh-ui\`, \`mesh-checker\`) for OpenCode-hosted models; use MCP \`mesh_delegate\` only for external harnesses or isolated worktrees.${statusNote}`,
       };
@@ -516,26 +671,41 @@ export function buildHookAdviceFromVerdict(
       recommendedTool: "mesh_delegate",
       recommendedRole: router.enabled ? "auto" : "coder_routine",
       verdict,
-      directive: `[agent-mesh judge | ${presetTag}] Active global routing: offload exploration to \`mesh_research\` (${researchPrimary}), scoped implementation to \`mesh_delegate\` (${router.enabled ? "autoRoute: true" : 'role: "coder_routine"'}), and reviews to \`role: "checker"\`.${statusNote}`,
+      directive: `[agent-mesh judge | ${presetTag}] Active global routing: offload exploration to \`mesh_research\` (${researchPrimary}), implementation to \`mesh_delegate\` (${router.enabled ? "autoRoute: true" : 'role: "coder_routine"'}; pass \`attachments: [...]\` for images/files; prefer ${nativeHint} if the target matches your own active model), and reviews to \`role: "checker"\`.${statusNote}`,
     };
   }
 
   if (isOpenCodeHost && tierTargetObj?.runner === "opencode") {
-    const subagent = resolveNativeSubagentName({ intent: "coding", score: verdict.score });
+    const subagent = resolveNativeSubagentName({ intent: "coding", score: effectiveCodingScore });
     return {
       intent: "coding",
       recommendedRole: subagent,
+      preferNativeSubagent: true,
       verdict,
-      directive: `[agent-mesh judge | ${presetTag} | ${scoreTag} -> ${tierTarget}] Engineering task detected.${reasonNote} Use OpenCode's native \`task\` tool with \`subagent_type: "${subagent}"\` (pinned to ${tierTarget}) and \`mesh-research\` for exploration — native OpenCode child sessions in CLI & Desktop.${statusNote}`,
+      directive: `[agent-mesh judge | ${presetTag} | ${effectiveScoreTag} -> ${tierTarget}] Engineering task detected.${reasonNote} Use OpenCode's native \`task\` tool with \`subagent_type: "${subagent}"\` (pinned to ${tierTarget}) and \`mesh-research\` for exploration — native OpenCode child sessions in CLI & Desktop.${statusNote}`,
     };
   }
 
+  if (isSameExecutorModel(harness, callerModel, tierTargetObj)) {
+    return {
+      intent: "coding",
+      recommendedRole: router.enabled ? "auto" : "coder_routine",
+      preferNativeSubagent: true,
+      verdict,
+      directive: `[agent-mesh judge | ${presetTag} | ${effectiveScoreTag} -> ${tierTarget}] Engineering task detected.${reasonNote} Target ${tierTarget} matches your current executor model (${callerModel}). Offload broad exploration to \`mesh_research\` (${researchPrimary}), and prefer ${nativeHint} for implementation instead of a redundant MCP subprocess (use \`mesh_delegate\` when delegating to a different model/provider or \`role: "checker"\`).${statusNote}`,
+    };
+  }
+
+  const selfCheckNote =
+    !callerModel && tierTargetObj?.runner === harness
+      ? ` (If your active model is already ${tierTarget}, prefer ${nativeHint} instead.)`
+      : "";
   return {
     intent: "coding",
     recommendedTool: "mesh_delegate",
     recommendedRole: router.enabled ? "auto" : "coder_routine",
     verdict,
-    directive: `[agent-mesh judge | ${presetTag} | ${scoreTag} -> ${tierTarget}] Engineering task detected.${reasonNote} Offload codebase exploration to \`mesh_research\` (${researchPrimary}) and scoped edits to \`mesh_delegate\` (${router.enabled ? "autoRoute: true" : 'role: "coder_routine"'}; pass \`worktree: true\` for parallel isolation).${statusNote}`,
+    directive: `[agent-mesh judge | ${presetTag} | ${effectiveScoreTag} -> ${tierTarget}] Engineering task detected.${reasonNote} Offload codebase exploration to \`mesh_research\` (${researchPrimary}) and delegate implementation to \`mesh_delegate\` (${router.enabled ? "autoRoute: true" : 'role: "coder_routine"'}; pass \`attachments: [...]\` for screenshots/files and \`worktree: true\` for parallel isolation) — including for \`subagent-driven-development\` tasks instead of ${nativeHint} because ${tierTarget} differs from your executor model.${selfCheckNote}${statusNote}`,
   };
 }
 
@@ -548,7 +718,9 @@ function formatHarnessHookOutput(
 
   const directive = chatId
     ? harness === "antigravity"
-      ? `${advice.directive} Pass \`chatId: "${chatId}"\` on mesh_* tool calls, and call \`mesh_monitor\` in parallel with your first \`mesh_research\`/\`mesh_delegate\` in this chat so the Agent Mesh side pane binds automatically.`
+      ? advice.preferNativeSubagent
+        ? `${advice.directive} If you call any mesh_* tools in this chat, pass \`chatId: "${chatId}"\` and call \`mesh_monitor\` in parallel.`
+        : `${advice.directive} Pass \`chatId: "${chatId}"\` on mesh_* tool calls, and call \`mesh_monitor\` in parallel with your first \`mesh_research\`/\`mesh_delegate\` in this chat so the Agent Mesh side pane binds automatically.`
       : `${advice.directive} Pass \`chatId: "${chatId}"\` on mesh_* tool calls.`
     : advice.directive;
 
@@ -590,6 +762,8 @@ export async function evaluateHookPayloadAsync(
     profilesPath?: string;
     quotaPath?: string;
     cachePath?: string;
+    titlesPath?: string;
+    fetchHostTitleFn?: (chatId: string) => Promise<string | null>;
     now?: number;
     timeoutMs?: number;
     runJudgeFn?: RunTargetFn;
@@ -616,16 +790,52 @@ export async function evaluateHookPayloadAsync(
   }
 
   const prompt = extractPromptFromPayload(harness, payload);
-  if (!prompt || isDeterministicSkip(prompt)) {
-    return {};
+  const chatId = extractChatIdFromPayload(harness, payload);
+  const callerModel = extractModelFromPayload(harness, payload);
+  const effectiveTitlesPath =
+    opts?.titlesPath ??
+    (opts?.cachePath ? join(dirname(opts.cachePath), "chat-titles.json") : chatTitlesPath());
+
+  // Record an immediate prompt-derived fallback title if this chat has no title yet.
+  if (chatId && prompt) {
+    recordChatTitle(chatId, prompt, "prompt", {
+      harness,
+      titlesPath: effectiveTitlesPath,
+    });
   }
 
-  const chatId = extractChatIdFromPayload(harness, payload);
+  // Opportunistically fetch the native Antigravity sidebar title in parallel when available.
+  const hostTitlePromise: Promise<string | null> | null =
+    chatId &&
+    harness === "antigravity" &&
+    (opts?.fetchHostTitleFn || (env.ANTIGRAVITY_LS_ADDRESS && env.ANTIGRAVITY_CSRF_TOKEN))
+      ? (opts?.fetchHostTitleFn
+          ? opts.fetchHostTitleFn(chatId)
+          : fetchAntigravityConversationTitle(chatId, { env, timeoutMs: 800 })
+        ).catch(() => null)
+      : null;
+
+  const persistHostTitle = async () => {
+    if (!hostTitlePromise || !chatId) return;
+    const hostTitle = await hostTitlePromise;
+    if (hostTitle) {
+      recordChatTitle(chatId, hostTitle, "host", {
+        harness,
+        titlesPath: effectiveTitlesPath,
+      });
+    }
+  };
+
+  if (!prompt || isDeterministicSkip(prompt)) {
+    await persistHostTitle();
+    return {};
+  }
 
   let config: ProfilesConfig;
   try {
     config = loadProfiles(opts?.profilesPath).config;
   } catch {
+    await persistHostTitle();
     return {};
   }
 
@@ -638,6 +848,13 @@ export async function evaluateHookPayloadAsync(
     now,
   });
   if (cached && cached.intent) {
+    if (chatId && cached.title) {
+      recordChatTitle(chatId, cached.title, "judge", {
+        harness,
+        titlesPath: effectiveTitlesPath,
+      });
+    }
+    await persistHostTitle();
     const cachedVerdict: HookJudgeVerdict = {
       delegate: cached.delegate ?? cached.intent !== "skip",
       intent: VALID_INTENTS.has(cached.intent as HookIntent)
@@ -648,9 +865,10 @@ export async function evaluateHookPayloadAsync(
       confidence: cached.parsed.confidence,
       risky: cached.parsed.risky,
       reason: cached.parsed.reason,
+      ...(cached.title ? { title: cached.title } : {}),
       source: "cache",
     };
-    const advice = buildHookAdviceFromVerdict(cachedVerdict, config, quota, now, harness);
+    const advice = buildHookAdviceFromVerdict(cachedVerdict, config, quota, now, harness, callerModel);
     return formatHarnessHookOutput(harness, advice, chatId);
   }
 
@@ -678,6 +896,13 @@ export async function evaluateHookPayloadAsync(
   }
 
   if (verdict) {
+    if (chatId && verdict.title) {
+      recordChatTitle(chatId, verdict.title, "judge", {
+        harness,
+        titlesPath: effectiveTitlesPath,
+      });
+    }
+    await persistHostTitle();
     const parsedForCache: ParsedJudge = {
       score: verdict.score,
       category: verdict.category,
@@ -690,13 +915,16 @@ export async function evaluateHookPayloadAsync(
       {
         delegate: verdict.delegate,
         intent: verdict.intent,
+        ...(verdict.title ? { title: verdict.title } : {}),
         parsed: parsedForCache,
       },
       { ...(opts?.cachePath ? { cachePath: opts.cachePath } : {}), now },
     );
-    const advice = buildHookAdviceFromVerdict(verdict, config, quota, now, harness);
+    const advice = buildHookAdviceFromVerdict(verdict, config, quota, now, harness, callerModel);
     return formatHarnessHookOutput(harness, advice, chatId);
   }
+
+  await persistHostTitle();
 
   // 3. Fail-open fallback: if the judge timed out or errored on a substantive
   // message, emit a neutral global routing reminder instead of silently skipping.
@@ -711,7 +939,7 @@ export async function evaluateHookPayloadAsync(
       reason: "judge unavailable; using general routing reminder",
       source: "fallback",
     };
-    const advice = buildHookAdviceFromVerdict(fallbackVerdict, config, quota, now, harness);
+    const advice = buildHookAdviceFromVerdict(fallbackVerdict, config, quota, now, harness, callerModel);
     return formatHarnessHookOutput(harness, advice, chatId);
   }
 

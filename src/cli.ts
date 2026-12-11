@@ -1,4 +1,11 @@
 #!/usr/bin/env bun
+import { resolveAttachments } from "./attachments.ts";
+import {
+  clearManualChatTitle,
+  loadChatTitles,
+  setManualChatTitle,
+  syncHostChatTitles,
+} from "./chat-titles.ts";
 import {
   loadProfiles,
   resolveInheritanceConfig,
@@ -20,6 +27,7 @@ import { discoverProviders } from "./providers.ts";
 import { isCoolingDown, loadQuotaState } from "./quota.ts";
 import { classifyTask } from "./router.ts";
 import { defaultRunTarget, executeWithFallback } from "./runners/index.ts";
+import { listLiveRuns, summarizeChats } from "./runs.ts";
 import { listVendoredSuperpowers, syncSuperpowers } from "./superpowers.ts";
 import type { RunnerKind, VariantLevel } from "./types.ts";
 import {
@@ -60,6 +68,16 @@ function parseArgs(argv: string[]): ParsedFlags {
     if (token === "--") {
       positionals.push(...argv.slice(i + 1));
       break;
+    }
+    if (token === "-f") {
+      const next = argv[i + 1];
+      if (!next || next.startsWith("-")) {
+        throw new Error("Flag -f requires a file path argument.");
+      }
+      flags.file = next;
+      (multi.file ??= []).push(next);
+      i++;
+      continue;
     }
     if (!token.startsWith("--")) {
       positionals.push(token);
@@ -110,6 +128,7 @@ Usage:
   agent-mesh status
   agent-mesh models
   agent-mesh presets [list|use <id>|save <id> [--name <n>] [--description <d>]|delete <id>]
+  agent-mesh chats [list|rename <chatId|prefix> "<title>"|reset <chatId|prefix>|sync]
   agent-mesh hook <antigravity|claude|codex|opencode> [pre-tool]
   agent-mesh install-hooks [--antigravity] [--opencode] [--codex] [--claude]
   agent-mesh route [--role <r>] "<task>"
@@ -375,6 +394,8 @@ async function cmdRun(op: "research" | "delegate", argv: string[]) {
     .flatMap((item) => item.split(","))
     .map((s) => s.trim())
     .filter(Boolean);
+  const rawFiles = [...(multi.file ?? []), ...(multi.attachment ?? [])];
+  const attachments = resolveAttachments(rawFiles, cwd);
 
   const runner: RunnerKind | undefined = rawRunner ? RunnerKindSchema.parse(rawRunner) : undefined;
   const variant: VariantLevel | undefined = rawVariant
@@ -401,6 +422,7 @@ async function cmdRun(op: "research" | "delegate", argv: string[]) {
       cwd: execCwd,
       autoRoute,
       ...(skills.length > 0 ? { skills } : {}),
+      ...(attachments.length > 0 ? { attachments } : {}),
       ...(noInherit ? { inheritContext: false } : {}),
       ...(op === "research" ? { readOnly: true } : {}),
       override: {
@@ -536,6 +558,89 @@ async function main() {
         // Convenience: `agent-mesh presets antigravity-100`
         const applied = applyPreset(sub);
         console.log(`Applied preset "${applied.preset.id}" (${applied.preset.name}) -> ${applied.savedTo}`);
+      }
+      break;
+    }
+    case "chats": {
+      const { positionals } = parseArgs(rest);
+      const sub = positionals[0] ?? "list";
+      const allRuns = listLiveRuns({ scope: "global" });
+      const knownChatIds = Array.from(
+        new Set(allRuns.map((r) => r.chatId?.trim()).filter((id): id is string => Boolean(id))),
+      );
+
+      const resolveChatArg = (arg: string): string | null => {
+        const trimmed = arg.trim();
+        if (!trimmed) return null;
+        if (knownChatIds.includes(trimmed)) return trimmed;
+        const stored = Object.keys(loadChatTitles());
+        const pool = Array.from(new Set([...knownChatIds, ...stored]));
+        const matches = pool.filter((id) => id.startsWith(trimmed));
+        if (matches.length === 1) return matches[0]!;
+        if (matches.length > 1) {
+          console.error(`Ambiguous chat prefix "${trimmed}" matches: ${matches.join(", ")}`);
+          process.exitCode = 1;
+          return null;
+        }
+        return trimmed;
+      };
+
+      if (sub === "sync") {
+        const { titles, updated } = await syncHostChatTitles(knownChatIds, { force: true });
+        const summaries = summarizeChats(allRuns, titles);
+        console.log(`Synced chat titles (${updated} updated, ${summaries.length} chat groups).`);
+        for (const c of summaries) {
+          const idDisplay = c.chatId ?? "__unassigned__";
+          const src = c.titleSource ? ` [${c.titleSource}]` : "";
+          console.log(`- ${c.label}${src} (${c.totalCount} runs) id=${idDisplay}`);
+        }
+      } else if (sub === "rename") {
+        const rawId = positionals[1];
+        const title = positionals.slice(2).join(" ").trim();
+        if (!rawId || !title) {
+          console.error('Usage: agent-mesh chats rename <chatId|prefix> "<title>"');
+          process.exitCode = 1;
+          break;
+        }
+        const resolvedId = resolveChatArg(rawId);
+        if (!resolvedId) break;
+        const entry = setManualChatTitle(resolvedId, title);
+        if (!entry) {
+          console.error("Failed to save chat title.");
+          process.exitCode = 1;
+        } else {
+          console.log(`Renamed ${resolvedId} -> "${entry.title}" [manual]`);
+        }
+      } else if (sub === "reset" || sub === "clear") {
+        const rawId = positionals[1];
+        if (!rawId) {
+          console.error("Usage: agent-mesh chats reset <chatId|prefix>");
+          process.exitCode = 1;
+          break;
+        }
+        const resolvedId = resolveChatArg(rawId);
+        if (!resolvedId) break;
+        clearManualChatTitle(resolvedId);
+        const { titles } = await syncHostChatTitles([resolvedId], { force: true });
+        const next = titles[resolvedId];
+        console.log(
+          next
+            ? `Reset ${resolvedId} -> "${next.title}" [${next.source}]`
+            : `Cleared custom title for ${resolvedId} (reverted to automatic).`,
+        );
+      } else {
+        const { titles } = await syncHostChatTitles(knownChatIds);
+        const summaries = summarizeChats(allRuns, titles);
+        if (summaries.length === 0) {
+          console.log("No tracked chats found.");
+        } else {
+          for (const c of summaries) {
+            const idDisplay = c.chatId ?? "__unassigned__";
+            const src = c.titleSource ? ` [${c.titleSource}]` : "";
+            const running = c.runningCount > 0 ? `, ${c.runningCount} running` : "";
+            console.log(`- ${c.label}${src} (${c.totalCount} runs${running}) id=${idDisplay}`);
+          }
+        }
       }
       break;
     }

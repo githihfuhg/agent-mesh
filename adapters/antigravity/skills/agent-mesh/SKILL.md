@@ -11,18 +11,22 @@ Use the `agent-mesh` MCP tools whenever offloading work to external/cheaper mode
 
 - `mesh_list_models`: Inspect configured roles (`research`, `coder_routine`, `ui_design`, `checker`), active preset, complexity router (`1..5`), active cooldowns/auth blocks, and auto-discovered models across `opencode`, `codex`, `antigravity`, `claude`, and `ollama`.
 - `mesh_presets`: List, apply, or save model/role presets (e.g. `antigravity-20`, `antigravity-100`) to switch subscription tiers in one call.
-- `mesh_research`: Run read-only exploration on fast/cheap models (or pass explicit `model` + `variant`). Returns concise `path:line` citations.
-- `mesh_delegate`: Delegate implementation (`role: "coder_routine"`, or `autoRoute: true` / `role: "auto"` for 1–5 complexity scoring; set `worktree: true` for isolated parallel branches) or independent verification/review (`role: "checker"`).
+- `mesh_research`: Run read-only exploration on fast/cheap models (or pass explicit `model` + `variant`). Supports `attachments` (images/files) and `background`. Returns concise `path:line` citations.
+- `mesh_delegate`: Delegate implementation (`role: "coder_routine"`, `role: "ui_design"`, or `autoRoute: true` / `role: "auto"` for 1–5 complexity + UI scoring; supports `attachments` for screenshots/files, `worktree: true` for isolated parallel branches, and `background: true`) or independent verification/review (`role: "checker"`).
+- `mesh_wait`: Continue waiting on a long-running or background `mesh_delegate`/`mesh_research` run by `runId` (scoped to `chatId`) without hitting the host's 3-minute MCP call timeout.
 - `mesh_monitor`: Inspect live and recent subagents scoped to the current chat (pass `chatId`).
 
 ## Rules
 
-1. Call `mesh_list_models` if you need to check which OpenCode models are configured or currently cooling down from a rate limit.
-2. Always pass `chatId` (your `Conversation ID` / session ID) on `mesh_research`, `mesh_delegate`, and `mesh_monitor`. Each chat only sees its own subagents; use the global left-sidebar Agent Mesh panel to view all chats. On your first `mesh_research` or `mesh_delegate` call in an Antigravity chat, also call `mesh_monitor` in parallel (with the same `chatId`) so the side pane binds automatically.
-3. Prefer `mesh_research` for broad repository searches or multi-file tracing so raw file noise stays out of the main context.
-4. For parallel code changes, pass `worktree: true` to `mesh_delegate` so each worker edits an isolated branch under `~/.agent-mesh/worktrees`.
-5. Never downgrade `role: "checker"` to a fast/cheap tier; keep verification on strong models.
+1. Call `mesh_list_models` if you need to check which models are configured or currently cooling down from a rate limit.
+2. Always pass `chatId` (your `Conversation ID` / session ID) on `mesh_research`, `mesh_delegate`, `mesh_wait`, and `mesh_monitor`. Each chat only sees its own subagents; use the global left-sidebar Agent Mesh panel to view all chats. On your first `mesh_research` or `mesh_delegate` call in an Antigravity chat, also call `mesh_monitor` in parallel (with the same `chatId`) so the side pane binds automatically.
+3. **Same-model priority:** If the resolved MCP target is the exact same harness and model as your own active session, prefer the host's native subagent (`invoke_subagent`) instead of spawning a redundant nested MCP subprocess (unless `worktree: true` is needed). Whenever the target model/tier/provider differs, delegate via `mesh_delegate` (including for `subagent-driven-development` tasks).
+4. Forward user screenshots, UI mockups, PDFs, or reference files via `attachments: ["/abs/path/..."]` on `mesh_delegate` and `mesh_research`.
+5. If `mesh_delegate` or `mesh_research` returns `status: "running"` with a `runId`, call `mesh_wait({ runId, chatId })` until completion instead of abandoning or redoing the work inline.
+6. Prefer `mesh_research` for broad repository searches or multi-file tracing so raw file noise stays out of the main context.
+7. For parallel code changes, pass `worktree: true` to `mesh_delegate` so each worker edits an isolated branch under `~/.agent-mesh/worktrees`.
+8. Never downgrade `role: "checker"` to a fast/cheap tier; keep verification on strong models.
 
 ## Pairing with Superpowers Skills
 
-This bundle ships with curated Superpowers workflow skills (`brainstorming` -> `writing-plans` -> `subagent-driven-development` -> `requesting-code-review`). Use `mesh_research` during discovery/planning, `mesh_delegate` (`role: "coder_routine"`, `worktree: true`) for scoped subagent tasks, and `mesh_delegate` (`role: "checker"`) for independent spec and code quality reviews.
+This bundle ships with curated Superpowers workflow skills (`brainstorming` -> `writing-plans` -> `subagent-driven-development` -> `requesting-code-review`). Use `mesh_research` during discovery/planning, `mesh_delegate` (`autoRoute: true` or `role: "coder_routine"` / `role: "ui_design"`, `worktree: true`) for scoped subagent tasks whenever the target model differs from your own (or native `invoke_subagent` if identical), and `mesh_delegate` (`role: "checker"`) for independent spec and code quality reviews.

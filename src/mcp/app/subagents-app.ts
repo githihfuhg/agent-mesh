@@ -11,11 +11,13 @@ import {
   BIND_FAST_POLL_WINDOW_MS,
   buildLogArgs,
   buildPresetArgs,
+  buildRenameChatArgs,
   buildSnapshotArgs,
   canAttachRunToChat,
   computePollDelayMs,
   createInitialUiState,
   detectInitialScope,
+  detectSurfaceMode,
   selectGlobalChatFilter,
   shouldApplyResponse,
   type LiveRunRecord,
@@ -40,6 +42,16 @@ let pendingRefetch = false;
 const app = new App({ name: "Agent Mesh", version: "0.3.0" }, {}, { autoResize: false });
 
 let view: SubagentsView | null = null;
+let sizeNotificationsEnabled = false;
+
+function syncSurfaceMode(ctx?: { containerDimensions?: { maxHeight?: number } } | null) {
+  const mode = detectSurfaceMode(ctx);
+  document.documentElement.dataset.surface = mode;
+  if (mode === "inline" && !sizeNotificationsEnabled) {
+    sizeNotificationsEnabled = true;
+    app.setupSizeChangedNotifications();
+  }
+}
 
 function render() {
   view?.sync(state);
@@ -198,6 +210,38 @@ async function switchPreset(presetId: string) {
   }
 }
 
+async function renameChat(chatId: string, title: string) {
+  if (!chatId || state.renamingChat) return;
+  const gen = state.scopeGeneration;
+  state.renamingChat = true;
+  state.statusMessage = null;
+  render();
+  try {
+    const res = await app.callServerTool({
+      name: "mesh_app_rename_chat",
+      arguments: buildRenameChatArgs(chatId, title, state),
+    });
+    if (!shouldApplyResponse(state, gen)) return;
+    const isErr = Boolean(res && typeof res === "object" && (res as { isError?: boolean }).isError);
+    const data = extractStructured(res);
+    if (isErr) {
+      state.statusMessage = "Failed to rename chat.";
+    } else if (data && applySnapshotIfCurrent(state, data as Partial<SnapshotPayload>, gen)) {
+      snapshotSeq++;
+      scheduleNextPoll();
+      state.statusMessage = title.trim()
+        ? `Renamed chat to "${title.trim()}"`
+        : "Reset chat name to automatic";
+    }
+  } catch {
+    if (!shouldApplyResponse(state, gen)) return;
+    state.statusMessage = "Failed to rename chat.";
+  } finally {
+    state.renamingChat = false;
+    render();
+  }
+}
+
 async function bindToCurrentChat() {
   if (!state.canSendMessage || state.bindingChat) return;
   state.bindingChat = true;
@@ -294,6 +338,9 @@ function mountView() {
         void fetchSnapshot(true);
       }
     },
+    onRenameChat: (chatId, title) => {
+      void renameChat(chatId, title);
+    },
     onBindChat: () => {
       void bindToCurrentChat();
     },
@@ -385,6 +432,9 @@ app.ontoolcancelled = () => {
 app.onhostcontextchanged = (ctx) => {
   if (ctx.theme) applyDocumentTheme(ctx.theme);
   if (ctx.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
+  if (ctx.containerDimensions) {
+    syncSurfaceMode(ctx as { containerDimensions?: { maxHeight?: number } });
+  }
 };
 
 async function init() {
@@ -394,10 +444,7 @@ async function init() {
   const ctx = app.getHostContext();
   if (ctx?.theme) applyDocumentTheme(ctx.theme);
   if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
-  const dims = ctx?.containerDimensions;
-  if (dims && "maxHeight" in dims && dims.maxHeight !== undefined) {
-    app.setupSizeChangedNotifications();
-  }
+  syncSurfaceMode(ctx as { containerDimensions?: { maxHeight?: number } } | undefined);
 
   const caps = app.getHostCapabilities();
   state.canUpdateContext = Boolean(caps?.updateModelContext);

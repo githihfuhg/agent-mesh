@@ -154,12 +154,21 @@ export interface PresetSummary {
   uiTarget?: string;
 }
 
+export interface ResolvedAttachment {
+  path: string;
+  originalPath: string;
+  kind: "image" | "file";
+  mimeType: string;
+  sizeBytes: number;
+}
+
 export interface RunRequest {
   prompt: string;
   cwd: string;
   target: RunnerTarget;
   readOnly?: boolean;
   timeoutMs?: number;
+  attachments?: ResolvedAttachment[];
   mcpServers?: DiscoveredMcpServer[];
   onOutputChunk?: (chunk: string, stream: "stdout" | "stderr") => void;
 }
@@ -288,9 +297,22 @@ export interface LiveRunRecord {
   resultPreview?: string;
 }
 
+export type ChatTitleSource = "manual" | "host" | "judge" | "prompt";
+
+export interface ChatTitleEntry {
+  title: string;
+  source: ChatTitleSource;
+  updatedAt: string;
+  harness?: "antigravity" | "claude" | "codex" | "opencode";
+}
+
+export type ChatTitlesMap = Record<string, ChatTitleEntry>;
+
 export interface ChatSummary {
   chatId: string | null;
   label: string;
+  title?: string;
+  titleSource?: ChatTitleSource;
   cwd?: string;
   runningCount: number;
   totalCount: number;

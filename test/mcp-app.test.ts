@@ -19,14 +19,17 @@ import {
   BIND_FAST_POLL_WINDOW_MS,
   buildLogArgs,
   buildPresetArgs,
+  buildRenameChatArgs,
   buildSnapshotArgs,
   canAttachRunToChat,
   computePollDelayMs,
   createInitialUiState,
   detectInitialScope,
+  detectSurfaceMode,
   FAST_POLL_DELAY_MS,
   formatChatBadge,
   formatChatOptionLabel,
+  formatChatTooltip,
   IDLE_POLL_DELAY_MS,
   isUnboundChatView,
   RUNNING_POLL_DELAY_MS,
@@ -80,8 +83,20 @@ describe("MCP App native harness integration", () => {
     expect(html).toContain("data-elapsed-start");
     expect(html).toContain("[hidden] { display: none !important; }");
     expect(html).toContain(".workspace.detail-hidden");
+    expect(html).toContain("clamp(260px, 28vw, 420px)");
+    expect(html).toContain('html[data-surface="inline"]');
+    expect(html).toContain("repeat(auto-fill, minmax(300px, 1fr))");
     expect(html.length).toBeGreaterThan(10_000);
     expect(html.length).toBeLessThan(10 * 1024 * 1024);
+  });
+
+  it("detects fill vs inline surface mode from host containerDimensions", () => {
+    expect(detectSurfaceMode(undefined)).toBe("fill");
+    expect(detectSurfaceMode(null)).toBe("fill");
+    expect(detectSurfaceMode({})).toBe("fill");
+    expect(detectSurfaceMode({ containerDimensions: {} })).toBe("fill");
+    expect(detectSurfaceMode({ containerDimensions: { maxHeight: undefined } })).toBe("fill");
+    expect(detectSurfaceMode({ containerDimensions: { maxHeight: 800 } })).toBe("inline");
   });
 
   it("registers the UI resource, aux_pane monitor, hidden global monitor, and app-only tools without inline chat UI on subagent calls", () => {
@@ -119,7 +134,12 @@ describe("MCP App native harness integration", () => {
     expect(delegateMeta?.ui?.resourceUri).toBeUndefined();
     expect(researchMeta?.ui?.resourceUri).toBeUndefined();
 
-    for (const appTool of ["mesh_app_snapshot", "mesh_app_run_log", "mesh_app_apply_preset"]) {
+    for (const appTool of [
+      "mesh_app_snapshot",
+      "mesh_app_run_log",
+      "mesh_app_apply_preset",
+      "mesh_app_rename_chat",
+    ]) {
       const meta = server._registeredTools[appTool]?._meta as { ui?: { visibility?: string[] } };
       expect(meta?.ui?.visibility).toEqual(["app"]);
     }
@@ -1048,5 +1068,94 @@ describe("MCP App UI scope state helpers", () => {
       fastPollUntil: 0,
     });
     expect(computePollDelayMs(running, baseNow)).toBe(RUNNING_POLL_DELAY_MS);
+  });
+
+  it("builds rename-chat args, formats tooltips, and renames/resets chats via mesh_app_rename_chat", async () => {
+    expect(
+      buildRenameChatArgs("chat-a", "Auth refactor", {
+        scope: "global",
+        selectedChatFilter: "chat-a",
+      }),
+    ).toEqual({
+      chatId: "chat-a",
+      title: "Auth refactor",
+      scope: "global",
+      selectedChatId: "chat-a",
+    });
+
+    expect(formatChatTooltip("chat-a", sampleChats)).toBe("repo-a · chat-a (chat-a)");
+    expect(formatChatTooltip(null, sampleChats)).toBe("Unassigned / CLI");
+
+    const dir = mkdtempSync(join(tmpdir(), "agent-mesh-rename-test-"));
+    try {
+      const localStore: LiveRunsStoreOptions = {
+        runsPath: join(dir, "state", "active-runs.json"),
+        chatsDir: join(dir, "state", "chats"),
+        logsDir: join(dir, "logs", "runs"),
+      };
+      createLiveRun(
+        {
+          op: "research",
+          role: "research",
+          runner: "opencode",
+          task: "Check dropdown",
+          cwd: "/workspace/agent-mesh",
+          chatId: "chat-rename-1",
+        },
+        localStore,
+      );
+
+      const hostFetch = async () =>
+        new Response(
+          JSON.stringify({
+            conversations: [
+              { id: "chat-rename-1", annotations: { title: "Host Sidebar Title" } },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+
+      const srv = createAgentMeshServer({
+        runsStore: localStore,
+        chatTitlesSync: {
+          env: {
+            ANTIGRAVITY_LS_ADDRESS: "localhost:50004",
+            ANTIGRAVITY_CSRF_TOKEN: "tok",
+          },
+          homeDir: dir,
+          fetchFn: hostFetch,
+        },
+      }) as unknown as InspectableMcpServer;
+
+      // Initial global snapshot picks up host sidebar title
+      const snap1 = await srv._registeredTools.mesh_global_monitor!.handler({});
+      const chats1 = snap1.structuredContent?.chats as ChatSummary[];
+      expect(chats1[0]?.label).toBe("Host Sidebar Title · agent-mesh");
+      expect(chats1[0]?.title).toBe("Host Sidebar Title");
+      expect(chats1[0]?.titleSource).toBe("host");
+
+      // Rename manually via app-only tool
+      const snap2 = await srv._registeredTools.mesh_app_rename_chat!.handler({
+        chatId: "chat-rename-1",
+        title: "Custom Name",
+        scope: "global",
+        selectedChatId: "chat-rename-1",
+      });
+      const chats2 = snap2.structuredContent?.chats as ChatSummary[];
+      expect(chats2[0]?.label).toBe("Custom Name · agent-mesh");
+      expect(chats2[0]?.titleSource).toBe("manual");
+
+      // Empty title resets manual override and re-syncs host title
+      const snap3 = await srv._registeredTools.mesh_app_rename_chat!.handler({
+        chatId: "chat-rename-1",
+        title: "",
+        scope: "global",
+      });
+      const chats3 = snap3.structuredContent?.chats as ChatSummary[];
+      expect(chats3[0]?.label).toBe("Host Sidebar Title · agent-mesh");
+      expect(chats3[0]?.titleSource).toBe("host");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

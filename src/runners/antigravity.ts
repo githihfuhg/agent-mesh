@@ -1,3 +1,4 @@
+import { appendAttachmentsToPrompt, collectExternalAttachmentDirs } from "../attachments.ts";
 import { resolveBinary } from "../providers.ts";
 import type { RunRequest, RunResult, RunUsage } from "../types.ts";
 import { classifyRunResult, runSubprocess } from "./shared.ts";
@@ -134,6 +135,28 @@ export function parseAgyJsonOutput(stdout: string): {
   }
 }
 
+export function buildAntigravityRunArgs(
+  binary: string,
+  req: Pick<RunRequest, "prompt" | "cwd" | "target" | "readOnly" | "attachments">,
+): string[] {
+  const finalPrompt = appendAttachmentsToPrompt(req.prompt, req.attachments);
+  const args = [binary, "-p", finalPrompt, "--output-format", "json"];
+
+  if (req.target.model) {
+    args.push("--model", req.target.model);
+  }
+  if (req.target.variant) {
+    args.push("--effort", req.target.variant);
+  }
+  if (req.readOnly) {
+    args.push("--mode", "plan");
+  }
+  for (const dir of collectExternalAttachmentDirs(req.attachments, req.cwd)) {
+    args.push("--add-dir", dir);
+  }
+  return args;
+}
+
 export async function runAntigravity(req: RunRequest): Promise<RunResult> {
   const binary = resolveBinary("agy");
   if (!binary) {
@@ -152,18 +175,8 @@ export async function runAntigravity(req: RunRequest): Promise<RunResult> {
     };
   }
 
-  const timeoutMs = req.timeoutMs ?? req.target.timeoutMs ?? 240_000;
-  const args = [binary, "-p", req.prompt, "--output-format", "json"];
-
-  if (req.target.model) {
-    args.push("--model", req.target.model);
-  }
-  if (req.target.variant) {
-    args.push("--effort", req.target.variant);
-  }
-  if (req.readOnly) {
-    args.push("--mode", "plan");
-  }
+  const timeoutMs = req.timeoutMs ?? req.target.timeoutMs ?? 900_000;
+  const args = buildAntigravityRunArgs(binary, req);
 
   try {
     const res = await runSubprocess(args, {

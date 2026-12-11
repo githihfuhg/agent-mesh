@@ -3,6 +3,7 @@ import {
   canAttachRunToChat,
   formatChatBadge,
   formatChatOptionLabel,
+  formatChatTooltip,
   isUnboundChatView,
   statusClass,
   UNASSIGNED_CHAT_FILTER,
@@ -47,6 +48,7 @@ export interface SubagentsViewState {
   fullLogs: Record<string, string>;
   loadingLog: boolean;
   switchingPreset: boolean;
+  renamingChat?: boolean;
   pendingToolInput: PendingToolInput | null;
   canUpdateContext: boolean;
   statusMessage: string | null;
@@ -56,6 +58,7 @@ export interface SubagentsViewCallbacks {
   onSelectRun: (runId: string) => void;
   onSelectFilter: (filter: RunFilter) => void;
   onSelectChatFilter?: (chatFilter: string) => void;
+  onRenameChat?: (chatId: string, title: string) => void;
   onBindChat?: () => void;
   onSelectTab: (tab: DetailTab) => void;
   onLoadFullLog: (runId: string) => void;
@@ -247,6 +250,33 @@ export function createSubagentsView(
   chatFilterSelect.hidden = true;
   filtersNav.appendChild(chatFilterSelect);
 
+  const renameChatBtn = el("button", "btn chat-rename-btn");
+  renameChatBtn.type = "button";
+  renameChatBtn.id = "rename-chat-btn";
+  renameChatBtn.textContent = "Rename";
+  renameChatBtn.setAttribute("title", "Rename selected chat");
+  renameChatBtn.hidden = true;
+  filtersNav.appendChild(renameChatBtn);
+
+  const renameInline = el("div", "chat-rename-inline");
+  renameInline.hidden = true;
+  const renameInput = el("input", "chat-rename-input");
+  renameInput.type = "text";
+  renameInput.id = "rename-chat-input";
+  renameInput.maxLength = 64;
+  renameInput.placeholder = "Chat name (empty = auto)";
+  renameInput.setAttribute("aria-label", "Chat name");
+  const renameSaveBtn = el("button", "btn btn-primary");
+  renameSaveBtn.type = "button";
+  renameSaveBtn.textContent = "Save";
+  const renameCancelBtn = el("button", "btn");
+  renameCancelBtn.type = "button";
+  renameCancelBtn.textContent = "Cancel";
+  renameInline.appendChild(renameInput);
+  renameInline.appendChild(renameSaveBtn);
+  renameInline.appendChild(renameCancelBtn);
+  filtersNav.appendChild(renameInline);
+
   const filterButtons = new Map<RunFilter, HTMLButtonElement>();
   for (const def of FILTER_DEFS) {
     const btn = el("button", "filter-btn");
@@ -363,12 +393,44 @@ export function createSubagentsView(
   // Persistent delegated listeners (registered once).
   let currentSelectedId: string | null = null;
   let currentDetailOpen = false;
+  let currentChats: ChatSummary[] = [];
+  let currentSelectedChatFilter: string | null = null;
+  let editingChatId: string | null = null;
   let lastPresetsKey = "";
   let lastChatFilterKey = "";
   let lastFilesKey = "";
   let lastOutputKey = "";
   let lastOutputText: string | null = null;
   const rowMap = new Map<string, RowRefs>();
+
+  function closeRenameEditor() {
+    editingChatId = null;
+    renameInline.hidden = true;
+    const canRename =
+      Boolean(callbacks.onRenameChat) &&
+      Boolean(currentSelectedChatFilter) &&
+      currentSelectedChatFilter !== UNASSIGNED_CHAT_FILTER;
+    renameChatBtn.hidden = !canRename;
+  }
+
+  function openRenameEditor() {
+    if (!currentSelectedChatFilter || currentSelectedChatFilter === UNASSIGNED_CHAT_FILTER) return;
+    editingChatId = currentSelectedChatFilter;
+    const match = currentChats.find((c) => c.chatId === editingChatId);
+    renameInput.value = match?.title ?? "";
+    renameChatBtn.hidden = true;
+    renameInline.hidden = false;
+    renameInput.focus();
+    renameInput.select();
+  }
+
+  function submitRenameEditor() {
+    if (!editingChatId) return;
+    const targetId = editingChatId;
+    const nextTitle = renameInput.value.trim();
+    closeRenameEditor();
+    callbacks.onRenameChat?.(targetId, nextTitle);
+  }
 
   refreshBtn.addEventListener("click", () => {
     callbacks.onRefresh();
@@ -381,7 +443,30 @@ export function createSubagentsView(
   });
 
   chatFilterSelect.addEventListener("change", () => {
+    closeRenameEditor();
     callbacks.onSelectChatFilter?.(chatFilterSelect.value);
+  });
+
+  renameChatBtn.addEventListener("click", () => {
+    openRenameEditor();
+  });
+
+  renameSaveBtn.addEventListener("click", () => {
+    submitRenameEditor();
+  });
+
+  renameCancelBtn.addEventListener("click", () => {
+    closeRenameEditor();
+  });
+
+  renameInput.addEventListener("keydown", (ev) => {
+    if (ev.key === "Enter") {
+      ev.preventDefault();
+      submitRenameEditor();
+    } else if (ev.key === "Escape") {
+      ev.preventDefault();
+      closeRenameEditor();
+    }
   });
 
   bindChatBtn.addEventListener("click", () => {
@@ -583,7 +668,10 @@ export function createSubagentsView(
       const hasMeta = Boolean(chatBadgeText || tokText || branchText || fallbackText);
       row.metaDiv.hidden = !hasMeta;
       row.chatBadgeSpan.hidden = !chatBadgeText;
-      if (chatBadgeText) setText(row.chatBadgeSpan, chatBadgeText);
+      if (chatBadgeText) {
+        setText(row.chatBadgeSpan, chatBadgeText);
+        row.chatBadgeSpan.title = formatChatTooltip(run.chatId, chats);
+      }
       row.tokSpan.hidden = !tokText;
       if (tokText) setText(row.tokSpan, tokText);
       row.branchSpan.hidden = !branchText;
@@ -628,42 +716,68 @@ export function createSubagentsView(
   function syncChatFilter(state: SubagentsViewState) {
     if (state.scope !== "global") {
       chatFilterSelect.hidden = true;
+      renameChatBtn.hidden = true;
+      renameInline.hidden = true;
+      editingChatId = null;
+      currentChats = [];
+      currentSelectedChatFilter = null;
       return;
     }
     chatFilterSelect.hidden = false;
 
     const chats = state.chats ?? [];
     const selectedFilter = state.selectedChatFilter ?? null;
+    currentChats = chats;
+    currentSelectedChatFilter = selectedFilter;
+    if (editingChatId && editingChatId !== selectedFilter) {
+      editingChatId = null;
+      renameInline.hidden = true;
+    }
+    const canRename =
+      Boolean(callbacks.onRenameChat) &&
+      Boolean(selectedFilter) &&
+      selectedFilter !== UNASSIGNED_CHAT_FILTER;
+    renameChatBtn.hidden = !canRename || Boolean(editingChatId);
+    renameChatBtn.disabled = Boolean(state.renamingChat);
+    renameSaveBtn.disabled = Boolean(state.renamingChat);
+    renameInput.disabled = Boolean(state.renamingChat);
+
     const totalGlobalRuns =
       chats.length > 0
         ? chats.reduce((acc, chat) => acc + chat.totalCount, 0)
         : state.runs.length;
 
-    const entries: Array<{ value: string; label: string }> = [
-      { value: "", label: `All chats (${totalGlobalRuns})` },
+    const entries: Array<{ value: string; label: string; tooltip: string }> = [
+      { value: "", label: `All chats (${totalGlobalRuns})`, tooltip: "All chats" },
     ];
 
     let matchedSelected = selectedFilter === null;
     for (const chat of chats) {
       const optVal = chat.chatId ?? UNASSIGNED_CHAT_FILTER;
       if (selectedFilter === optVal) matchedSelected = true;
-      entries.push({ value: optVal, label: formatChatOptionLabel(chat) });
+      entries.push({
+        value: optVal,
+        label: formatChatOptionLabel(chat),
+        tooltip: formatChatTooltip(chat.chatId, chats),
+      });
     }
 
     if (!matchedSelected && selectedFilter) {
       entries.push({
         value: selectedFilter,
         label: formatChatBadge(selectedFilter, chats),
+        tooltip: formatChatTooltip(selectedFilter, chats),
       });
     }
 
-    const filterKey = entries.map((e) => `${e.value}\u0001${e.label}`).join("\0");
+    const filterKey = entries.map((e) => `${e.value}\u0001${e.label}\u0001${e.tooltip}`).join("\0");
     if (filterKey !== lastChatFilterKey) {
       const optionNodes: HTMLOptionElement[] = [];
       for (const entry of entries) {
         const opt = el("option");
         opt.value = entry.value;
         opt.textContent = entry.label;
+        opt.title = entry.tooltip;
         opt.selected = (selectedFilter ?? "") === entry.value;
         optionNodes.push(opt);
       }
@@ -891,6 +1005,7 @@ export function createSubagentsView(
     if (state.scope === "global") {
       detailChatBadge.hidden = false;
       setText(detailChatBadge, formatChatBadge(selected.chatId, state.chats));
+      detailChatBadge.title = formatChatTooltip(selected.chatId, state.chats);
     } else {
       detailChatBadge.hidden = true;
     }

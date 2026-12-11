@@ -3,14 +3,18 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  buildHookAdviceFromVerdict,
   buildHookJudgePrompt,
   evaluateHookPayloadAsync,
   evaluatePreToolUseHook,
   extractChatIdFromPayload,
+  extractModelFromPayload,
   isDeterministicSkip,
+  isSameExecutorModel,
   parseHookJudgeOutput,
   selectHookJudgeTarget,
 } from "../src/hooks.ts";
+import { loadChatTitles } from "../src/chat-titles.ts";
 import { loadProfiles } from "../src/config.ts";
 import { installHooks } from "../src/installer.ts";
 import { applyPreset } from "../src/presets.ts";
@@ -977,6 +981,289 @@ describe("LLM-judge hooks across 4 harnesses (antigravity, codex, claude, openco
         hookEventName: "PreToolUse",
         permissionDecision: "deny",
         permissionDecisionReason: expect.stringContaining("per-chat isolation"),
+      },
+    });
+  });
+
+  it("captures prompt, judge, and Antigravity host chat titles without clobbering opening topic", async () => {
+    const titlesFile = join(tempDir, "chat-titles.json");
+    const cleanEnv = { AGENT_MESH_SUBAGENT: undefined, AGENT_MESH_DISABLE_HOOKS: undefined };
+
+    const parsedWithTitle = parseHookJudgeOutput(
+      '{"delegate":true,"intent":"coding","score":3,"category":"general","confidence":0.9,"risky":0.1,"title":"Chat ID title mapping","reason":"Feature request"}',
+    );
+    expect(parsedWithTitle?.title).toBe("Chat ID title mapping");
+
+    // 1. Judge returns concise title -> upgrades prompt snippet to judge title
+    const titledJudge = makeMockJudge({
+      delegate: true,
+      intent: "coding",
+      score: 3,
+      category: "general",
+      confidence: 0.9,
+      risky: 0.1,
+      title: "Мапинг ID на имена чатов",
+      reason: "Feature request",
+    });
+
+    await evaluateHookPayloadAsync(
+      "antigravity",
+      {
+        conversationId: "conv-title-1",
+        invocationNum: 0,
+        lastUserInput: "мб сделаем как-то мапинг id на имена чатов по id сложно искать",
+      },
+      {
+        env: cleanEnv,
+        profilesPath: profilesFile,
+        quotaPath: quotaFile,
+        cachePath: cacheFile,
+        titlesPath: titlesFile,
+        runJudgeFn: titledJudge.fn,
+      },
+    );
+    expect(loadChatTitles(titlesFile)["conv-title-1"]).toMatchObject({
+      title: "Мапинг ID на имена чатов",
+      source: "judge",
+      harness: "antigravity",
+    });
+
+    // 2. Host sidebar title overrides judge title when available
+    await evaluateHookPayloadAsync(
+      "antigravity",
+      {
+        conversationId: "conv-title-1",
+        invocationNum: 0,
+        lastUserInput: "ok",
+      },
+      {
+        env: cleanEnv,
+        profilesPath: profilesFile,
+        quotaPath: quotaFile,
+        cachePath: cacheFile,
+        titlesPath: titlesFile,
+        fetchHostTitleFn: async () => "Мапинг ID На Имена Чатов (IDE)",
+      },
+    );
+    expect(loadChatTitles(titlesFile)["conv-title-1"]).toMatchObject({
+      title: "Мапинг ID На Имена Чатов (IDE)",
+      source: "host",
+    });
+  });
+
+  it("extracts caller model and prioritizes native subagent when target matches executor model", async () => {
+    const cleanEnv = { AGENT_MESH_SUBAGENT: undefined, AGENT_MESH_DISABLE_HOOKS: undefined };
+    const { config } = loadProfiles(profilesFile);
+
+    expect(extractModelFromPayload("antigravity", { modelName: "gemini-4-neon-high" })).toBe(
+      "gemini-4-neon-high",
+    );
+    expect(extractModelFromPayload("antigravity", { modelName: "auto" })).toBeUndefined();
+    expect(extractModelFromPayload("claude", { model: "claude-opus-5-5-high" })).toBe(
+      "claude-opus-5-5-high",
+    );
+
+    // Same harness + exact same model -> true
+    expect(
+      isSameExecutorModel("antigravity", "gemini-4-neon-high", {
+        runner: "antigravity",
+        model: "gemini-4-neon-high",
+      }),
+    ).toBe(true);
+    // Same harness + different reasoning tier -> false
+    expect(
+      isSameExecutorModel("antigravity", "gemini-4-neon-high", {
+        runner: "antigravity",
+        model: "gemini-4-neon-medium",
+      }),
+    ).toBe(false);
+    // Different harness -> false even if model name overlaps
+    expect(
+      isSameExecutorModel("antigravity", "gemini-4-neon-high", {
+        runner: "opencode",
+        model: "google/gemini-4-neon-high",
+      }),
+    ).toBe(false);
+    // Pinned variant on target must NOT match bare model or different provider
+    expect(
+      isSameExecutorModel("opencode", "opencode-go/deepseek-v4.1-flash", {
+        runner: "opencode",
+        model: "opencode-go/deepseek-v4.1-flash",
+        variant: "high",
+      }),
+    ).toBe(false);
+    expect(
+      isSameExecutorModel("opencode", "other/deepseek-v4.1-flash#high", {
+        runner: "opencode",
+        model: "opencode-go/deepseek-v4.1-flash",
+        variant: "high",
+      }),
+    ).toBe(false);
+    expect(
+      isSameExecutorModel("opencode", "opencode-go/deepseek-v4.1-flash#high", {
+        runner: "opencode",
+        model: "opencode-go/deepseek-v4.1-flash",
+        variant: "high",
+      }),
+    ).toBe(true);
+
+    // Risky score=4 escalates to score=5 (gemini-4-neon-xhigh), so caller gemini-4-neon-high MUST NOT match as same-model
+    const riskyScore4 = buildHookAdviceFromVerdict(
+      {
+        delegate: true,
+        intent: "coding",
+        score: 4,
+        category: "general",
+        confidence: 0.9,
+        risky: 0.85,
+        reason: "Migration with data loss risk",
+        source: "judge",
+      },
+      config,
+      {},
+      Date.now(),
+      "antigravity",
+      "gemini-4-neon-high",
+    );
+    expect(riskyScore4.preferNativeSubagent).toBeFalsy();
+    expect(riskyScore4.recommendedTool).toBe("mesh_delegate");
+    expect(riskyScore4.directive).toContain("score=5/5");
+
+    // UI task in Antigravity where ui_design target === caller model -> prefer native invoke_subagent
+    const uiVerdict = {
+      delegate: true,
+      intent: "ui" as const,
+      score: 4 as const,
+      category: "ui" as const,
+      confidence: 0.9,
+      risky: 0.1,
+      reason: "Redesign Activity tab",
+      source: "judge" as const,
+    };
+    const sameModelUi = buildHookAdviceFromVerdict(
+      uiVerdict,
+      config,
+      {},
+      Date.now(),
+      "antigravity",
+      "gemini-4-neon-high",
+    );
+    expect(sameModelUi.preferNativeSubagent).toBe(true);
+    expect(sameModelUi.directive).toContain("invoke_subagent");
+    expect(sameModelUi.directive).toContain("matches your current executor model");
+
+    // Coding score=3 in Antigravity where target (gemini-4-neon-medium) !== caller (gemini-4-neon-high) -> mandatory mesh_delegate
+    const codingVerdict = {
+      delegate: true,
+      intent: "coding" as const,
+      score: 3 as const,
+      category: "general" as const,
+      confidence: 0.9,
+      risky: 0.2,
+      reason: "Implement per-chat filtering",
+      source: "judge" as const,
+    };
+    const diffModelCoding = buildHookAdviceFromVerdict(
+      codingVerdict,
+      config,
+      {},
+      Date.now(),
+      "antigravity",
+      "gemini-4-neon-high",
+    );
+    expect(diffModelCoding.preferNativeSubagent).toBeFalsy();
+    expect(diffModelCoding.recommendedTool).toBe("mesh_delegate");
+    expect(diffModelCoding.directive).toContain("mesh_delegate");
+    expect(diffModelCoding.directive).toContain("attachments");
+    expect(diffModelCoding.directive).toContain("subagent-driven-development");
+
+    // End-to-end PreInvocation with modelName === target model prefers native subagent
+    const uiJudge = makeMockJudge({
+      delegate: true,
+      intent: "ui",
+      score: 4,
+      category: "ui",
+      confidence: 0.9,
+      risky: 0.1,
+      reason: "UI layout refactor",
+    });
+    const out = (await evaluateHookPayloadAsync(
+      "antigravity",
+      {
+        conversationId: "conv-same-model",
+        modelName: "gemini-4-neon-high",
+        invocationNum: 0,
+        lastUserInput: "Redesign the Activity tab layout and spacing",
+      },
+      {
+        env: cleanEnv,
+        profilesPath: profilesFile,
+        quotaPath: quotaFile,
+        cachePath: cacheFile,
+        runJudgeFn: uiJudge.fn,
+      },
+    )) as { injectSteps?: Array<{ systemMessage?: { systemMessage?: string } }> };
+    const msg = out.injectSteps?.[0]?.systemMessage?.systemMessage ?? "";
+    expect(msg).toContain("invoke_subagent");
+    expect(msg).toContain("conv-same-model");
+  });
+
+  it("enforces PreToolUse chatId injection on mesh_wait across Antigravity, Claude, and Codex", () => {
+    const cleanEnv = { AGENT_MESH_SUBAGENT: undefined, AGENT_MESH_DISABLE_HOOKS: undefined };
+    expect(
+      evaluatePreToolUseHook(
+        "antigravity",
+        {
+          conversationId: "conv-wait-1",
+          toolCall: {
+            id: "tc-wait",
+            name: "call_mcp_tool",
+            args: {
+              ServerName: "agent-mesh_agent-mesh",
+              ToolName: "mesh_wait",
+              Arguments: { runId: "run_123" },
+            },
+          },
+        },
+        { env: cleanEnv },
+      ),
+    ).toEqual({
+      decision: "allow",
+      overwrite: { Arguments: { runId: "run_123", chatId: "conv-wait-1" } },
+    });
+
+    expect(
+      evaluatePreToolUseHook(
+        "claude",
+        {
+          session_id: "sess-wait-2",
+          tool_name: "mcp__agent-mesh__mesh_wait",
+          tool_input: { runId: "run_123" },
+        },
+        { env: cleanEnv },
+      ),
+    ).toEqual({
+      hookSpecificOutput: {
+        hookEventName: "PreToolUse",
+        updatedInput: { runId: "run_123", chatId: "sess-wait-2" },
+      },
+    });
+
+    expect(
+      evaluatePreToolUseHook(
+        "codex",
+        {
+          session_id: "sess-wait-3",
+          tool_name: "mesh_wait",
+          tool_input: { runId: "run_123" },
+        },
+        { env: cleanEnv },
+      ),
+    ).toEqual({
+      hookSpecificOutput: {
+        hookEventName: "PreToolUse",
+        permissionDecision: "allow",
+        updatedInput: { runId: "run_123", chatId: "sess-wait-3" },
       },
     });
   });

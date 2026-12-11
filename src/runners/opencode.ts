@@ -1,3 +1,4 @@
+import { appendAttachmentsToPrompt } from "../attachments.ts";
 import { resolveBinary, resolveOpenCodeGoogleModel } from "../providers.ts";
 import type { RunRequest, RunResult, RunUsage } from "../types.ts";
 import { classifyRunResult, runSubprocess } from "./shared.ts";
@@ -213,7 +214,7 @@ export async function listOpenCodeModels(
 
 export function buildOpenCodeRunArgs(
   binary: string,
-  req: Pick<RunRequest, "prompt" | "target">,
+  req: Pick<RunRequest, "prompt" | "target" | "attachments">,
   includeVariant: boolean = true,
 ): string[] {
   const args = [binary, "run", "--format", "json", "--archived"];
@@ -228,7 +229,11 @@ export function buildOpenCodeRunArgs(
   if (req.target.agent) {
     args.push("--agent", req.target.agent);
   }
-  args.push("--", req.prompt);
+  for (const att of req.attachments ?? []) {
+    args.push("-f", att.path);
+  }
+  const finalPrompt = appendAttachmentsToPrompt(req.prompt, req.attachments);
+  args.push("--", finalPrompt);
   return args;
 }
 
@@ -249,7 +254,7 @@ export async function runOpenCode(req: RunRequest): Promise<RunResult> {
     };
   }
 
-  const timeoutMs = req.timeoutMs ?? req.target.timeoutMs ?? 180_000;
+  const timeoutMs = req.timeoutMs ?? req.target.timeoutMs ?? 900_000;
   const args = buildOpenCodeRunArgs(binary, req, true);
 
   const bridgeServers = (req.mcpServers ?? []).filter(
@@ -361,7 +366,11 @@ export async function runOpenCode(req: RunRequest): Promise<RunResult> {
       if (resolvedModel && resolvedModel !== req.target.model) {
         const retryArgs = buildOpenCodeRunArgs(
           binary,
-          { prompt: req.prompt, target: { ...req.target, model: resolvedModel } },
+          {
+            prompt: req.prompt,
+            target: { ...req.target, model: resolvedModel },
+            ...(req.attachments ? { attachments: req.attachments } : {}),
+          },
           true,
         );
         const remainingTimeout = Math.max(5_000, timeoutMs - res.durationMs);

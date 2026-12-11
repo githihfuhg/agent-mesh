@@ -19,6 +19,7 @@ import {
 import type {
   JudgeSummary,
   ProfilesConfig,
+  ResolvedAttachment,
   RunRequest,
   RunResult,
   RunnerTarget,
@@ -71,6 +72,7 @@ export async function executeWithFallback(opts: {
   readOnly?: boolean;
   autoRoute?: boolean;
   skills?: string[];
+  attachments?: ResolvedAttachment[];
   inheritContext?: boolean;
   homeDir?: string;
   override?: RoleOverride;
@@ -79,6 +81,7 @@ export async function executeWithFallback(opts: {
   ledgerFilePath?: string;
   runsStore?: LiveRunsStoreOptions;
   trackLiveRun?: boolean;
+  runId?: string;
   chatId?: string;
   harness?: "antigravity" | "claude" | "codex" | "opencode";
   worktreeBranch?: string;
@@ -169,6 +172,7 @@ function summarizeTaskPrompt(prompt: string): string | undefined {
   if (shouldTrackLive && ordered[0]) {
     const created = createLiveRun(
       {
+        ...(opts.runId ? { id: opts.runId } : {}),
         op: opts.op,
         role: effectiveRole,
         runner: ordered[0].runner,
@@ -186,80 +190,118 @@ function summarizeTaskPrompt(prompt: string): string | undefined {
     liveRunId = created.id;
   }
 
-  for (let i = 0; i < ordered.length; i++) {
-    const target = ordered[i]!;
-    if (liveRunId && i > 0) {
-      updateLiveRun(
-        liveRunId,
-        {
-          runner: target.runner,
-          model: target.model,
-          variant: target.variant,
-          attempt: i + 1,
-          fallbackUsed: true,
-        },
-        effectiveRunsStore,
-      );
-    }
-    const timeoutMs = target.timeoutMs ?? opts.config.defaultTimeoutMs;
-    const inherited =
-      opts.inheritContext === false
-        ? { augmentedPrompt: opts.prompt, portableMcp: [], inlinedSkills: [] }
-        : buildInheritedContext({
-            prompt: opts.prompt,
-            cwd: opts.cwd,
-            runner: target.runner,
-            category,
-            requestedSkills: opts.skills,
-            inheritance,
-            homeDir: opts.homeDir,
-          });
-
-    const result = await runTarget({
-      prompt: inherited.augmentedPrompt,
-      cwd: opts.cwd,
-      target,
-      readOnly: opts.readOnly ?? roleConfig.readOnly,
-      timeoutMs,
-      ...(inherited.portableMcp.length > 0 ? { mcpServers: inherited.portableMcp } : {}),
-      ...(liveRunId
-        ? {
-            onOutputChunk: (chunk, stream) =>
-              appendLiveRunChunk(liveRunId!, target.runner, chunk, stream, effectiveRunsStore),
-          }
-        : {}),
-    });
-
-    lastResult = result;
-    attempts.push({
-      target,
-      ok: result.ok,
-      rateLimited: result.rateLimited,
-      ...(result.errorKind ? { errorKind: result.errorKind } : {}),
-      ...(result.error ? { error: result.error } : {}),
-    });
-
-    const fallbackUsed = i > 0 || ready.length === 0 || blockedAuth.length > 0;
-
-    if (result.ok) {
-      recordSuccess(target, opts.quotaPath);
-      if (liveRunId) {
-        finishLiveRun(
+  try {
+    for (let i = 0; i < ordered.length; i++) {
+      const target = ordered[i]!;
+      if (liveRunId && i > 0) {
+        updateLiveRun(
           liveRunId,
           {
-            ok: true,
             runner: target.runner,
-            ...(target.model ? { model: target.model } : {}),
-            ...(target.variant ? { variant: target.variant } : {}),
-            durationMs: result.durationMs,
-            fallbackUsed,
-            output: result.output,
-            ...(result.usage ? { usage: result.usage } : {}),
-            ...(opts.worktreeBranch ? { worktreeBranch: opts.worktreeBranch } : {}),
+            model: target.model,
+            variant: target.variant,
+            attempt: i + 1,
+            fallbackUsed: true,
           },
           effectiveRunsStore,
         );
       }
+      const timeoutMs = target.timeoutMs ?? opts.config.defaultTimeoutMs;
+      const inherited =
+        opts.inheritContext === false
+          ? { augmentedPrompt: opts.prompt, portableMcp: [], inlinedSkills: [] }
+          : buildInheritedContext({
+              prompt: opts.prompt,
+              cwd: opts.cwd,
+              runner: target.runner,
+              category,
+              requestedSkills: opts.skills,
+              inheritance,
+              homeDir: opts.homeDir,
+            });
+
+      const result = await runTarget({
+        prompt: inherited.augmentedPrompt,
+        cwd: opts.cwd,
+        target,
+        readOnly: opts.readOnly ?? roleConfig.readOnly,
+        timeoutMs,
+        ...(opts.attachments && opts.attachments.length > 0 ? { attachments: opts.attachments } : {}),
+        ...(inherited.portableMcp.length > 0 ? { mcpServers: inherited.portableMcp } : {}),
+        ...(liveRunId
+          ? {
+              onOutputChunk: (chunk, stream) =>
+                appendLiveRunChunk(liveRunId!, target.runner, chunk, stream, effectiveRunsStore),
+            }
+          : {}),
+      });
+
+      lastResult = result;
+      attempts.push({
+        target,
+        ok: result.ok,
+        rateLimited: result.rateLimited,
+        ...(result.errorKind ? { errorKind: result.errorKind } : {}),
+        ...(result.error ? { error: result.error } : {}),
+      });
+
+      const fallbackUsed = i > 0 || ready.length === 0 || blockedAuth.length > 0;
+
+      if (result.ok) {
+        recordSuccess(target, opts.quotaPath);
+        if (liveRunId) {
+          finishLiveRun(
+            liveRunId,
+            {
+              ok: true,
+              runner: target.runner,
+              ...(target.model ? { model: target.model } : {}),
+              ...(target.variant ? { variant: target.variant } : {}),
+              durationMs: result.durationMs,
+              fallbackUsed,
+              output: result.output,
+              ...(result.usage ? { usage: result.usage } : {}),
+              ...(opts.worktreeBranch ? { worktreeBranch: opts.worktreeBranch } : {}),
+            },
+            effectiveRunsStore,
+          );
+        }
+        await appendLedger(
+          {
+            ts: new Date().toISOString(),
+            op: opts.op,
+            role: effectiveRole,
+            runner: target.runner,
+            ...(target.model ? { model: target.model } : {}),
+            ...(target.variant ? { variant: target.variant } : {}),
+            ...(taskPreview ? { task: taskPreview } : {}),
+            fallbackUsed,
+            durationMs: result.durationMs,
+            ok: true,
+            rateLimited: false,
+            errorKind: "none",
+            ...(judgeSummary ? { judge: judgeSummary } : {}),
+            cwd: opts.cwd,
+            ...(result.usage ? { usage: result.usage } : {}),
+          },
+          opts.ledgerFilePath,
+        );
+        return {
+          ...(liveRunId ? { runId: liveRunId } : {}),
+          ...(effectiveChatId ? { chatId: effectiveChatId } : {}),
+          result,
+          attempts,
+          fallbackUsed,
+          ...(judgeSummary ? { judge: judgeSummary } : {}),
+        };
+      }
+
+      if (result.errorKind === "auth_error") {
+        recordAuthError(target, result.error ?? result.output, opts.quotaPath);
+      } else if (result.rateLimited || result.errorKind === "rate_limited") {
+        recordRateLimit(target, result.error ?? result.output, opts.quotaPath);
+      }
+
       await appendLedger(
         {
           ts: new Date().toISOString(),
@@ -271,51 +313,36 @@ function summarizeTaskPrompt(prompt: string): string | undefined {
           ...(taskPreview ? { task: taskPreview } : {}),
           fallbackUsed,
           durationMs: result.durationMs,
-          ok: true,
-          rateLimited: false,
-          errorKind: "none",
+          ok: false,
+          rateLimited: result.rateLimited,
+          ...(result.errorKind ? { errorKind: result.errorKind } : {}),
           ...(judgeSummary ? { judge: judgeSummary } : {}),
           cwd: opts.cwd,
           ...(result.usage ? { usage: result.usage } : {}),
         },
         opts.ledgerFilePath,
       );
-      return {
-        ...(liveRunId ? { runId: liveRunId } : {}),
-        ...(effectiveChatId ? { chatId: effectiveChatId } : {}),
-        result,
-        attempts,
-        fallbackUsed,
-        ...(judgeSummary ? { judge: judgeSummary } : {}),
-      };
     }
-
-    if (result.errorKind === "auth_error") {
-      recordAuthError(target, result.error ?? result.output, opts.quotaPath);
-    } else if (result.rateLimited || result.errorKind === "rate_limited") {
-      recordRateLimit(target, result.error ?? result.output, opts.quotaPath);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    if (liveRunId) {
+      finishLiveRun(
+        liveRunId,
+        {
+          ok: false,
+          runner: ordered[0]?.runner ?? chain[0]!.runner,
+          ...(ordered[0]?.model ? { model: ordered[0].model } : {}),
+          durationMs: 0,
+          fallbackUsed: attempts.length > 1 || ready.length === 0 || blockedAuth.length > 0,
+          output: "",
+          error: message,
+          errorKind: "execution_error",
+          ...(opts.worktreeBranch ? { worktreeBranch: opts.worktreeBranch } : {}),
+        },
+        effectiveRunsStore,
+      );
     }
-
-    await appendLedger(
-      {
-        ts: new Date().toISOString(),
-        op: opts.op,
-        role: effectiveRole,
-        runner: target.runner,
-        ...(target.model ? { model: target.model } : {}),
-        ...(target.variant ? { variant: target.variant } : {}),
-        ...(taskPreview ? { task: taskPreview } : {}),
-        fallbackUsed,
-        durationMs: result.durationMs,
-        ok: false,
-        rateLimited: result.rateLimited,
-        ...(result.errorKind ? { errorKind: result.errorKind } : {}),
-        ...(judgeSummary ? { judge: judgeSummary } : {}),
-        cwd: opts.cwd,
-        ...(result.usage ? { usage: result.usage } : {}),
-      },
-      opts.ledgerFilePath,
-    );
+    throw error;
   }
 
   const finalFailure = lastResult ?? {

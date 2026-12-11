@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "defaultTimeoutMs": 180000,
+  "defaultTimeoutMs": 900000,
   "roles": {
     "research": {
       "description": "Fast read-only codebase research, dependency tracing, and concise factual summaries.",

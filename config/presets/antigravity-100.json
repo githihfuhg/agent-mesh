@@ -4,7 +4,7 @@
   "description": "Max code quality ladder on Gemini 4 & Claude Opus 5.5: OpenCode Go DeepSeek V4.1 Flash stays strictly read-only (research, judge, Score 1); Gemini 4 Hydrogen High handles Score 2; Neon Medium/High/Xhigh + Opus 5.5 handle Score 3-5 & UI; Codex GPT-6.2 Sol is strictly read-only for checker.",
   "config": {
     "version": 1,
-    "defaultTimeoutMs": 180000,
+    "defaultTimeoutMs": 900000,
     "roles": {
       "research": {
         "description": "Fast read-only codebase research, dependency tracing, and concise factual summaries.",

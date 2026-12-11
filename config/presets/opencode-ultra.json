@@ -4,7 +4,7 @@
   "description": "Native OpenCode CLI & Desktop setup powered by Google AI Ultra (Gemini 4 Neon/Hydrogen) + OpenCode Go ZDR (DeepSeek V4.1 Flash). Compiles all roles & tiers to native OpenCode subagents (@mesh-*) with Codex GPT-6.2 Sol strictly read-only as fallback reviewer.",
   "config": {
     "version": 1,
-    "defaultTimeoutMs": 180000,
+    "defaultTimeoutMs": 900000,
     "roles": {
       "research": {
         "description": "Fast read-only codebase research, dependency tracing, and concise factual summaries.",

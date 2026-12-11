@@ -48,6 +48,9 @@ class FakeElement {
   disabled = false;
   hidden = false;
   value = "";
+  title = "";
+  placeholder = "";
+  maxLength = 0;
   selected = false;
   _className = "";
   readonly classList: FakeClassList;
@@ -73,6 +76,9 @@ class FakeElement {
   get className(): string {
     return this._className;
   }
+
+  focus() {}
+  select() {}
 
   set className(val: string) {
     this._className = val;
@@ -729,5 +735,70 @@ describe("Agent Mesh MCP App incremental DOM view", () => {
     expect(unboundCard.hidden).toBe(true);
     expect(workspace.hidden).toBe(false);
     expect(refreshBtn.disabled).toBe(false);
+  });
+
+  it("shows inline chat rename controls only for a concrete selected chat in global scope", () => {
+    const { root, rawRoot, doc } = createFakeDoc();
+    const renames: Array<{ chatId: string; title: string }> = [];
+    const view = createSubagentsView(
+      root,
+      {
+        onSelectRun: () => {},
+        onSelectFilter: () => {},
+        onSelectChatFilter: () => {},
+        onRenameChat: (chatId, title) => {
+          renames.push({ chatId, title });
+        },
+        onSelectTab: () => {},
+        onLoadFullLog: () => {},
+        onAttachRun: () => {},
+        onCloseDetail: () => {},
+        onOpenFile: () => {},
+        onRefresh: () => {},
+        onSwitchPreset: () => {},
+      },
+      doc,
+    );
+
+    const chats = [
+      {
+        chatId: "chat-a",
+        label: "Auth refactor · agent-mesh",
+        title: "Auth refactor",
+        titleSource: "host" as const,
+        cwd: "/workspace/agent-mesh",
+        runningCount: 0,
+        totalCount: 2,
+        lastActivityAt: "2026-12-10T22:21:00.000Z",
+      },
+    ];
+
+    // Hidden when "All chats" is selected
+    view.sync(makeState({ scope: "global", chats, selectedChatFilter: null }));
+    const renameBtn = rawRoot.querySelector("#rename-chat-btn")!;
+    const renameInline = rawRoot.querySelector(".chat-rename-inline")!;
+    const renameInput = rawRoot.querySelector("#rename-chat-input")!;
+    expect(renameBtn.hidden).toBe(true);
+    expect(renameInline.hidden).toBe(true);
+
+    // Shown when concrete chat is selected
+    view.sync(makeState({ scope: "global", chats, selectedChatFilter: "chat-a" }));
+    expect(renameBtn.hidden).toBe(false);
+    expect(renameInline.hidden).toBe(true);
+
+    // Click Rename -> opens inline input pre-filled with current title
+    renameBtn.dispatchClick();
+    expect(renameBtn.hidden).toBe(true);
+    expect(renameInline.hidden).toBe(false);
+    expect(renameInput.value).toBe("Auth refactor");
+
+    // Edit title and press Enter -> invokes onRenameChat and closes editor
+    renameInput.value = "My Auth Chat";
+    for (const fn of renameInput.listeners.get("keydown") ?? []) {
+      fn({ key: "Enter", preventDefault: () => {} });
+    }
+    expect(renames).toEqual([{ chatId: "chat-a", title: "My Auth Chat" }]);
+    expect(renameInline.hidden).toBe(true);
+    expect(renameBtn.hidden).toBe(false);
   });
 });

@@ -1,6 +1,7 @@
 import { chmodSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { appendAttachmentsToPrompt, collectExternalAttachmentDirs } from "../attachments.ts";
 import { resolveBinary } from "../providers.ts";
 import type { DiscoveredMcpServer, RunRequest, RunResult, RunUsage } from "../types.ts";
 import { classifyRunResult, runSubprocess } from "./shared.ts";
@@ -49,6 +50,29 @@ function parseClaudeJson(stdout: string): {
   }
 }
 
+export function buildClaudeRunArgs(
+  binary: string,
+  req: Pick<RunRequest, "prompt" | "cwd" | "target" | "readOnly" | "attachments">,
+  tempMcpPath: string | null,
+): string[] {
+  const finalPrompt = appendAttachmentsToPrompt(req.prompt, req.attachments);
+  const args = [binary, "-p", finalPrompt, "--output-format", "json"];
+
+  if (req.target.model) {
+    args.push("--model", req.target.model);
+  }
+  if (req.readOnly) {
+    args.push("--permission-mode", "plan", "--allowedTools", "Read,Glob,Grep");
+  }
+  for (const dir of collectExternalAttachmentDirs(req.attachments, req.cwd)) {
+    args.push("--add-dir", dir);
+  }
+  if (tempMcpPath) {
+    args.push("--mcp-config", tempMcpPath);
+  }
+  return args;
+}
+
 export async function runClaude(req: RunRequest): Promise<RunResult> {
   const binary = resolveBinary("claude");
   if (!binary) {
@@ -66,15 +90,7 @@ export async function runClaude(req: RunRequest): Promise<RunResult> {
     };
   }
 
-  const timeoutMs = req.timeoutMs ?? req.target.timeoutMs ?? 240_000;
-  const args = [binary, "-p", req.prompt, "--output-format", "json"];
-
-  if (req.target.model) {
-    args.push("--model", req.target.model);
-  }
-  if (req.readOnly) {
-    args.push("--permission-mode", "plan", "--allowedTools", "Read,Glob,Grep");
-  }
+  const timeoutMs = req.timeoutMs ?? req.target.timeoutMs ?? 900_000;
 
   const bridgeServers = (req.mcpServers ?? []).filter(
     (s) => s.portable && !s.excluded && s.name !== "agent-mesh" && s.source !== "claude",
@@ -107,9 +123,9 @@ export async function runClaude(req: RunRequest): Promise<RunResult> {
         mode: 0o600,
       });
       chmodSync(tempMcpPath, 0o600);
-      args.push("--mcp-config", tempMcpPath);
     }
   }
+  const args = buildClaudeRunArgs(binary, req, tempMcpPath);
 
   try {
     const res = await runSubprocess(args, {

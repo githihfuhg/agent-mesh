@@ -99,7 +99,7 @@ describe("installer & vendored superpowers", () => {
     const agyPreTool = agyHooks["agent-mesh-router"].PreToolUse;
     expect(agyPreTool).toHaveLength(1);
     expect(agyPreTool[0]?.matcher).toBe(
-      "call_mcp_tool|mcp_tool|.*mesh_(research|delegate|monitor|global_monitor|app_.*)",
+      "call_mcp_tool|mcp_tool|.*mesh_(research|delegate|monitor|wait|global_monitor|app_.*)",
     );
     expect(agyPreTool[0]?.hooks).toEqual([
       {
@@ -114,6 +114,7 @@ describe("installer & vendored superpowers", () => {
       "mesh_research",
       "mesh_delegate",
       "mesh_monitor",
+      "mesh_wait",
       "mesh_global_monitor",
       "mesh_app_snapshot",
     ]) {
@@ -142,6 +143,7 @@ describe("installer & vendored superpowers", () => {
       "mesh_research",
       "mcp__agent-mesh__mesh_delegate",
       "mcp__agent_mesh__mesh_monitor",
+      "mcp__agent-mesh__mesh_wait",
       "mcp__plugin_agent-mesh_agent-mesh__mesh_delegate",
       "mcp__agent-mesh__mesh_global_monitor",
       "mcp__agent-mesh__mesh_app_snapshot",
@@ -180,6 +182,7 @@ describe("installer & vendored superpowers", () => {
       "mesh_research",
       "mcp__agent-mesh__mesh_delegate",
       "mcp__agent_mesh__mesh_monitor",
+      "mcp__agent-mesh__mesh_wait",
       "mcp__plugin_agent-mesh_agent-mesh__mesh_delegate",
       "mcp__agent-mesh__mesh_global_monitor",
       "mcp__agent-mesh__mesh_app_snapshot",
@@ -234,6 +237,13 @@ describe("installer & vendored superpowers", () => {
       };
       await beforeTool!({ tool: "agent-mesh_mesh_monitor", sessionID: "ses_123" }, monitorOut);
       expect(monitorOut.args).toEqual({ chatId: "ses_123" });
+
+      // mesh_wait also injects sessionID
+      const waitOut: { args?: Record<string, unknown> } = {
+        args: { runId: "run_abc" },
+      };
+      await beforeTool!({ tool: "mesh_wait", sessionID: "ses_123" }, waitOut);
+      expect(waitOut.args).toEqual({ runId: "run_abc", chatId: "ses_123" });
 
       // Blocked global/app tools reject with per-chat isolation error
       await expect(

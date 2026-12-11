@@ -4,7 +4,7 @@
   "description": "Protects $20 Antigravity quota: OpenCode Go ZDR (DeepSeek V4.1 Flash) handles research, judge, and Score 1-2; Antigravity Neon/Hydrogen/Opus handle Score 3-5, coding, & UI; Codex GPT-6.2 Sol is strictly read-only for checker.",
   "config": {
     "version": 1,
-    "defaultTimeoutMs": 180000,
+    "defaultTimeoutMs": 900000,
     "roles": {
       "research": {
         "description": "Fast read-only codebase research, dependency tracing, and concise factual summaries.",

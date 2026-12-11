@@ -1,8 +1,15 @@
 import { existsSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
+import { resolveAttachments } from "../attachments.ts";
+import {
+  clearManualChatTitle,
+  setManualChatTitle,
+  syncHostChatTitles,
+  type SyncHostChatTitlesOptions,
+} from "../chat-titles.ts";
 import {
   loadProfiles,
   resolveInheritanceConfig,
@@ -12,12 +19,15 @@ import {
   VariantLevelSchema,
 } from "../config.ts";
 import { captureContextSnapshot } from "../context.ts";
-import { repoRoot } from "../paths.ts";
+import { chatTitlesPath, repoRoot } from "../paths.ts";
 import { applyPreset, deleteUserPreset, listPresets, saveUserPreset } from "../presets.ts";
 import { discoverProviders } from "../providers.ts";
 import { isCoolingDown, loadQuotaState } from "../quota.ts";
-import { executeWithFallback } from "../runners/index.ts";
+import { executeWithFallback, type RunTargetFn } from "../runners/index.ts";
 import {
+  findLiveRun,
+  formatChatLabel,
+  generateRunId,
   listLiveRuns,
   readScopedRunLog,
   summarizeChats,
@@ -32,6 +42,13 @@ import {
   pruneManagedWorktrees,
   removeIsolatedWorktree,
 } from "../worktree.ts";
+import {
+  DEFAULT_MCP_WAIT_WINDOW_MS,
+  MAX_MCP_WAIT_WINDOW_MS,
+  McpJobRegistry,
+  type ManagedMcpJob,
+  type McpToolResponse,
+} from "./jobs.ts";
 
 let providerCache: { at: number; providers: ProviderStatus[] } | null = null;
 const PROVIDER_CACHE_TTL_MS = 60_000;
@@ -153,11 +170,22 @@ function readPresetsSummary(profilesPath?: string): {
   return { activePreset, presets };
 }
 
-function buildChatMonitorSnapshot(
+function resolveTitlesPath(
+  explicitTitlesPath?: string,
+  runsStore?: LiveRunsStoreOptions,
+): string {
+  if (explicitTitlesPath) return explicitTitlesPath;
+  if (runsStore?.runsPath) return join(dirname(runsStore.runsPath), "chat-titles.json");
+  if (runsStore?.chatsDir) return join(dirname(runsStore.chatsDir), "chat-titles.json");
+  return chatTitlesPath();
+}
+
+async function buildChatMonitorSnapshot(
   chatId: string | undefined,
   focusedRunId?: string,
   runsStore?: LiveRunsStoreOptions,
   profilesPath?: string,
+  titlesSyncOpts?: SyncHostChatTitlesOptions,
 ) {
   const { activePreset, presets } = readPresetsSummary(profilesPath);
   const normalizedChatId = normalizeChatId(chatId);
@@ -172,6 +200,10 @@ function buildChatMonitorSnapshot(
     };
   }
   const runs = listLiveRuns({ ...runsStore, scope: "chat", chatId: normalizedChatId });
+  const { titles } = await syncHostChatTitles([normalizedChatId], titlesSyncOpts);
+  const titleEntry = titles[normalizedChatId];
+  const latestCwd = runs[0]?.cwd;
+  const chatLabel = formatChatLabel(normalizedChatId, latestCwd, titleEntry?.title);
   const verifiedFocusedRunId =
     focusedRunId && runs.some((r) => r.id === focusedRunId)
       ? focusedRunId
@@ -179,6 +211,8 @@ function buildChatMonitorSnapshot(
   return {
     scope: "chat" as const,
     chatId: normalizedChatId,
+    ...(titleEntry ? { chatTitle: titleEntry.title } : {}),
+    chatLabel,
     needsChatId: false,
     runs,
     activePreset,
@@ -187,15 +221,18 @@ function buildChatMonitorSnapshot(
   };
 }
 
-function buildGlobalMonitorSnapshot(
+async function buildGlobalMonitorSnapshot(
   selectedChatId?: string,
   focusedRunId?: string,
   runsStore?: LiveRunsStoreOptions,
   profilesPath?: string,
+  titlesSyncOpts?: SyncHostChatTitlesOptions,
 ) {
   const { activePreset, presets } = readPresetsSummary(profilesPath);
   const allRuns = listLiveRuns({ ...runsStore, scope: "global", chatId: undefined });
-  const chats: ChatSummary[] = summarizeChats(allRuns);
+  const chatIds = allRuns.map((r) => r.chatId);
+  const { titles } = await syncHostChatTitles(chatIds, titlesSyncOpts);
+  const chats: ChatSummary[] = summarizeChats(allRuns, titles);
   const normalizedSelected = normalizeChatId(selectedChatId) ?? null;
   const runs =
     normalizedSelected === "__unassigned__"
@@ -233,12 +270,102 @@ function parseChangedFilesFromDiffStat(diffStat: string | undefined, cwd: string
   return files.slice(0, 20);
 }
 
+function sendProgressNotificationBestEffort(
+  extra: unknown,
+  elapsedMs: number,
+  role: string,
+  runId: string,
+): void {
+  if (!extra || typeof extra !== "object") return;
+  const rec = extra as {
+    _meta?: Record<string, unknown>;
+    sendNotification?: (notification: unknown) => Promise<void>;
+  };
+  const progressToken = rec._meta?.progressToken;
+  if (
+    (typeof progressToken !== "string" && typeof progressToken !== "number") ||
+    typeof rec.sendNotification !== "function"
+  ) {
+    return;
+  }
+  void rec
+    .sendNotification({
+      method: "notifications/progress",
+      params: {
+        progressToken,
+        progress: Math.round(elapsedMs / 1000),
+        message: `agent-mesh ${role} (${runId}) running (${Math.round(elapsedMs / 1000)}s)`,
+      },
+    })
+    .catch(() => undefined);
+}
+
+function buildRunningJobResponse(
+  job: ManagedMcpJob,
+  elapsedMs: number,
+  runsStore?: LiveRunsStoreOptions,
+): McpToolResponse {
+  const scopedOpts: LiveRunsStoreOptions & { scope: "chat" | "global" } = job.chatId
+    ? { ...runsStore, scope: "chat", chatId: job.chatId }
+    : { ...runsStore, scope: "global", chatId: undefined };
+  const live = findLiveRun(job.runId, scopedOpts);
+  const waitArgsHint = job.chatId
+    ? `{ runId: "${job.runId}", chatId: "${job.chatId}" }`
+    : `{ runId: "${job.runId}" }`;
+  const summary = {
+    status: "running" as const,
+    runId: job.runId,
+    ...(job.chatId ? { chatId: job.chatId } : {}),
+    op: job.op,
+    role: job.role,
+    ...(live?.runner ? { runner: live.runner } : {}),
+    ...(live?.model ? { model: live.model } : {}),
+    ...(live?.variant ? { variant: live.variant } : {}),
+    ...(live?.attempt ? { attempt: live.attempt } : {}),
+    ...(live?.fallbackUsed !== undefined ? { fallbackUsed: live.fallbackUsed } : {}),
+    ...(live?.worktreeBranch ? { worktreeBranch: live.worktreeBranch } : {}),
+    elapsedMs,
+    ...(live?.logTail ? { logTail: live.logTail.slice(-1500) } : {}),
+    nextAction: `Subagent is still running in the background. Call mesh_wait(${waitArgsHint}) to continue waiting for completion without restarting it.`,
+  };
+
+  return {
+    content: [{ type: "text" as const, text: JSON.stringify(summary, null, 2) }],
+    structuredContent: {
+      status: "running",
+      runId: job.runId,
+      ...(job.chatId ? { chatId: job.chatId } : {}),
+      ok: true,
+      role: job.role,
+      ...(live?.runner ? { runner: live.runner } : {}),
+      ...(live?.model ? { model: live.model } : {}),
+      elapsedMs,
+    },
+  };
+}
+
 export function createAgentMeshServer(opts?: {
   runsStore?: LiveRunsStoreOptions;
   profilesPath?: string;
+  titlesPath?: string;
+  chatTitlesSync?: Omit<SyncHostChatTitlesOptions, "titlesPath">;
+  waitWindowMs?: number;
+  runTargetFn?: RunTargetFn;
+  quotaPath?: string;
+  ledgerFilePath?: string;
 }): McpServer {
   const runsStore = opts?.runsStore;
   const profilesPath = opts?.profilesPath;
+  const waitWindowMs = opts?.waitWindowMs ?? DEFAULT_MCP_WAIT_WINDOW_MS;
+  const runTargetFn = opts?.runTargetFn;
+  const quotaPath = opts?.quotaPath;
+  const ledgerFilePath = opts?.ledgerFilePath;
+  const jobRegistry = new McpJobRegistry();
+  const titlesPath = resolveTitlesPath(opts?.titlesPath, runsStore);
+  const titlesSyncOpts: SyncHostChatTitlesOptions = {
+    ...opts?.chatTitlesSync,
+    titlesPath,
+  };
   const presetOpts = profilesPath ? { profilesPath } : undefined;
   const server = new McpServer({
     name: "agent-mesh",
@@ -352,87 +479,132 @@ export function createAgentMeshServer(opts?: {
         model: z.string().optional().describe("Optional model id override (e.g. opencode/deepseek-v4.1-flash-free)."),
         variant: VariantLevelSchema.optional().describe("Optional reasoning variant (low | medium | high | max)."),
         skills: z.array(z.string()).optional().describe("Optional skill names to inline from host skills."),
+        attachments: z
+          .array(z.string().min(1))
+          .optional()
+          .describe("Optional absolute or cwd-relative paths to images (screenshots, mockups) or reference files (PDFs, logs, specs) to pass to the subagent."),
+        background: z
+          .boolean()
+          .optional()
+          .describe("Return immediately with runId while running in the background (poll with mesh_wait). Long runs also auto-detach safely before the host MCP timeout."),
         inheritContext: z.boolean().optional().describe("Inherit host skills, project rules, and portable MCP servers (default: config inheritance.enabled)."),
         chatId: z.string().optional().describe("Optional conversation / chat ID to isolate this subagent run."),
       },
     },
-    async ({ query, cwd, paths, role, runner, model, variant, skills, inheritContext, chatId }, extra) => {
+    async (
+      { query, cwd, paths, role, runner, model, variant, skills, attachments, background, inheritContext, chatId },
+      extra,
+    ) => {
       try {
         const { config } = loadProfiles(profilesPath);
         const targetRole = role ?? "research";
         const effectiveChatId = extractChatIdFromExtra(extra) ?? normalizeChatId(chatId);
-        const execResult = await executeWithFallback({
+        const resolvedAttachments = resolveAttachments(attachments, cwd);
+        const runId = generateRunId();
+
+        const job = jobRegistry.start({
+          runId,
           op: "research",
           role: targetRole,
-          prompt: buildResearchPrompt(query, paths),
-          cwd,
-          readOnly: true,
-          skills,
-          inheritContext,
           ...(effectiveChatId ? { chatId: effectiveChatId } : {}),
-          ...(runsStore ? { runsStore } : {}),
-          override: {
-            ...(runner ? { runner } : {}),
-            ...(model ? { model } : {}),
-            ...(variant ? { variant } : {}),
+          execute: async () => {
+            const execResult = await executeWithFallback({
+              op: "research",
+              role: targetRole,
+              prompt: buildResearchPrompt(query, paths),
+              cwd,
+              readOnly: true,
+              skills,
+              ...(resolvedAttachments.length > 0 ? { attachments: resolvedAttachments } : {}),
+              inheritContext,
+              runId,
+              ...(effectiveChatId ? { chatId: effectiveChatId } : {}),
+              ...(runsStore ? { runsStore } : {}),
+              ...(runTargetFn ? { runTargetFn } : {}),
+              ...(quotaPath ? { quotaPath } : {}),
+              ...(ledgerFilePath ? { ledgerFilePath } : {}),
+              override: {
+                ...(runner ? { runner } : {}),
+                ...(model ? { model } : {}),
+                ...(variant ? { variant } : {}),
+              },
+              config,
+            });
+
+            const { result, fallbackUsed, attempts } = execResult;
+            const resolvedRunId = execResult.runId ?? runId;
+            const resolvedChatId = execResult.chatId ?? effectiveChatId;
+            const meta = [
+              `runner=${result.runner}`,
+              result.model ? `model=${result.model}` : null,
+              result.variant ? `variant=${result.variant}` : null,
+              `durationMs=${result.durationMs}`,
+              `fallbackUsed=${fallbackUsed}`,
+              `attempts=${attempts.length}`,
+            ]
+              .filter(Boolean)
+              .join(" | ");
+
+            if (!result.ok) {
+              const authHint = result.authFixCommand ? `\nFix: ${result.authFixCommand}` : "";
+              return {
+                isError: true,
+                content: [
+                  {
+                    type: "text" as const,
+                    text: `[agent-mesh research failed] ${meta}\nError (${result.errorKind ?? "error"}): ${result.error ?? "unknown error"}${authHint}\n\n${result.output}`,
+                  },
+                ],
+                structuredContent: {
+                  status: "failed",
+                  runId: resolvedRunId,
+                  ...(resolvedChatId ? { chatId: resolvedChatId } : {}),
+                  ok: false,
+                  role: targetRole,
+                  runner: result.runner,
+                  ...(result.model ? { model: result.model } : {}),
+                  durationMs: result.durationMs,
+                  error: result.error ?? "unknown error",
+                },
+              };
+            }
+
+            return {
+              content: [
+                {
+                  type: "text" as const,
+                  text: `[agent-mesh research] ${meta}\n\n${result.output}`,
+                },
+              ],
+              structuredContent: {
+                status: "done",
+                runId: resolvedRunId,
+                ...(resolvedChatId ? { chatId: resolvedChatId } : {}),
+                ok: true,
+                role: targetRole,
+                runner: result.runner,
+                ...(result.model ? { model: result.model } : {}),
+                durationMs: result.durationMs,
+                ...(result.usage ? { usage: result.usage } : {}),
+              },
+            };
           },
-          config,
         });
 
-        const { result, fallbackUsed, attempts, runId } = execResult;
-        const resolvedChatId = execResult.chatId ?? effectiveChatId;
-        const meta = [
-          `runner=${result.runner}`,
-          result.model ? `model=${result.model}` : null,
-          result.variant ? `variant=${result.variant}` : null,
-          `durationMs=${result.durationMs}`,
-          `fallbackUsed=${fallbackUsed}`,
-          `attempts=${attempts.length}`,
-        ]
-          .filter(Boolean)
-          .join(" | ");
-
-        if (!result.ok) {
-          const authHint = result.authFixCommand ? `\nFix: ${result.authFixCommand}` : "";
-          return {
-            isError: true,
-            content: [
-              {
-                type: "text" as const,
-                text: `[agent-mesh research failed] ${meta}\nError (${result.errorKind ?? "error"}): ${result.error ?? "unknown error"}${authHint}\n\n${result.output}`,
-              },
-            ],
-            structuredContent: {
-              ...(runId ? { runId } : {}),
-              ...(resolvedChatId ? { chatId: resolvedChatId } : {}),
-              ok: false,
-              role: targetRole,
-              runner: result.runner,
-              ...(result.model ? { model: result.model } : {}),
-              durationMs: result.durationMs,
-              error: result.error ?? "unknown error",
-            },
-          };
+        if (background) {
+          return buildRunningJobResponse(job, 0, runsStore);
         }
 
-        return {
-          content: [
-            {
-              type: "text" as const,
-              text: `[agent-mesh research] ${meta}\n\n${result.output}`,
-            },
-          ],
-          structuredContent: {
-            ...(runId ? { runId } : {}),
-            ...(resolvedChatId ? { chatId: resolvedChatId } : {}),
-            ok: true,
-            role: targetRole,
-            runner: result.runner,
-            ...(result.model ? { model: result.model } : {}),
-            durationMs: result.durationMs,
-            ...(result.usage ? { usage: result.usage } : {}),
-          },
-        };
+        const waited = await jobRegistry.wait(runId, {
+          waitMs: waitWindowMs,
+          signal: (extra as { signal?: AbortSignal } | undefined)?.signal,
+          onProgressTick: (elapsedMs) =>
+            sendProgressNotificationBestEffort(extra, elapsedMs, targetRole, runId),
+        });
+        if (waited?.done) {
+          return waited.response;
+        }
+        return buildRunningJobResponse(job, waited?.elapsedMs ?? waitWindowMs, runsStore);
       } catch (error) {
         return errorResponse(error instanceof Error ? error.message : String(error));
       }
@@ -444,7 +616,7 @@ export function createAgentMeshServer(opts?: {
     {
       title: "Delegate Subagent",
       description:
-        "Delegate a coding, UI/design, review, or verification task to a configured role (e.g. coder_routine, ui_design, checker, auto), with complexity + UI routing, inherited host skills/MCP, and automatic worktree cleanup.",
+        "Delegate a coding, UI/design, review, or verification task to a configured role (e.g. coder_routine, ui_design, checker, auto), with complexity + UI routing, image/file attachments, inherited host skills/MCP, auto-detach for long runs, and automatic worktree cleanup.",
       inputSchema: {
         task: z.string().min(1).describe("Task specification, acceptance criteria, and test instructions."),
         cwd: z.string().min(1).describe("Absolute path to the target repository or working directory."),
@@ -460,6 +632,14 @@ export function createAgentMeshServer(opts?: {
         model: z.string().optional().describe("Optional model id override."),
         variant: VariantLevelSchema.optional().describe("Optional reasoning variant (low | medium | high | max)."),
         skills: z.array(z.string()).optional().describe("Optional host skill names to inline into the worker prompt."),
+        attachments: z
+          .array(z.string().min(1))
+          .optional()
+          .describe("Optional absolute or cwd-relative paths to images (screenshots, mockups) or reference files (PDFs, logs, specs) to pass to the subagent."),
+        background: z
+          .boolean()
+          .optional()
+          .describe("Return immediately with runId while running in the background (poll with mesh_wait). Long runs also auto-detach safely before the host MCP timeout."),
         inheritContext: z.boolean().optional().describe("Inherit host skills, project rules, and portable MCP servers (default: config inheritance.enabled)."),
         worktree: z
           .boolean()
@@ -472,13 +652,34 @@ export function createAgentMeshServer(opts?: {
         chatId: z.string().optional().describe("Optional conversation / chat ID to isolate this subagent run."),
       },
     },
-    async ({ task, cwd, role, autoRoute, runner, model, variant, skills, inheritContext, worktree, keepWorktree, chatId }, extra) => {
+    async (
+      {
+        task,
+        cwd,
+        role,
+        autoRoute,
+        runner,
+        model,
+        variant,
+        skills,
+        attachments,
+        background,
+        inheritContext,
+        worktree,
+        keepWorktree,
+        chatId,
+      },
+      extra,
+    ) => {
       let wtInfo: Awaited<ReturnType<typeof createIsolatedWorktree>> | null = null;
+      const requestStartedAt = Date.now();
       try {
         const { config } = loadProfiles(profilesPath);
         const worktreePolicy = resolveWorktreeConfig(config);
         const targetRole = role ?? "coder_routine";
         const effectiveChatId = extractChatIdFromExtra(extra) ?? normalizeChatId(chatId);
+        // Resolve attachments against the ORIGINAL cwd BEFORE creating an isolated worktree.
+        const resolvedAttachments = resolveAttachments(attachments, cwd);
         let execCwd = cwd;
 
         if (worktree) {
@@ -488,94 +689,267 @@ export function createAgentMeshServer(opts?: {
           execCwd = wtInfo.worktreePath;
         }
 
-        const execResult = await executeWithFallback({
+        const runId = generateRunId();
+        const ownedWorktree = wtInfo;
+        // Transfer worktree ownership to the detached job so cleanup always runs when the job ends.
+        wtInfo = null;
+
+        const job = jobRegistry.start({
+          runId,
           op: "delegate",
           role: targetRole,
-          prompt: task,
-          cwd: execCwd,
-          autoRoute: Boolean(autoRoute || targetRole === "auto"),
-          skills,
-          inheritContext,
           ...(effectiveChatId ? { chatId: effectiveChatId } : {}),
-          ...(runsStore ? { runsStore } : {}),
-          ...(wtInfo ? { worktreeBranch: wtInfo.branch } : {}),
-          override: {
-            ...(runner ? { runner } : {}),
-            ...(model ? { model } : {}),
-            ...(variant ? { variant } : {}),
+          execute: async () => {
+            try {
+              const execResult = await executeWithFallback({
+                op: "delegate",
+                role: targetRole,
+                prompt: task,
+                cwd: execCwd,
+                autoRoute: Boolean(autoRoute || targetRole === "auto"),
+                skills,
+                ...(resolvedAttachments.length > 0 ? { attachments: resolvedAttachments } : {}),
+                inheritContext,
+                runId,
+                ...(effectiveChatId ? { chatId: effectiveChatId } : {}),
+                ...(runsStore ? { runsStore } : {}),
+                ...(runTargetFn ? { runTargetFn } : {}),
+                ...(quotaPath ? { quotaPath } : {}),
+                ...(ledgerFilePath ? { ledgerFilePath } : {}),
+                ...(ownedWorktree ? { worktreeBranch: ownedWorktree.branch } : {}),
+                override: {
+                  ...(runner ? { runner } : {}),
+                  ...(model ? { model } : {}),
+                  ...(variant ? { variant } : {}),
+                },
+                config,
+              });
+
+              const resolvedChatId = execResult.chatId ?? effectiveChatId;
+              const resolvedRunId = execResult.runId ?? runId;
+              const worktreeSummary = ownedWorktree
+                ? await finalizeIsolatedWorktree(ownedWorktree, {
+                    keepWorktree,
+                    alwaysCleanupDirectory: worktreePolicy.alwaysCleanupDirectory,
+                    deleteEmptyBranch: worktreePolicy.deleteEmptyBranch,
+                  })
+                : undefined;
+
+              if (resolvedRunId && worktreeSummary) {
+                const changedFiles = parseChangedFilesFromDiffStat(worktreeSummary.diffStat, cwd);
+                const updateStoreOpts: LiveRunsStoreOptions | undefined =
+                  runsStore || resolvedChatId
+                    ? { ...runsStore, ...(resolvedChatId ? { chatId: resolvedChatId } : {}) }
+                    : undefined;
+                updateLiveRun(
+                  resolvedRunId,
+                  {
+                    worktreeBranch: worktreeSummary.branch,
+                    ...(changedFiles.length > 0 ? { changedFiles } : {}),
+                  },
+                  updateStoreOpts,
+                );
+              }
+
+              const { result, fallbackUsed, attempts, judge } = execResult;
+              const summary = {
+                status: result.ok ? ("done" as const) : ("failed" as const),
+                runId: resolvedRunId,
+                ...(resolvedChatId ? { chatId: resolvedChatId } : {}),
+                ok: result.ok,
+                role: targetRole,
+                runner: result.runner,
+                ...(result.model ? { model: result.model } : {}),
+                ...(result.variant ? { variant: result.variant } : {}),
+                durationMs: result.durationMs,
+                fallbackUsed,
+                attempts: attempts.length,
+                ...(judge ? { judge } : {}),
+                ...(result.errorKind && result.errorKind !== "none"
+                  ? { errorKind: result.errorKind }
+                  : {}),
+                ...(result.authFixCommand ? { authFixCommand: result.authFixCommand } : {}),
+                ...(result.usage ? { usage: result.usage } : {}),
+                ...(worktreeSummary ? { worktree: worktreeSummary } : {}),
+                ...(result.error ? { error: result.error } : {}),
+                output: result.output,
+              };
+
+              return {
+                ...(result.ok ? {} : { isError: true }),
+                content: [{ type: "text" as const, text: JSON.stringify(summary, null, 2) }],
+                structuredContent: {
+                  status: result.ok ? "done" : "failed",
+                  runId: resolvedRunId,
+                  ...(resolvedChatId ? { chatId: resolvedChatId } : {}),
+                  ok: result.ok,
+                  role: targetRole,
+                  runner: result.runner,
+                  ...(result.model ? { model: result.model } : {}),
+                  durationMs: result.durationMs,
+                  ...(judge ? { judge } : {}),
+                  ...(result.usage ? { usage: result.usage } : {}),
+                },
+              };
+            } catch (error) {
+              if (ownedWorktree) {
+                await removeIsolatedWorktree(
+                  ownedWorktree.repoRoot,
+                  ownedWorktree.worktreePath,
+                  ownedWorktree.branch,
+                  true,
+                ).catch(() => undefined);
+              }
+              return errorResponse(error instanceof Error ? error.message : String(error));
+            }
           },
-          config,
         });
 
-        const resolvedChatId = execResult.chatId ?? effectiveChatId;
-        const worktreeSummary = wtInfo
-          ? await finalizeIsolatedWorktree(wtInfo, {
-              keepWorktree,
-              alwaysCleanupDirectory: worktreePolicy.alwaysCleanupDirectory,
-              deleteEmptyBranch: worktreePolicy.deleteEmptyBranch,
-            })
-          : undefined;
-
-        if (execResult.runId && worktreeSummary) {
-          const changedFiles = parseChangedFilesFromDiffStat(worktreeSummary.diffStat, cwd);
-          const updateStoreOpts: LiveRunsStoreOptions | undefined =
-            runsStore || resolvedChatId
-              ? { ...runsStore, ...(resolvedChatId ? { chatId: resolvedChatId } : {}) }
-              : undefined;
-          updateLiveRun(
-            execResult.runId,
-            {
-              worktreeBranch: worktreeSummary.branch,
-              ...(changedFiles.length > 0 ? { changedFiles } : {}),
-            },
-            updateStoreOpts,
-          );
+        if (background) {
+          return buildRunningJobResponse(job, 0, runsStore);
         }
 
-        const { result, fallbackUsed, attempts, judge, runId } = execResult;
-        const summary = {
-          ...(runId ? { runId } : {}),
-          ...(resolvedChatId ? { chatId: resolvedChatId } : {}),
-          ok: result.ok,
-          role: targetRole,
-          runner: result.runner,
-          ...(result.model ? { model: result.model } : {}),
-          ...(result.variant ? { variant: result.variant } : {}),
-          durationMs: result.durationMs,
-          fallbackUsed,
-          attempts: attempts.length,
-          ...(judge ? { judge } : {}),
-          ...(result.errorKind && result.errorKind !== "none"
-            ? { errorKind: result.errorKind }
-            : {}),
-          ...(result.authFixCommand ? { authFixCommand: result.authFixCommand } : {}),
-          ...(result.usage ? { usage: result.usage } : {}),
-          ...(worktreeSummary ? { worktree: worktreeSummary } : {}),
-          ...(result.error ? { error: result.error } : {}),
-          output: result.output,
-        };
-
-        return {
-          ...(result.ok ? {} : { isError: true }),
-          content: [{ type: "text" as const, text: JSON.stringify(summary, null, 2) }],
-          structuredContent: {
-            ...(runId ? { runId } : {}),
-            ...(resolvedChatId ? { chatId: resolvedChatId } : {}),
-            ok: result.ok,
-            role: targetRole,
-            runner: result.runner,
-            ...(result.model ? { model: result.model } : {}),
-            durationMs: result.durationMs,
-            ...(judge ? { judge } : {}),
-            ...(result.usage ? { usage: result.usage } : {}),
-          },
-        };
+        const remainingWaitMs = Math.max(0, waitWindowMs - (Date.now() - requestStartedAt));
+        const waited = await jobRegistry.wait(runId, {
+          waitMs: remainingWaitMs,
+          signal: (extra as { signal?: AbortSignal } | undefined)?.signal,
+          onProgressTick: (elapsedMs) =>
+            sendProgressNotificationBestEffort(extra, elapsedMs, targetRole, runId),
+        });
+        if (waited?.done) {
+          return waited.response;
+        }
+        return buildRunningJobResponse(job, waited?.elapsedMs ?? remainingWaitMs, runsStore);
       } catch (error) {
         if (wtInfo) {
           await removeIsolatedWorktree(wtInfo.repoRoot, wtInfo.worktreePath, wtInfo.branch, true).catch(
             () => undefined,
           );
         }
+        return errorResponse(error instanceof Error ? error.message : String(error));
+      }
+    },
+  );
+
+  server.registerTool(
+    "mesh_wait",
+    {
+      title: "Wait For Subagent",
+      description:
+        "Wait for a running or background mesh_delegate / mesh_research run by runId (strictly scoped to chatId). Returns the completed output once finished, or status='running' if still active so you can continue waiting without hitting host MCP timeouts.",
+      inputSchema: {
+        runId: z.string().min(1).describe("The runId returned by mesh_delegate or mesh_research."),
+        chatId: z.string().optional().describe("Conversation / chat ID that owns this run."),
+        waitMs: z
+          .number()
+          .int()
+          .min(0)
+          .max(MAX_MCP_WAIT_WINDOW_MS)
+          .optional()
+          .describe("Maximum milliseconds to wait before returning current running status (default: 150000)."),
+      },
+    },
+    async ({ runId, chatId, waitMs }, extra) => {
+      try {
+        const effectiveChatId = extractChatIdFromExtra(extra) ?? normalizeChatId(chatId);
+        const trimmedRunId = runId.trim();
+        const job = jobRegistry.get(trimmedRunId);
+
+        if (job) {
+          if (!jobRegistry.canAccess(job, effectiveChatId)) {
+            return errorResponse("Run not found in this chat.");
+          }
+          const effectiveWait = Math.min(waitMs ?? waitWindowMs, MAX_MCP_WAIT_WINDOW_MS);
+          const waited = await jobRegistry.wait(trimmedRunId, {
+            waitMs: effectiveWait,
+            signal: (extra as { signal?: AbortSignal } | undefined)?.signal,
+            onProgressTick: (elapsedMs) =>
+              sendProgressNotificationBestEffort(extra, elapsedMs, job.role, job.runId),
+          });
+          if (waited?.done) {
+            return waited.response;
+          }
+          return buildRunningJobResponse(job, waited?.elapsedMs ?? effectiveWait, runsStore);
+        }
+
+        // Fallback to persisted run store (e.g. completed prior to restart or pruned from memory).
+        const persisted = effectiveChatId
+          ? findLiveRun(trimmedRunId, { ...runsStore, scope: "chat", chatId: effectiveChatId })
+          : (() => {
+              const found = findLiveRun(trimmedRunId, {
+                ...runsStore,
+                scope: "global",
+                chatId: undefined,
+              });
+              return found && !found.chatId ? found : null;
+            })();
+
+        if (!persisted) {
+          return errorResponse("Run not found in this chat.");
+        }
+
+        if (persisted.status === "running") {
+          const summary = {
+            status: "running" as const,
+            runId: persisted.id,
+            ...(persisted.chatId ? { chatId: persisted.chatId } : {}),
+            op: persisted.op,
+            role: persisted.role,
+            runner: persisted.runner,
+            ...(persisted.model ? { model: persisted.model } : {}),
+            detachedFromServer: true,
+            logTail: persisted.logTail.slice(-1500),
+            note: "This run is marked running on disk but is not attached to the current MCP server process (e.g. after a server restart).",
+          };
+          return {
+            content: [{ type: "text" as const, text: JSON.stringify(summary, null, 2) }],
+            structuredContent: {
+              status: "running",
+              runId: persisted.id,
+              ...(persisted.chatId ? { chatId: persisted.chatId } : {}),
+              ok: true,
+              role: persisted.role,
+              runner: persisted.runner,
+              ...(persisted.model ? { model: persisted.model } : {}),
+            },
+          };
+        }
+
+        const ok = persisted.status === "ok";
+        const summary = {
+          status: ok ? ("done" as const) : ("failed" as const),
+          runId: persisted.id,
+          ...(persisted.chatId ? { chatId: persisted.chatId } : {}),
+          ok,
+          role: persisted.role,
+          runner: persisted.runner,
+          ...(persisted.model ? { model: persisted.model } : {}),
+          ...(persisted.variant ? { variant: persisted.variant } : {}),
+          ...(persisted.durationMs !== undefined ? { durationMs: persisted.durationMs } : {}),
+          fallbackUsed: persisted.fallbackUsed,
+          ...(persisted.judge ? { judge: persisted.judge } : {}),
+          ...(persisted.usage ? { usage: persisted.usage } : {}),
+          ...(persisted.worktreeBranch ? { worktreeBranch: persisted.worktreeBranch } : {}),
+          ...(persisted.changedFiles ? { changedFiles: persisted.changedFiles } : {}),
+          ...(persisted.error ? { error: persisted.error } : {}),
+          output: persisted.resultPreview ?? persisted.error ?? "",
+        };
+        return {
+          ...(ok ? {} : { isError: true }),
+          content: [{ type: "text" as const, text: JSON.stringify(summary, null, 2) }],
+          structuredContent: {
+            status: ok ? "done" : "failed",
+            runId: persisted.id,
+            ...(persisted.chatId ? { chatId: persisted.chatId } : {}),
+            ok,
+            role: persisted.role,
+            runner: persisted.runner,
+            ...(persisted.model ? { model: persisted.model } : {}),
+            ...(persisted.durationMs !== undefined ? { durationMs: persisted.durationMs } : {}),
+            ...(persisted.usage ? { usage: persisted.usage } : {}),
+          },
+        };
+      } catch (error) {
         return errorResponse(error instanceof Error ? error.message : String(error));
       }
     },
@@ -595,11 +969,19 @@ export function createAgentMeshServer(opts?: {
     },
     async ({ runId, chatId }, extra) => {
       const effectiveChatId = extractChatIdFromExtra(extra) ?? normalizeChatId(chatId);
-      const snapshot = buildChatMonitorSnapshot(effectiveChatId, runId, runsStore, profilesPath);
+      const snapshot = await buildChatMonitorSnapshot(
+        effectiveChatId,
+        runId,
+        runsStore,
+        profilesPath,
+        titlesSyncOpts,
+      );
       const running = snapshot.runs.filter((r) => r.status === "running").length;
+      const chatTitle = "chatTitle" in snapshot ? snapshot.chatTitle : undefined;
+      const chatDisplay = chatTitle ? `${chatTitle} (${snapshot.chatId})` : snapshot.chatId;
       const header = snapshot.needsChatId
         ? `Agent Mesh monitor — chat scope required (no chatId provided); active preset: ${snapshot.activePreset ?? "custom"}.`
-        : `Agent Mesh monitor (${snapshot.chatId}) — active preset: ${snapshot.activePreset ?? "custom"}, ${running} running, ${snapshot.runs.length} recent runs.`;
+        : `Agent Mesh monitor (${chatDisplay}) — active preset: ${snapshot.activePreset ?? "custom"}, ${running} running, ${snapshot.runs.length} recent runs.`;
       const lines = [
         header,
         ...snapshot.runs.slice(0, 8).map(
@@ -630,7 +1012,13 @@ export function createAgentMeshServer(opts?: {
       _meta: GLOBAL_MONITOR_META,
     },
     async ({ chatId, runId }) => {
-      const snapshot = buildGlobalMonitorSnapshot(chatId, runId, runsStore, profilesPath);
+      const snapshot = await buildGlobalMonitorSnapshot(
+        chatId,
+        runId,
+        runsStore,
+        profilesPath,
+        titlesSyncOpts,
+      );
       const running = snapshot.runs.filter((r) => r.status === "running").length;
       const lines = [
         `Agent Mesh global monitor — active preset: ${snapshot.activePreset ?? "custom"}, ${snapshot.chats.length} chats, ${running} running, ${snapshot.runs.length} runs.`,
@@ -664,12 +1052,13 @@ export function createAgentMeshServer(opts?: {
       const effectiveScope = scope ?? "chat";
       const snapshot =
         effectiveScope === "global"
-          ? buildGlobalMonitorSnapshot(chatId, undefined, runsStore, profilesPath)
-          : buildChatMonitorSnapshot(
+          ? await buildGlobalMonitorSnapshot(chatId, undefined, runsStore, profilesPath, titlesSyncOpts)
+          : await buildChatMonitorSnapshot(
               extractChatIdFromExtra(extra) ?? normalizeChatId(chatId),
               undefined,
               runsStore,
               profilesPath,
+              titlesSyncOpts,
             );
       return {
         content: [{ type: "text" as const, text: JSON.stringify(snapshot) }],
@@ -736,12 +1125,82 @@ export function createAgentMeshServer(opts?: {
         const effectiveScope = scope ?? "chat";
         const snapshot =
           effectiveScope === "global"
-            ? buildGlobalMonitorSnapshot(chatId, undefined, runsStore, profilesPath)
-            : buildChatMonitorSnapshot(
+            ? await buildGlobalMonitorSnapshot(
+                chatId,
+                undefined,
+                runsStore,
+                profilesPath,
+                titlesSyncOpts,
+              )
+            : await buildChatMonitorSnapshot(
                 extractChatIdFromExtra(extra) ?? normalizeChatId(chatId),
                 undefined,
                 runsStore,
                 profilesPath,
+                titlesSyncOpts,
+              );
+        return {
+          content: [{ type: "text" as const, text: JSON.stringify(snapshot) }],
+          structuredContent: snapshot,
+        };
+      } catch (error) {
+        return errorResponse(error instanceof Error ? error.message : String(error));
+      }
+    },
+  );
+
+  server.registerTool(
+    "mesh_app_rename_chat",
+    {
+      title: "Agent Mesh Rename Chat (App)",
+      description:
+        "App-only tool to set or reset a custom human-readable title for a chat ID in the monitor UI.",
+      inputSchema: {
+        chatId: z.string().min(1).describe("Chat ID to rename."),
+        title: z
+          .string()
+          .describe("New human-readable title (pass empty string to clear manual override)."),
+        scope: z
+          .enum(["chat", "global"])
+          .optional()
+          .describe('Scope for returned snapshot: "global" (default) or "chat".'),
+        selectedChatId: z
+          .string()
+          .optional()
+          .describe("Optional currently selected chat filter for global snapshots."),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async ({ chatId, title, scope, selectedChatId }, extra) => {
+      try {
+        const targetChatId = normalizeChatId(chatId);
+        if (!targetChatId || targetChatId === "__unassigned__") {
+          return errorResponse("A concrete chatId is required to rename a chat.");
+        }
+        const trimmed = title.trim();
+        let refreshOpts = titlesSyncOpts;
+        if (trimmed) {
+          setManualChatTitle(targetChatId, trimmed, { titlesPath });
+        } else {
+          clearManualChatTitle(targetChatId, { titlesPath });
+          refreshOpts = { ...titlesSyncOpts, force: true };
+        }
+        const effectiveScope = scope ?? "global";
+        const snapshot =
+          effectiveScope === "global"
+            ? await buildGlobalMonitorSnapshot(
+                selectedChatId ?? targetChatId,
+                undefined,
+                runsStore,
+                profilesPath,
+                refreshOpts,
+              )
+            : await buildChatMonitorSnapshot(
+                extractChatIdFromExtra(extra) ?? targetChatId,
+                undefined,
+                runsStore,
+                profilesPath,
+                refreshOpts,
               );
         return {
           content: [{ type: "text" as const, text: JSON.stringify(snapshot) }],
