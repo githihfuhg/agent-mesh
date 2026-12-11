@@ -68,6 +68,12 @@ const SAMPLE_PROMPTS: Array<{ id: string; label: string; role: string; prompt: s
     role: 'checker',
     prompt: 'Security review of OAuth callback handler and session cookies.',
   },
+  {
+    id: 'qa',
+    label: 'Playwright QA',
+    role: 'manual_tester',
+    prompt: 'Start the dev server, open Playwright/Chrome DevTools, and verify the login flow.',
+  },
 ];
 
 function formatShortTarget(target: RunnerTarget): string {
@@ -132,6 +138,14 @@ export function RouterView({
     }));
   };
 
+  const judgeFallbacks = router.judgeFallback ?? [];
+  const updateJudgeFallback = (updater: (prev: RunnerTarget[]) => RunnerTarget[]) => {
+    updateRouter((r) => {
+      const next = updater(r.judgeFallback ?? []);
+      return { ...r, judgeFallback: next.length > 0 ? next : undefined };
+    });
+  };
+
   const executeJudgeTest = async (promptText: string, roleName: string) => {
     if (!promptText.trim()) return;
     setRunningTest(true);
@@ -152,7 +166,8 @@ export function RouterView({
   };
 
   const handleSampleClick = (sample: (typeof SAMPLE_PROMPTS)[number]) => {
-    const targetRole = config.roles[sample.role] ? sample.role : testRole;
+    const fallbackRole = config.roles[testRole] ? testRole : roleNames[0] ?? 'coder_routine';
+    const targetRole = config.roles[sample.role] ? sample.role : fallbackRole;
     setTestRole(targetRole);
     setTestPrompt(sample.prompt);
     void executeJudgeTest(sample.prompt, targetRole);
@@ -170,6 +185,7 @@ export function RouterView({
   const matchedRouteId = React.useMemo<string | null>(() => {
     if (!testResult) return null;
     if (testResult.judge.matchedRoute === 'ui') return 'ui';
+    if (testResult.judge.matchedRoute === 'role') return null;
     const eff = testResult.judge.effectiveScore;
     if (eff >= 1 && eff <= 5) return String(eff);
     return null;
@@ -251,6 +267,16 @@ export function RouterView({
                 {judgeTimeoutSec}s timeout
               </span>
             </div>
+            {judgeFallbacks.length > 0 ? (
+              <div
+                className="mono muted"
+                style={{ fontSize: 'var(--text-xs)', overflowWrap: 'anywhere' }}
+                title={judgeFallbacks.map(formatShortTarget).join(' → ')}
+              >
+                {judgeFallbacks.length} fallback{judgeFallbacks.length === 1 ? '' : 's'}:{' '}
+                {judgeFallbacks.map(formatShortTarget).join(' → ')}
+              </div>
+            ) : null}
           </div>
 
           <div className="router-summary-col">
@@ -305,6 +331,53 @@ export function RouterView({
                 }}
               />
             </FormField>
+
+            <div className="grid gap-2 pt-3 surface-divider">
+              <div className="router-summary-head">
+                <span className="router-summary-label">Fallbacks ({judgeFallbacks.length})</span>
+                <Button
+                  ghost
+                  onClick={() => updateJudgeFallback((prev) => [...prev, defaultFallbackTarget()])}
+                >
+                  + Add fallback
+                </Button>
+              </div>
+
+              {judgeFallbacks.map((fb, idx) => (
+                <TargetControlRow
+                  key={`judge-fb-${idx}`}
+                  target={fb}
+                  providers={providers}
+                  showReorder
+                  canMoveUp={idx > 0}
+                  canMoveDown={idx < judgeFallbacks.length - 1}
+                  onMoveUp={() =>
+                    updateJudgeFallback((prev) => {
+                      const next = [...prev];
+                      if (idx > 0) {
+                        [next[idx - 1], next[idx]] = [next[idx]!, next[idx - 1]!];
+                      }
+                      return next;
+                    })
+                  }
+                  onMoveDown={() =>
+                    updateJudgeFallback((prev) => {
+                      const next = [...prev];
+                      if (idx < next.length - 1) {
+                        [next[idx], next[idx + 1]] = [next[idx + 1]!, next[idx]!];
+                      }
+                      return next;
+                    })
+                  }
+                  onChange={(nextFb) =>
+                    updateJudgeFallback((prev) =>
+                      prev.map((item, i) => (i === idx ? nextFb : item)),
+                    )
+                  }
+                  onRemove={() => updateJudgeFallback((prev) => prev.filter((_, i) => i !== idx))}
+                />
+              ))}
+            </div>
           </div>
         ) : null}
 
@@ -438,7 +511,9 @@ export function RouterView({
               <span className="tag tag-good">
                 {testResult.judge.matchedRoute === 'ui'
                   ? 'UI'
-                  : `Tier ${testResult.judge.effectiveScore}`}
+                  : testResult.judge.matchedRoute === 'role'
+                    ? 'Role'
+                    : `Tier ${testResult.judge.effectiveScore}`}
               </span>
               <span>
                 {testResult.judge.reason || 'Classified'} (raw {testResult.judge.rawScore}
