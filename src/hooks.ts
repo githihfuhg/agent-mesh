@@ -773,7 +773,7 @@ export function buildHookAdviceFromVerdict(
     // Manual QA needs a writable executor: never fall back to read-only `checker`/`research`.
     const effectiveRole = hasManualTester
       ? "manual_tester"
-      : config.roles.coder_routine?.chain?.length
+      : config.roles.coder_routine?.chain?.length && !config.roles.coder_routine.readOnly
         ? "coder_routine"
         : Object.entries(config.roles).find(
             ([, role]) => !role.readOnly && role.chain.length > 0,

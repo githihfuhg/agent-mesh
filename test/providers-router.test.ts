@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { loadProfiles, resolveRouterConfig } from "../src/config.ts";
@@ -640,35 +640,58 @@ Available models:
   });
 
   it("returns a valid judge verdict even when quota persistence is unwritable", async () => {
-    // quotaPath lives under a regular file, so any quota write fails with ENOTDIR.
-    const blockerPath = join(tempHome, "quota-not-a-dir");
-    writeFileSync(blockerPath, "blocked");
-    const unwritableQuotaPath = join(blockerPath, "quota.json");
+    // Seed a real quota file with an expired cooldown for the winning target so `recordSuccess`
+    // loads the entry and actually takes the write path, then make the parent dir read-only so
+    // that write fails - proving the router's try/catch preserves the parsed verdict.
+    const quotaDir = join(tempHome, "quota-dir");
+    mkdirSync(quotaDir, { recursive: true });
+    const unwritableQuotaPath = join(quotaDir, "quota.json");
 
     const target: RunnerTarget = { runner: "codex", model: "gpt-6.1-sol-mini" };
-    const res = await runJudgeWithFallback({
-      targets: [target],
-      prompt: "Classify task",
-      cwd: tempHome,
-      recordQuota: true,
-      quotaPath: unwritableQuotaPath,
-      parse: parseJudgeOutput,
-      runTargetFn: async (req) => ({
-        ok: true,
-        runner: req.target.runner,
-        model: req.target.model,
-        output: '{"score": 5, "category": "general", "confidence": 0.95, "risky": 0.9, "reason": "risky refactor"}',
-        durationMs: 10,
-        exitCode: 0,
-        rateLimited: false,
-        errorKind: "none" as const,
-      }),
-    });
+    const tKey = targetKey(target);
+    const expiredCooldownUntil = Date.now() - 60_000;
+    const seededState: Record<string, QuotaEntry> = {
+      [tKey]: {
+        key: tKey,
+        failures: 1,
+        cooldownUntil: expiredCooldownUntil,
+        lastError: "429 rate limited",
+        updatedAt: new Date(Date.now() - 120_000).toISOString(),
+      },
+    };
+    writeFileSync(unwritableQuotaPath, `${JSON.stringify(seededState, null, 2)}\n`, "utf8");
 
-    expect(res.parsed).not.toBeNull();
-    expect(res.parsed?.score).toBe(5);
-    expect(res.parsed?.risky).toBe(0.9);
-    expect(res.attempts.map((a) => a.outcome)).toEqual(["ok"]);
+    try {
+      chmodSync(quotaDir, 0o555);
+      const res = await runJudgeWithFallback({
+        targets: [target],
+        prompt: "Classify task",
+        cwd: tempHome,
+        recordQuota: true,
+        quotaPath: unwritableQuotaPath,
+        parse: parseJudgeOutput,
+        runTargetFn: async (req) => ({
+          ok: true,
+          runner: req.target.runner,
+          model: req.target.model,
+          output: '{"score": 5, "category": "general", "confidence": 0.95, "risky": 0.9, "reason": "risky refactor"}',
+          durationMs: 10,
+          exitCode: 0,
+          rateLimited: false,
+          errorKind: "none" as const,
+        }),
+      });
+
+      expect(res.parsed).not.toBeNull();
+      expect(res.parsed?.score).toBe(5);
+      expect(res.parsed?.risky).toBe(0.9);
+      expect(res.attempts.map((a) => a.outcome)).toEqual(["ok"]);
+      // The write must have failed, so the seeded entry is still on disk untouched.
+      expect(loadQuotaState(unwritableQuotaPath)[tKey]?.cooldownUntil).toBe(expiredCooldownUntil);
+    } finally {
+      // Restore write perms so afterEach's recursive cleanup can remove the temp dir.
+      chmodSync(quotaDir, 0o755);
+    }
   });
 
   it("classifyTask falls back to judgeFallback[0] when primary judge returns unparseable output", async () => {

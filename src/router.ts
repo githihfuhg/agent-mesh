@@ -245,7 +245,13 @@ export async function runJudgeWithFallback<T>(opts: {
   // Never burn the whole budget on a single attempt when a fallback still has to run.
   const minAttemptWindowMs =
     opts.totalTimeoutMs !== undefined
-      ? Math.min(1_000, Math.floor(opts.totalTimeoutMs * 0.2))
+      ? Math.min(
+          1_000,
+          Math.max(
+            10,
+            Math.floor(opts.totalTimeoutMs / Math.max(5, opts.targets.length * 2)),
+          ),
+        )
       : 1_000;
   const nowMs = opts.now ?? Date.now();
   const activeQuotaState: Record<string, QuotaEntry> = opts.quotaState

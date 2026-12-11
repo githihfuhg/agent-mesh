@@ -2,6 +2,7 @@ import {
   existsSync,
   mkdirSync,
   readFileSync,
+  rmSync,
   writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
@@ -361,6 +362,16 @@ export function syncOpenCodeNativeSetup(
         "Never modify release artifacts or production data; clean up background servers before reporting.",
       ].join("\n"),
     });
+  } else {
+    // Switching to a legacy profile without `manual_tester` must not leave a stale managed
+    // `mesh-tester.md` behind: remove it when agent-mesh owns the file (never touch user files).
+    const staleTesterPath = join(agentsDir, "mesh-tester.md");
+    if (
+      canSafelyOverwriteAgent(staleTesterPath, false) &&
+      existsSync(staleTesterPath)
+    ) {
+      rmSync(staleTesterPath, { force: true });
+    }
   }
 
   for (const level of ["2", "3", "4", "5"] as ScoreLevel[]) {
