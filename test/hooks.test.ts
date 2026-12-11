@@ -20,7 +20,7 @@ import { loadProfiles } from "../src/config.ts";
 import { installHooks } from "../src/installer.ts";
 import { applyPreset } from "../src/presets.ts";
 import { classifyTask } from "../src/router.ts";
-import type { RunRequest, RunResult } from "../src/types.ts";
+import type { RunRequest, RunResult, RunnerTarget } from "../src/types.ts";
 
 function makeMockJudge(jsonPayload: Record<string, unknown>) {
   let calls = 0;
@@ -1444,5 +1444,216 @@ describe("LLM-judge hooks across 4 harnesses (antigravity, codex, claude, openco
     );
     expect(score2Hydrogen.directive).toContain('role: "coder_routine"');
     expect(score2Hydrogen.directive).not.toContain("autoRoute: true");
+  });
+
+  it('parses intent "qa" and recommends mesh_delegate role manual_tester with a legacy-safe fallback', () => {
+    const parsed = parseHookJudgeOutput(
+      '{"delegate":true,"intent":"qa","score":3,"category":"general","confidence":0.86,"risky":0.2,"reason":"Playwright browser verification"}',
+    );
+    expect(parsed?.intent).toBe("qa");
+    expect(parsed?.delegate).toBe(true);
+
+    const { config } = loadProfiles(profilesFile);
+    const qaVerdict = {
+      delegate: true,
+      intent: "qa" as const,
+      score: 3 as const,
+      category: "general" as const,
+      confidence: 0.86,
+      risky: 0.2,
+      reason: "Playwright browser verification",
+      source: "judge" as const,
+    };
+
+    const advice = buildHookAdviceFromVerdict(qaVerdict, config, {}, Date.now(), "codex");
+    expect(advice.recommendedTool).toBe("mesh_delegate");
+    expect(advice.recommendedRole).toBe("manual_tester");
+    expect(advice.directive).toContain("manual_tester");
+    expect(advice.directive).toContain("deepseek-v4.1-flash");
+    expect(advice.directive).toContain("Playwright");
+    expect(advice.directive).toContain("attachments");
+
+    // Legacy configs predating roles.manual_tester must not throw and fall back to coder_routine.
+    const legacy = { ...config, roles: { ...config.roles } };
+    delete legacy.roles.manual_tester;
+    legacy.roles.coder_routine = {
+      description: "legacy coder",
+      chain: [{ runner: "codex", model: "gpt-legacy-fallback" }],
+    };
+    const legacyAdvice = buildHookAdviceFromVerdict(qaVerdict, legacy, {}, Date.now(), "codex");
+    expect(legacyAdvice.recommendedTool).toBe("mesh_delegate");
+    expect(legacyAdvice.recommendedRole).toBe("manual_tester");
+    expect(legacyAdvice.directive).toContain("gpt-legacy-fallback");
+
+    // Even without coder_routine, formatting stays clean instead of throwing.
+    const bare = { ...config, roles: {} };
+    const bareAdvice = buildHookAdviceFromVerdict(qaVerdict, bare, {}, Date.now(), "codex");
+    expect(bareAdvice.directive).toContain("manual_tester");
+    expect(bareAdvice.directive).toContain("default");
+  });
+
+  it("falls back to router.judgeFallback[0] when the primary hook judge is rate-limited and caches the winning model", async () => {
+    const cleanEnv = { AGENT_MESH_SUBAGENT: undefined, AGENT_MESH_DISABLE_HOOKS: undefined };
+    const called: RunnerTarget[] = [];
+    const runJudgeFn = async (req: RunRequest): Promise<RunResult> => {
+      called.push(req.target);
+      if (req.target.runner === "opencode") {
+        return {
+          ok: false,
+          runner: req.target.runner,
+          model: req.target.model,
+          output: "429 too many requests",
+          durationMs: 25,
+          exitCode: 1,
+          rateLimited: true,
+          errorKind: "rate_limited",
+          error: "429 too many requests",
+        };
+      }
+      return makeMockJudge({
+        delegate: true,
+        intent: "review",
+        score: 4,
+        category: "general",
+        confidence: 0.9,
+        risky: 0.2,
+        reason: "Fallback judge security audit",
+      }).fn(req);
+    };
+
+    const out = (await evaluateHookPayloadAsync(
+      "antigravity",
+      {
+        invocationNum: 0,
+        lastUserInput: "Проведи независимое ревью платёжного модуля на гонки и уязвимости",
+      },
+      {
+        env: cleanEnv,
+        profilesPath: profilesFile,
+        quotaPath: quotaFile,
+        cachePath: cacheFile,
+        runJudgeFn,
+      },
+    )) as { injectSteps?: Array<{ systemMessage?: { systemMessage?: string } }> };
+
+    expect(called).toHaveLength(2);
+    expect(called[0]!.runner).toBe("opencode");
+    expect(called[1]!.runner).toBe("antigravity");
+    const message = out.injectSteps?.[0]?.systemMessage?.systemMessage ?? "";
+    expect(message).toContain('role: "checker"');
+
+    // The cache records the winning fallback judge so classifyTask can attribute it accurately.
+    const cached = JSON.parse(readFileSync(cacheFile, "utf8")) as Array<{
+      intent?: string;
+      judgeModel?: string;
+    }>;
+    expect(cached[0]?.intent).toBe("review");
+    expect(cached[0]?.judgeModel).toBe("gemini-4-hydrogen-medium");
+  });
+
+  it("skips a primary hook judge already cooling down in quota state and uses judgeFallback[0] directly", async () => {
+    const cleanEnv = { AGENT_MESH_SUBAGENT: undefined, AGENT_MESH_DISABLE_HOOKS: undefined };
+    const now = Date.now();
+    writeFileSync(
+      quotaFile,
+      `${JSON.stringify(
+        {
+          "opencode:opencode-go/deepseek-v4.1-flash": {
+            key: "opencode:opencode-go/deepseek-v4.1-flash",
+            failures: 1,
+            cooldownUntil: now + 10 * 60_000,
+            lastError: "429 too many requests",
+            updatedAt: new Date(now).toISOString(),
+          },
+        },
+        null,
+        2,
+      )}\n`,
+      "utf8",
+    );
+
+    const called: RunnerTarget[] = [];
+    const runJudgeFn = async (req: RunRequest): Promise<RunResult> => {
+      called.push(req.target);
+      return makeMockJudge({
+        delegate: true,
+        intent: "research",
+        score: 2,
+        category: "general",
+        confidence: 0.93,
+        risky: 0.05,
+        reason: "Locate permissions logic",
+      }).fn(req);
+    };
+
+    const out = (await evaluateHookPayloadAsync(
+      "antigravity",
+      {
+        invocationNum: 0,
+        lastUserInput: "Найди где настраиваются права доступа и собери краткий отчёт",
+      },
+      {
+        env: cleanEnv,
+        profilesPath: profilesFile,
+        quotaPath: quotaFile,
+        cachePath: cacheFile,
+        now,
+        runJudgeFn,
+      },
+    )) as { injectSteps?: Array<{ systemMessage?: { systemMessage?: string } }> };
+
+    expect(called).toHaveLength(1);
+    expect(called[0]!.runner).toBe("antigravity");
+    const message = out.injectSteps?.[0]?.systemMessage?.systemMessage ?? "";
+    expect(message).toContain("mesh_research");
+  });
+
+  it("bounds hook judge fallbacks by opts.timeoutMs and fails open instead of hanging", async () => {
+    const cleanEnv = { AGENT_MESH_SUBAGENT: undefined, AGENT_MESH_DISABLE_HOOKS: undefined };
+    let calls = 0;
+    const runJudgeFn = async (req: RunRequest): Promise<RunResult> => {
+      calls += 1;
+      if (req.target.runner === "opencode") {
+        // Primary burns ~half of the total budget, then fails.
+        await new Promise((resolve) => setTimeout(resolve, 200));
+        return {
+          ok: false,
+          runner: req.target.runner,
+          model: req.target.model,
+          output: "",
+          durationMs: 200,
+          exitCode: 124,
+          rateLimited: false,
+          errorKind: "timeout",
+          error: "timed out",
+        };
+      }
+      // Fallback never resolves; the total deadline must cut it instead of hanging.
+      return new Promise<RunResult>(() => undefined);
+    };
+
+    const startedAt = Date.now();
+    const out = (await evaluateHookPayloadAsync(
+      "antigravity",
+      {
+        invocationNum: 0,
+        lastUserInput: "Migrate the payment worker queue from Redis streams to Postgres LISTEN",
+      },
+      {
+        env: cleanEnv,
+        profilesPath: profilesFile,
+        quotaPath: quotaFile,
+        cachePath: cacheFile,
+        timeoutMs: 400,
+        runJudgeFn,
+      },
+    )) as { injectSteps?: Array<{ systemMessage?: { systemMessage?: string } }> };
+    const elapsedMs = Date.now() - startedAt;
+
+    expect(calls).toBe(2);
+    expect(elapsedMs).toBeLessThan(1500);
+    // Substantive prompt -> fail-open general routing reminder, not {} and not a hang.
+    const message = out.injectSteps?.[0]?.systemMessage?.systemMessage ?? "";
+    expect(message).toContain("Active global routing");
   });
 });

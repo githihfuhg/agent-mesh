@@ -142,12 +142,13 @@ function canSafelyOverwriteAgent(filePath: string, force: boolean): boolean {
 }
 
 export function resolveNativeSubagentName(opts: {
-  intent: "research" | "ui" | "review" | "coding" | "general";
+  intent: "research" | "ui" | "review" | "qa" | "coding" | "general";
   score?: number;
 }): string {
   if (opts.intent === "research") return "mesh-research";
   if (opts.intent === "ui") return "mesh-ui";
   if (opts.intent === "review") return "mesh-checker";
+  if (opts.intent === "qa") return "mesh-tester";
   if (opts.intent === "coding" && opts.score && opts.score >= 2 && opts.score <= 5) {
     return `mesh-coder-s${opts.score}`;
   }
@@ -185,6 +186,7 @@ function renderOpenCodeInstructions(
     "- **Scoped Coding (by complexity score 2..5):** Use native `task` with `subagent_type: \"mesh-coder-s2\"` (small edits/tests), `\"mesh-coder-s3\"` (routine features), `\"mesh-coder-s4\"` (multi-file logic), or `\"mesh-coder-s5\"` (architecture/security).",
     "- **UI / Visual Design:** Use native `task` with `subagent_type: \"mesh-ui\"`.",
     "- **Code Review & Audits:** Use native `task` with `subagent_type: \"mesh-checker\"` when `mesh-checker` is primary, OR call MCP `mesh_delegate` with `role: \"checker\"` when cross-harness review (e.g. Codex CLI `gpt-6.2-sol#max`) is desired.",
+    "- **Manual QA & Test Environments (`mesh-tester`):** Use native `task` with `subagent_type: \"mesh-tester\"` for manual/interactive testing, Playwright or Chrome DevTools browser verification, spinning up local servers, and seeding fixtures; pass relevant screenshots/traces via `attachments` when delegating cross-harness with `role: \"manual_tester\"`.",
     "- **Cross-Harness Delegation & Worktrees:** Use MCP `mesh_delegate` only when delegating to an external CLI harness outside OpenCode (Codex, Antigravity, Claude Code) or when isolated `worktree: true` branch execution is needed.",
     "- **Presets:** Call MCP `mesh_presets` (`apply` / `list` / `save`) to switch between `opencode-ultra`, `antigravity-20`, `antigravity-100`, or custom presets; switching automatically updates all `@mesh-*` subagents for both CLI and Desktop.",
     "",
@@ -334,6 +336,18 @@ export function syncOpenCodeNativeSetup(
       body: [
         "You are an independent read-only code review subagent managed by agent-mesh.",
         "Never modify repository files. Report concrete bugs, race conditions, security flaws, and spec gaps with exact `path:line` citations.",
+      ].join("\n"),
+    },
+    {
+      name: "mesh-tester",
+      description:
+        "Manual QA & test-environment subagent for Playwright / Chrome DevTools browser verification, local servers, and fixture seeding.",
+      chain: config.roles.manual_tester?.chain ?? [],
+      body: [
+        "You are a manual QA and test-environment subagent managed by agent-mesh.",
+        "Drive Playwright or Chrome DevTools to verify flows in a real browser, capture screenshots/traces, and report exact repro steps with `path:line` references where relevant.",
+        "You may start and stop local test environments/servers and seed fixtures, but keep production code changes minimal and scoped to testability fixes.",
+        "Never modify release artifacts or production data; clean up background servers before reporting.",
       ].join("\n"),
     },
   ];

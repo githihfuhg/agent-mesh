@@ -24,6 +24,8 @@ import { formatPoolShortLabel } from "./quota-pools.ts";
 import {
   judgeCacheKey,
   lookupCachedJudge,
+  resolveJudgeChain,
+  runJudgeWithFallback,
   saveCachedJudge,
   type ParsedJudge,
 } from "./router.ts";
@@ -38,7 +40,7 @@ import type {
 
 export type HookHarness = "antigravity" | "claude" | "codex" | "opencode";
 
-export type HookIntent = "skip" | "ui" | "review" | "research" | "coding" | "general";
+export type HookIntent = "skip" | "ui" | "review" | "research" | "qa" | "coding" | "general";
 
 export interface HookJudgeVerdict {
   delegate: boolean;
@@ -521,13 +523,14 @@ export function buildHookJudgePrompt(prompt: string, config: ProfilesConfig): st
     '- "research": finding/searching files, dialogs, logs, context handoffs, investigating how code works, tracing bugs without asking to edit yet, summarizing docs/repos.',
     '- "ui": tasks whose PRIMARY deliverable is visual frontend design, layout, CSS/Tailwind styling, mockups, animations, or UI polish (do NOT pick "ui" just because the user mentions the word "ui" in a backend/tooling/integration request).',
     '- "review": code review, security audit, PR/diff inspection, verifying an implementation for bugs or regressions.',
+    '- "qa": manual/interactive testing, Playwright or Chrome DevTools browser verification, spinning up local test environments/servers, seeding fixtures, or routine test environment setup (do NOT pick "qa" for static code review or production feature implementation).',
     '- "coding": implementing features, fixing bugs, refactoring, migrations, config/infra/CLI/MCP changes, writing tests, or multi-step engineering requests.',
     "",
     "Complexity scale (1..5):",
     rubric,
     "",
     "Reply with a SINGLE JSON object and nothing else:",
-    '{"delegate": true|false, "intent": "skip"|"research"|"coding"|"ui"|"review", "score": 1..5, "category": "general"|"ui", "confidence": 0..1, "risky": 0..1, "title": "3-6 word chat title in same language", "reason": "short phrase"}',
+    '{"delegate": true|false, "intent": "skip"|"research"|"coding"|"ui"|"review"|"qa", "score": 1..5, "category": "general"|"ui", "confidence": 0..1, "risky": 0..1, "title": "3-6 word chat title in same language", "reason": "short phrase"}',
     "",
     `<user_message>\n${safeMessage}${truncated ? "\n[truncated]" : ""}\n</user_message>`,
   ].join("\n");
@@ -543,7 +546,7 @@ function clampUnit(value: unknown): number | null {
   return Number.isFinite(num) && num >= 0 && num <= 1 ? num : null;
 }
 
-const VALID_INTENTS = new Set<HookIntent>(["skip", "ui", "review", "research", "coding", "general"]);
+const VALID_INTENTS = new Set<HookIntent>(["skip", "ui", "review", "research", "qa", "coding", "general"]);
 
 export function parseHookJudgeOutput(text: string): HookJudgeVerdict | null {
   const start = text.indexOf("{");
@@ -599,19 +602,25 @@ export function parseHookJudgeOutput(text: string): HookJudgeVerdict | null {
   };
 }
 
-export function selectHookJudgeTarget(config: ProfilesConfig): RunnerTarget {
+export function selectHookJudgeChain(config: ProfilesConfig): RunnerTarget[] {
   const router = resolveRouterConfig(config);
-  const judge: RunnerTarget = { ...router.judge };
-  // For fast hook-time classification, drop heavy reasoning suffixes on flash models.
-  if (
-    judge.runner === "opencode" &&
-    judge.model &&
-    /flash/i.test(judge.model) &&
-    judge.variant
-  ) {
-    delete judge.variant;
-  }
-  return judge;
+  return resolveJudgeChain(router).map((target) => {
+    const judge: RunnerTarget = { ...target };
+    // For fast hook-time classification, drop heavy reasoning suffixes on flash models.
+    if (
+      judge.runner === "opencode" &&
+      judge.model &&
+      /flash/i.test(judge.model) &&
+      judge.variant
+    ) {
+      delete judge.variant;
+    }
+    return judge;
+  });
+}
+
+export function selectHookJudgeTarget(config: ProfilesConfig): RunnerTarget {
+  return selectHookJudgeChain(config)[0]!;
 }
 
 function nativeSubagentHintForHarness(harness?: HookHarness): string {
@@ -754,6 +763,38 @@ export function buildHookAdviceFromVerdict(
     };
   }
 
+  if (verdict.intent === "qa") {
+    const primaryTarget =
+      config.roles.manual_tester?.chain[0] ?? config.roles.coder_routine?.chain[0];
+    const primary = formatTarget(primaryTarget);
+    if (isOpenCodeHost && primaryTarget?.runner === "opencode") {
+      const subagent = resolveNativeSubagentName({ intent: "qa" });
+      return {
+        intent: "qa",
+        recommendedRole: subagent,
+        preferNativeSubagent: true,
+        verdict,
+        directive: `[agent-mesh judge | ${presetTag} | ${scoreTag}] Manual QA / test-environment task detected.${reasonNote} Use OpenCode's native \`task\` tool with \`subagent_type: "${subagent}"\` (read-write, pinned to ${primary}) to drive Playwright/Chrome DevTools, spin up local servers, and seed fixtures; pass \`attachments: [...]\` for screenshots, traces, or videos.${statusNote}`,
+      };
+    }
+    if (isSameExecutorModel(harness, callerModel, primaryTarget)) {
+      return {
+        intent: "qa",
+        recommendedRole: "manual_tester",
+        preferNativeSubagent: true,
+        verdict,
+        directive: `[agent-mesh judge | ${presetTag} | ${scoreTag}] Manual QA / test-environment task detected.${reasonNote} Target ${primary} matches your current executor model (${callerModel}). Prefer ${nativeHint} in read-write mode to drive Playwright/Chrome DevTools, run local servers, and seed fixtures instead of a redundant MCP subprocess.${statusNote}`,
+      };
+    }
+    return {
+      intent: "qa",
+      recommendedTool: "mesh_delegate",
+      recommendedRole: "manual_tester",
+      verdict,
+      directive: `[agent-mesh judge | ${presetTag} | ${scoreTag}] Manual QA / test-environment task detected.${reasonNote} Delegate Playwright/Chrome DevTools verification, local test-environment/server setup, and fixture seeding to \`mesh_delegate\` with \`role: "manual_tester"\` (primary: ${primary}; pass \`attachments: [...]\` for screenshots, traces, or videos).${statusNote}`,
+    };
+  }
+
   if (verdict.intent === "ui") {
     const uiTargetObj = router.uiRoute?.enabled
       ? router.uiRoute.target
@@ -826,7 +867,7 @@ export function buildHookAdviceFromVerdict(
         recommendedRole: "mesh-coder",
         preferNativeSubagent: true,
         verdict,
-        directive: `[agent-mesh judge | ${presetTag}] Active OpenCode routing: prefer OpenCode's native \`task\` subagents (\`mesh-research\`, \`mesh-coder-s2..s5\`, \`mesh-ui\`, \`mesh-checker\`) for OpenCode-hosted models; use MCP \`mesh_delegate\` only for external harnesses or isolated worktrees.${statusNote}`,
+        directive: `[agent-mesh judge | ${presetTag}] Active OpenCode routing: prefer OpenCode's native \`task\` subagents (\`mesh-research\`, \`mesh-coder-s2..s5\`, \`mesh-ui\`, \`mesh-checker\`, \`mesh-tester\`) for OpenCode-hosted models; use MCP \`mesh_delegate\` only for external harnesses or isolated worktrees.${statusNote}`,
       };
     }
     return {
@@ -834,7 +875,7 @@ export function buildHookAdviceFromVerdict(
       recommendedTool: "mesh_delegate",
       recommendedRole: router.enabled ? "auto" : "coder_routine",
       verdict,
-      directive: `[agent-mesh judge | ${presetTag}] Active global routing: offload exploration to \`mesh_research\` (${researchPrimary}), implementation to \`mesh_delegate\` (${router.enabled ? "autoRoute: true" : 'role: "coder_routine"'}; pass \`attachments: [...]\` for images/files; prefer ${nativeHint} if the target matches your own active model), and reviews to \`role: "checker"\`.${statusNote}`,
+      directive: `[agent-mesh judge | ${presetTag}] Active global routing: offload exploration to \`mesh_research\` (${researchPrimary}), implementation to \`mesh_delegate\` (${router.enabled ? "autoRoute: true" : 'role: "coder_routine"'}; pass \`attachments: [...]\` for images/files; prefer ${nativeHint} if the target matches your own active model), manual QA/test-environment work to \`mesh_delegate\` (\`role: "manual_tester"\`/\`mesh-tester\`), and reviews to \`role: "checker"\`.${statusNote}`,
     };
   }
 
@@ -1113,25 +1154,33 @@ export async function evaluateHookPayloadAsync(
     return formatHarnessHookOutput(harness, advice, chatId);
   }
 
-  // 2. Call the configured LLM judge with a strict fail-open timeout.
-  const judgeTarget = selectHookJudgeTarget(config);
+  // 2. Call the configured LLM judge chain with a strict fail-open deadline.
+  const judgeChain = selectHookJudgeChain(config);
   const judgePrompt = buildHookJudgePrompt(prompt, config);
   const runJudge = opts?.runJudgeFn ?? defaultRunTarget;
   const timeoutMs = opts?.timeoutMs ?? DEFAULT_HOOK_JUDGE_TIMEOUT_MS;
   const cwd = extractCwdFromPayload(payload);
+  const totalTimeoutMs =
+    opts?.timeoutMs ?? (judgeChain.length > 1 ? Math.max(timeoutMs, 18_000) : timeoutMs);
 
   let verdict: HookJudgeVerdict | null = null;
+  let judgeModel: string | undefined;
   try {
-    const res = await runJudge({
+    const res = await runJudgeWithFallback<HookJudgeVerdict>({
+      targets: judgeChain,
       prompt: judgePrompt,
       cwd,
-      target: judgeTarget,
-      readOnly: true,
-      timeoutMs,
+      runTargetFn: runJudge,
+      parse: parseHookJudgeOutput,
+      totalTimeoutMs,
+      defaultAttemptTimeoutMs: timeoutMs,
+      quotaState: quota,
+      now,
+      recordQuota: Boolean(opts?.quotaPath) || !opts?.runJudgeFn,
+      ...(opts?.quotaPath ? { quotaPath: opts.quotaPath } : {}),
     });
-    if (res.ok && res.output) {
-      verdict = parseHookJudgeOutput(res.output);
-    }
+    verdict = res.parsed;
+    judgeModel = res.target?.model ?? res.target?.runner;
   } catch {
     verdict = null;
   }
@@ -1158,6 +1207,7 @@ export async function evaluateHookPayloadAsync(
         delegate: verdict.delegate,
         intent: verdict.intent,
         ...(verdict.title ? { title: verdict.title } : {}),
+        ...(judgeModel ? { judgeModel } : {}),
         parsed: parsedForCache,
       },
       { ...(opts?.cachePath ? { cachePath: opts.cachePath } : {}), now },

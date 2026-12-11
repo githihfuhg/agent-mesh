@@ -140,6 +140,7 @@ describe("OpenCode native subagents, Google AI Ultra, and Desktop support", () =
       "mesh-coder",
       "mesh-ui",
       "mesh-checker",
+      "mesh-tester",
       "mesh-coder-s2",
       "mesh-coder-s3",
       "mesh-coder-s4",
@@ -155,6 +156,18 @@ describe("OpenCode native subagents, Google AI Ultra, and Desktop support", () =
     const researchMd = readFileSync(join(ocDir, "agents", "mesh-research.md"), "utf8");
     expect(researchMd).toContain("model: opencode-go/deepseek-v4.1-flash#high");
     expect(researchMd).toContain("effect: deny");
+
+    // mesh-tester is read-write (it must drive browsers/servers), pinned to OpenCode Go Flash.
+    const testerMd = readFileSync(join(ocDir, "agents", "mesh-tester.md"), "utf8");
+    expect(testerMd).toContain("mode: subagent");
+    expect(testerMd).toContain("model: opencode-go/deepseek-v4.1-flash#high");
+    expect(testerMd).not.toContain("action: write");
+    expect(testerMd).toContain("Playwright");
+    expect(testerMd).toContain("Chrome DevTools");
+
+    const instructions = readFileSync(synced.instructionsPath, "utf8");
+    expect(instructions).toContain("@mesh-tester");
+    expect(instructions).toContain("Manual QA & Test Environments");
 
     // User's custom agent untouched
     expect(readFileSync(customAgentPath, "utf8")).toContain("Keep me.");
@@ -295,5 +308,35 @@ describe("OpenCode native subagents, Google AI Ultra, and Desktop support", () =
     );
     expect(out.intent).toBe("research");
     expect(out.systemPrompt).toContain('subagent_type: "mesh-research"');
+  });
+
+  it('routes OpenCode "qa" intents to the native mesh-tester subagent', () => {
+    const profilesFile = join(tempDir, "profiles.json");
+    const applied = applyPreset("opencode-ultra", {
+      profilesPath: profilesFile,
+      userDir: join(tempDir, "presets"),
+    });
+
+    const qaAdvice = buildHookAdviceFromVerdict(
+      {
+        delegate: true,
+        intent: "qa",
+        score: 3,
+        category: "general",
+        confidence: 0.9,
+        risky: 0.2,
+        reason: "Playwright verification of the login flow",
+        source: "judge",
+      },
+      applied.config,
+      {},
+      Date.now(),
+      "opencode",
+    );
+
+    expect(qaAdvice.recommendedRole).toBe("mesh-tester");
+    expect(qaAdvice.preferNativeSubagent).toBe(true);
+    expect(qaAdvice.directive).toContain('subagent_type: "mesh-tester"');
+    expect(qaAdvice.directive).toContain("deepseek-v4.1-flash");
   });
 });
