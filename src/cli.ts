@@ -245,6 +245,8 @@ async function cmdRoute(argv: string[]) {
     cwd: process.cwd(),
     config,
     runTargetFn: defaultRunTarget,
+    quotaState: loadQuotaState(),
+    recordQuota: true,
   });
   console.log(JSON.stringify({ judge: routed.judge, selectedTarget: routed.chain[0], chain: routed.chain }, null, 2));
 }

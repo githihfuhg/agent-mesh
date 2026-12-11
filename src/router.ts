@@ -7,13 +7,15 @@ import {
   getPoolCooldownUntil,
   isCoolingDown,
   isPoolAuthBlocked,
+  isPoolLevelRateLimit,
+  loadQuotaState,
   providerKey,
   recordAuthError,
   recordRateLimit,
   recordSuccess,
   targetKey,
 } from "./quota.ts";
-import { poolIdForTarget } from "./quota-pools.ts";
+import { poolIdForTarget, poolKey } from "./quota-pools.ts";
 import type {
   JudgeSummary,
   ProfilesConfig,
@@ -43,6 +45,7 @@ export interface CachedJudgeEntry {
   delegate?: boolean;
   intent?: string;
   title?: string;
+  judgeModel?: string;
   parsed: ParsedJudge;
 }
 
@@ -236,55 +239,90 @@ export async function runJudgeWithFallback<T>(opts: {
   const startedAt = Date.now();
   const defaultAttemptTimeoutMs = opts.defaultAttemptTimeoutMs ?? 25_000;
   const nowMs = opts.now ?? Date.now();
+  const activeQuotaState: Record<string, QuotaEntry> = opts.quotaState
+    ? { ...opts.quotaState }
+    : {};
 
   for (let idx = 0; idx < opts.targets.length; idx++) {
     const target = opts.targets[idx]!;
 
-    if (opts.quotaState) {
-      const pEntry = opts.quotaState[providerKey(target)];
-      const tEntry = opts.quotaState[targetKey(target)];
-      const poolId = poolIdForTarget(target);
-      const poolAuth = isPoolAuthBlocked(poolId, opts.quotaState);
-      const authBlocked = pEntry?.authError ? pEntry : tEntry?.authError ? tEntry : poolAuth;
-      if (authBlocked) {
-        attempts.push({
-          target,
-          outcome: "skipped",
-          reason: authBlocked.lastError ?? "auth blocked",
-        });
-        continue;
-      }
+    const pEntry = activeQuotaState[providerKey(target)];
+    const tEntry = activeQuotaState[targetKey(target)];
+    const poolId = poolIdForTarget(target);
+    const poolAuth = isPoolAuthBlocked(poolId, activeQuotaState);
+    const authBlocked = pEntry?.authError ? pEntry : tEntry?.authError ? tEntry : poolAuth;
+    if (authBlocked) {
+      attempts.push({
+        target,
+        outcome: "skipped",
+        reason: authBlocked.lastError ?? "auth blocked",
+      });
+      continue;
+    }
 
-      const targetCooling = isCoolingDown(tEntry, nowMs);
-      const poolCooldownUntil = getPoolCooldownUntil(poolId, opts.quotaState, nowMs);
-      if (targetCooling || poolCooldownUntil > nowMs) {
-        attempts.push({
-          target,
-          outcome: "skipped",
-          reason: targetCooling ? "target cooling down" : "pool cooling down",
-        });
-        continue;
-      }
+    const providerCooling = isCoolingDown(pEntry, nowMs);
+    const targetCooling = isCoolingDown(tEntry, nowMs);
+    const poolCooldownUntil = getPoolCooldownUntil(poolId, activeQuotaState, nowMs);
+    if (providerCooling || targetCooling || poolCooldownUntil > nowMs) {
+      attempts.push({
+        target,
+        outcome: "skipped",
+        reason: providerCooling
+          ? "provider cooling down"
+          : targetCooling
+            ? "target cooling down"
+            : "pool cooling down",
+      });
+      continue;
     }
 
     let timeoutMs = target.timeoutMs ?? defaultAttemptTimeoutMs;
+    let remainingMs: number | undefined;
     if (opts.totalTimeoutMs !== undefined) {
       const elapsed = Date.now() - startedAt;
-      const remainingMs = opts.totalTimeoutMs - elapsed;
-      if (remainingMs < 1_000) {
+      remainingMs = opts.totalTimeoutMs - elapsed;
+      if (remainingMs <= 0 || (opts.totalTimeoutMs >= 1_000 && remainingMs < 1_000)) {
         break;
       }
       timeoutMs = Math.min(timeoutMs, remainingMs);
     }
 
     try {
-      const res = await opts.runTargetFn({
+      const runPromise = opts.runTargetFn({
         prompt: opts.prompt,
         cwd: opts.cwd,
         target,
         readOnly: true,
         timeoutMs,
       });
+
+      let res: RunResult;
+      if (remainingMs !== undefined) {
+        const deadlineSymbol = Symbol("judge-deadline");
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const deadlinePromise = new Promise<typeof deadlineSymbol>((resolve) => {
+          timer = setTimeout(() => resolve(deadlineSymbol), remainingMs);
+        });
+        runPromise.catch(() => {});
+        try {
+          const raced = await Promise.race([runPromise, deadlinePromise]);
+          if (raced === deadlineSymbol) {
+            attempts.push({
+              target,
+              outcome: "failed",
+              reason: "deadline exceeded",
+            });
+            break;
+          }
+          res = raced;
+        } finally {
+          if (timer !== undefined) {
+            clearTimeout(timer);
+          }
+        }
+      } else {
+        res = await runPromise;
+      }
 
       if (res.ok && res.output) {
         const parsed = opts.parse(res.output);
@@ -318,11 +356,46 @@ export async function runJudgeWithFallback<T>(opts: {
       }
 
       const errText = res.error ?? res.output ?? "judge execution failed";
-      if (opts.recordQuota) {
-        if (res.errorKind === "auth_error") {
-          recordAuthError(target, errText, opts.quotaPath, opts.now);
-        } else if (res.rateLimited || res.errorKind === "rate_limited") {
+      if (res.errorKind === "auth_error") {
+        if (opts.recordQuota) {
+          const entry = recordAuthError(target, errText, opts.quotaPath, opts.now);
+          activeQuotaState[entry.key] = entry;
+        } else {
+          const pKey = providerKey(target);
+          activeQuotaState[pKey] = {
+            key: pKey,
+            failures: (activeQuotaState[pKey]?.failures ?? 0) + 1,
+            cooldownUntil: 0,
+            authError: true,
+            lastError: errText.slice(0, 500),
+            updatedAt: new Date(nowMs).toISOString(),
+          };
+        }
+      } else if (res.rateLimited || res.errorKind === "rate_limited") {
+        if (opts.recordQuota) {
           recordRateLimit(target, errText, opts.quotaPath, opts.now);
+          Object.assign(activeQuotaState, loadQuotaState(opts.quotaPath));
+        } else {
+          const tKey = targetKey(target);
+          const cooldownUntil = nowMs + 5 * 60_000;
+          const updatedAt = new Date(nowMs).toISOString();
+          activeQuotaState[tKey] = {
+            key: tKey,
+            failures: (activeQuotaState[tKey]?.failures ?? 0) + 1,
+            cooldownUntil,
+            lastError: errText.slice(0, 500),
+            updatedAt,
+          };
+          if (isPoolLevelRateLimit(target, errText)) {
+            const pKey = poolKey(poolIdForTarget(target, errText));
+            activeQuotaState[pKey] = {
+              key: pKey,
+              failures: (activeQuotaState[pKey]?.failures ?? 0) + 1,
+              cooldownUntil: Math.max(activeQuotaState[pKey]?.cooldownUntil ?? 0, cooldownUntil),
+              lastError: errText.slice(0, 500),
+              updatedAt,
+            };
+          }
         }
       }
       attempts.push({
@@ -367,7 +440,7 @@ export function applyRouterPolicy(
         policyNote: "judge gave no readable answer; using role default chain",
         judgeModel,
         category: role === "ui_design" ? "ui" : "general",
-        matchedRoute: "score",
+        matchedRoute: "role",
       },
       chain: roleConfig.chain.map((t) => ({ ...t })),
     };
@@ -496,6 +569,7 @@ export async function classifyTask(opts: {
   quotaState?: Record<string, QuotaEntry>;
   recordQuota?: boolean;
   quotaPath?: string;
+  totalTimeoutMs?: number;
 }): Promise<{ judge: JudgeSummary; chain: RunnerTarget[] }> {
   const routerConfig = resolveRouterConfig(opts.config);
   const roleConfig =
@@ -522,20 +596,32 @@ export async function classifyTask(opts: {
       ...(opts.cachePath ? { cachePath: opts.cachePath } : {}),
     });
     if (cached) {
-      const applied = applyRouterPolicy(cached.parsed, roleConfig, opts.role, routerConfig);
+      const applied = applyRouterPolicy(
+        cached.parsed,
+        roleConfig,
+        opts.role,
+        routerConfig,
+        cached.judgeModel,
+      );
       applied.judge.policyNote = `${applied.judge.policyNote} (reused hook judge verdict)`;
       return applied;
     }
   }
 
   const prompt = buildJudgePrompt(opts.task, opts.role, routerConfig.scoreMap, routerConfig.uiRoute);
+  const targets = resolveJudgeChain(routerConfig);
+  const primaryTimeoutMs = routerConfig.judge.timeoutMs ?? 25_000;
+  const totalTimeoutMs =
+    opts.totalTimeoutMs ??
+    Math.max(primaryTimeoutMs, Math.min(primaryTimeoutMs * Math.max(targets.length, 1), 45_000));
   const fallbackRes = await runJudgeWithFallback({
-    targets: resolveJudgeChain(routerConfig),
+    targets,
     prompt,
     cwd: opts.cwd,
     runTargetFn: opts.runTargetFn,
     parse: parseJudgeOutput,
-    defaultAttemptTimeoutMs: routerConfig.judge.timeoutMs ?? 25_000,
+    totalTimeoutMs,
+    defaultAttemptTimeoutMs: primaryTimeoutMs,
     ...(opts.quotaState ? { quotaState: opts.quotaState } : {}),
     ...(opts.recordQuota !== undefined ? { recordQuota: opts.recordQuota } : {}),
     ...(opts.quotaPath ? { quotaPath: opts.quotaPath } : {}),
@@ -548,7 +634,7 @@ export async function classifyTask(opts: {
   if (parsed && opts.useCache) {
     saveCachedJudge(
       opts.task,
-      { parsed },
+      { parsed, ...(winningModel ? { judgeModel: winningModel } : {}) },
       { ...(opts.cachePath ? { cachePath: opts.cachePath } : {}) },
     );
   }

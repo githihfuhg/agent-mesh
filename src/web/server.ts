@@ -401,6 +401,9 @@ export async function startWebUiServer(opts?: WebUiServerOptions): Promise<WebUi
             cwd: process.cwd(),
             config: { ...config, router: resolveRouterConfig(config) },
             runTargetFn: opts?.runTargetFn ?? defaultRunTarget,
+            quotaState: loadQuotaState(customQuotaPath),
+            recordQuota: true,
+            ...(customQuotaPath ? { quotaPath: customQuotaPath } : {}),
           });
           return jsonResponse({
             judge: routed.judge,

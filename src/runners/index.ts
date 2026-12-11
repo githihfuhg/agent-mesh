@@ -173,6 +173,9 @@ export async function executeWithFallback(opts: {
       config: opts.config,
       runTargetFn: opts.judgeRunnerFn ?? runTarget,
       useCache: !opts.judgeRunnerFn && !opts.runTargetFn,
+      quotaState: loadQuotaState(opts.quotaPath),
+      recordQuota: true,
+      ...(opts.quotaPath ? { quotaPath: opts.quotaPath } : {}),
     });
     judgeSummary = routed.judge;
     chain = routed.chain;
