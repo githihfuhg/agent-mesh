@@ -800,6 +800,50 @@ Available models:
     expect(res.attempts[0]?.reason).toBe("deadline exceeded");
   });
 
+  it("runJudgeWithFallback does not emit an unhandled rejection when synchronous setup burns the deadline and the runner rejects", async () => {
+    const slowPrimary: RunnerTarget = { runner: "opencode", model: "opencode-go/sync-slow-rejecting-judge" };
+    const fallbackTarget: RunnerTarget = { runner: "antigravity", model: "gemini-4-hydrogen-low" };
+    const called: string[] = [];
+
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      const res = await runJudgeWithFallback({
+        targets: [slowPrimary, fallbackTarget],
+        prompt: "Classify task",
+        cwd: tempHome,
+        totalTimeoutMs: 60,
+        parse: parseJudgeOutput,
+        runTargetFn: (req) => {
+          called.push(req.target.model ?? req.target.runner);
+          // Burn the entire budget synchronously, then reject: without a handler attached
+          // before the deadline early-exit this rejection goes unhandled.
+          const until = Date.now() + 120;
+          while (Date.now() < until) {
+            // busy wait
+          }
+          return Promise.reject(new Error("late boom"));
+        },
+      });
+
+      // Yield to the microtask/event-loop turn that would surface a stray unhandled rejection.
+      await new Promise((resolve) => setTimeout(resolve, 20));
+
+      expect(called).toEqual([slowPrimary.model!]);
+      expect(res.parsed).toBeNull();
+      expect(res.fallbackUsed).toBe(false);
+      expect(res.attempts).toHaveLength(1);
+      expect(res.attempts[0]?.outcome).toBe("failed");
+      expect(res.attempts[0]?.reason).toBe("deadline exceeded");
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
+  });
+
   it("runJudgeWithFallback blocks same-provider/pool candidates in memory when quota persistence is unwritable", async () => {
     // quotaPath lives under a regular file, so saveQuotaState's mkdir fails with ENOTDIR.
     const blockerPath = join(tempHome, "not-a-dir");

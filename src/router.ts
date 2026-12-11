@@ -289,13 +289,16 @@ export async function runJudgeWithFallback<T>(opts: {
     }
 
     try {
-      const runPromise = opts.runTargetFn({
+      const attemptPromise = opts.runTargetFn({
         prompt: opts.prompt,
         cwd: opts.cwd,
         target,
         readOnly: true,
         timeoutMs,
       });
+      // Attach a rejection handler before any early exit below: a runner whose synchronous
+      // setup burned the deadline would otherwise leave this promise unhandled.
+      void attemptPromise.catch(() => undefined);
 
       let res: RunResult;
       if (deadlineAt !== undefined) {
@@ -315,9 +318,8 @@ export async function runJudgeWithFallback<T>(opts: {
         const deadlinePromise = new Promise<typeof deadlineSymbol>((resolve) => {
           timer = setTimeout(() => resolve(deadlineSymbol), timerMs);
         });
-        runPromise.catch(() => {});
         try {
-          const raced = await Promise.race([runPromise, deadlinePromise]);
+          const raced = await Promise.race([attemptPromise, deadlinePromise]);
           if (raced === deadlineSymbol) {
             attempts.push({
               target,
@@ -342,7 +344,7 @@ export async function runJudgeWithFallback<T>(opts: {
           }
         }
       } else {
-        res = await runPromise;
+        res = await attemptPromise;
       }
 
       if (res.ok && res.output) {
