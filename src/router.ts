@@ -3,9 +3,21 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { deduplicateTargets, resolveRouterConfig } from "./config.ts";
 import { hookJudgeCachePath } from "./paths.ts";
+import {
+  getPoolCooldownUntil,
+  isCoolingDown,
+  isPoolAuthBlocked,
+  providerKey,
+  recordAuthError,
+  recordRateLimit,
+  recordSuccess,
+  targetKey,
+} from "./quota.ts";
+import { poolIdForTarget } from "./quota-pools.ts";
 import type {
   JudgeSummary,
   ProfilesConfig,
+  QuotaEntry,
   RoleConfig,
   RouterConfig,
   RunRequest,
@@ -192,13 +204,157 @@ export function parseJudgeOutput(text: string): ParsedJudge | null {
   };
 }
 
+export interface JudgeFallbackAttempt {
+  target: RunnerTarget;
+  outcome: "ok" | "failed" | "invalid_output" | "skipped";
+  reason?: string;
+}
+
+export function resolveJudgeChain(routerConfig: RouterConfig): RunnerTarget[] {
+  return deduplicateTargets([routerConfig.judge, ...(routerConfig.judgeFallback ?? [])]);
+}
+
+export async function runJudgeWithFallback<T>(opts: {
+  targets: RunnerTarget[];
+  prompt: string;
+  cwd: string;
+  runTargetFn: (req: RunRequest) => Promise<RunResult>;
+  parse: (output: string) => T | null;
+  totalTimeoutMs?: number;
+  defaultAttemptTimeoutMs?: number;
+  quotaState?: Record<string, QuotaEntry>;
+  now?: number;
+  recordQuota?: boolean;
+  quotaPath?: string;
+}): Promise<{
+  parsed: T | null;
+  target?: RunnerTarget;
+  fallbackUsed: boolean;
+  attempts: JudgeFallbackAttempt[];
+}> {
+  const attempts: JudgeFallbackAttempt[] = [];
+  const startedAt = Date.now();
+  const defaultAttemptTimeoutMs = opts.defaultAttemptTimeoutMs ?? 25_000;
+  const nowMs = opts.now ?? Date.now();
+
+  for (let idx = 0; idx < opts.targets.length; idx++) {
+    const target = opts.targets[idx]!;
+
+    if (opts.quotaState) {
+      const pEntry = opts.quotaState[providerKey(target)];
+      const tEntry = opts.quotaState[targetKey(target)];
+      const poolId = poolIdForTarget(target);
+      const poolAuth = isPoolAuthBlocked(poolId, opts.quotaState);
+      const authBlocked = pEntry?.authError ? pEntry : tEntry?.authError ? tEntry : poolAuth;
+      if (authBlocked) {
+        attempts.push({
+          target,
+          outcome: "skipped",
+          reason: authBlocked.lastError ?? "auth blocked",
+        });
+        continue;
+      }
+
+      const targetCooling = isCoolingDown(tEntry, nowMs);
+      const poolCooldownUntil = getPoolCooldownUntil(poolId, opts.quotaState, nowMs);
+      if (targetCooling || poolCooldownUntil > nowMs) {
+        attempts.push({
+          target,
+          outcome: "skipped",
+          reason: targetCooling ? "target cooling down" : "pool cooling down",
+        });
+        continue;
+      }
+    }
+
+    let timeoutMs = target.timeoutMs ?? defaultAttemptTimeoutMs;
+    if (opts.totalTimeoutMs !== undefined) {
+      const elapsed = Date.now() - startedAt;
+      const remainingMs = opts.totalTimeoutMs - elapsed;
+      if (remainingMs < 1_000) {
+        break;
+      }
+      timeoutMs = Math.min(timeoutMs, remainingMs);
+    }
+
+    try {
+      const res = await opts.runTargetFn({
+        prompt: opts.prompt,
+        cwd: opts.cwd,
+        target,
+        readOnly: true,
+        timeoutMs,
+      });
+
+      if (res.ok && res.output) {
+        const parsed = opts.parse(res.output);
+        if (parsed !== null) {
+          if (opts.recordQuota) {
+            recordSuccess(target, opts.quotaPath, opts.now);
+          }
+          attempts.push({ target, outcome: "ok" });
+          return {
+            parsed,
+            target,
+            fallbackUsed: idx > 0,
+            attempts,
+          };
+        }
+        attempts.push({
+          target,
+          outcome: "invalid_output",
+          reason: "unparseable judge output",
+        });
+        continue;
+      }
+
+      if (res.ok && !res.output) {
+        attempts.push({
+          target,
+          outcome: "invalid_output",
+          reason: "empty judge output",
+        });
+        continue;
+      }
+
+      const errText = res.error ?? res.output ?? "judge execution failed";
+      if (opts.recordQuota) {
+        if (res.errorKind === "auth_error") {
+          recordAuthError(target, errText, opts.quotaPath, opts.now);
+        } else if (res.rateLimited || res.errorKind === "rate_limited") {
+          recordRateLimit(target, errText, opts.quotaPath, opts.now);
+        }
+      }
+      attempts.push({
+        target,
+        outcome: "failed",
+        reason: errText.slice(0, 200),
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      attempts.push({
+        target,
+        outcome: "failed",
+        reason: msg.slice(0, 200),
+      });
+    }
+  }
+
+  return {
+    parsed: null,
+    fallbackUsed: false,
+    attempts,
+  };
+}
+
 export function applyRouterPolicy(
   parsed: ParsedJudge | null,
   roleConfig: RoleConfig,
   role: string,
   routerConfig: RouterConfig,
+  judgeModelOverride?: string,
 ): { judge: JudgeSummary; chain: RunnerTarget[] } {
-  const judgeModel = routerConfig.judge.model ?? routerConfig.judge.runner;
+  const judgeModel = judgeModelOverride ?? routerConfig.judge.model ?? routerConfig.judge.runner;
 
   if (!parsed) {
     return {
@@ -227,6 +383,23 @@ export function applyRouterPolicy(
       effectiveScore = 5;
       notes.push(`escalated to 5 (risky=${parsed.risky.toFixed(2)})`);
     }
+  }
+
+  if (role === "manual_tester" && !highRiskEscalated) {
+    return {
+      judge: {
+        rawScore: parsed.score,
+        effectiveScore: parsed.score,
+        confidence: parsed.confidence,
+        risky: parsed.risky,
+        reason: parsed.reason,
+        policyNote: "manual_tester role preserved",
+        judgeModel,
+        category: parsed.category,
+        matchedRoute: "role",
+      },
+      chain: roleConfig.chain.map((t) => ({ ...t })),
+    };
   }
 
   const isChecker = Boolean(roleConfig.neverDowngrade || role === "checker");
@@ -320,6 +493,9 @@ export async function classifyTask(opts: {
   runTargetFn: (req: RunRequest) => Promise<RunResult>;
   cachePath?: string;
   useCache?: boolean;
+  quotaState?: Record<string, QuotaEntry>;
+  recordQuota?: boolean;
+  quotaPath?: string;
 }): Promise<{ judge: JudgeSummary; chain: RunnerTarget[] }> {
   const routerConfig = resolveRouterConfig(opts.config);
   const roleConfig =
@@ -353,15 +529,22 @@ export async function classifyTask(opts: {
   }
 
   const prompt = buildJudgePrompt(opts.task, opts.role, routerConfig.scoreMap, routerConfig.uiRoute);
-  const judgeResult = await opts.runTargetFn({
+  const fallbackRes = await runJudgeWithFallback({
+    targets: resolveJudgeChain(routerConfig),
     prompt,
     cwd: opts.cwd,
-    target: routerConfig.judge,
-    readOnly: true,
-    timeoutMs: routerConfig.judge.timeoutMs ?? 25_000,
+    runTargetFn: opts.runTargetFn,
+    parse: parseJudgeOutput,
+    defaultAttemptTimeoutMs: routerConfig.judge.timeoutMs ?? 25_000,
+    ...(opts.quotaState ? { quotaState: opts.quotaState } : {}),
+    ...(opts.recordQuota !== undefined ? { recordQuota: opts.recordQuota } : {}),
+    ...(opts.quotaPath ? { quotaPath: opts.quotaPath } : {}),
   });
 
-  const parsed = judgeResult.ok ? parseJudgeOutput(judgeResult.output) : null;
+  const parsed = fallbackRes.parsed;
+  const winningModel = fallbackRes.target
+    ? (fallbackRes.target.model ?? fallbackRes.target.runner)
+    : undefined;
   if (parsed && opts.useCache) {
     saveCachedJudge(
       opts.task,
@@ -369,5 +552,5 @@ export async function classifyTask(opts: {
       { ...(opts.cachePath ? { cachePath: opts.cachePath } : {}) },
     );
   }
-  return applyRouterPolicy(parsed, roleConfig, opts.role, routerConfig);
+  return applyRouterPolicy(parsed, roleConfig, opts.role, routerConfig, winningModel);
 }

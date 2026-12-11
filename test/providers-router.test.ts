@@ -13,13 +13,20 @@ import {
   orderTargetsByHealth,
   providerKey,
   recordAuthError,
+  targetKey,
 } from "../src/quota.ts";
-import { applyRouterPolicy, parseJudgeOutput } from "../src/router.ts";
+import {
+  applyRouterPolicy,
+  classifyTask,
+  parseJudgeOutput,
+  resolveJudgeChain,
+  runJudgeWithFallback,
+} from "../src/router.ts";
 import { buildAntigravityRunArgs, parseAgyJsonOutput, parseAgyModelsOutput } from "../src/runners/antigravity.ts";
 import { parseCodexJsonOutput } from "../src/runners/codex.ts";
 import { executeWithFallback } from "../src/runners/index.ts";
 import { classifyRunResult } from "../src/runners/shared.ts";
-import type { RunnerTarget } from "../src/types.ts";
+import type { QuotaEntry, RoleConfig, RunnerTarget } from "../src/types.ts";
 
 describe("providers, auth errors & complexity router", () => {
   let tempHome = "";
@@ -475,5 +482,242 @@ Available models:
     const progressOnly = parseCodexJsonOutput(JSON.stringify({ type: "turn.started" }));
     expect(progressOnly.sawJson).toBe(true);
     expect(progressOnly.text).toBe("");
+  });
+
+  it("classifyTask falls back to judgeFallback[0] on rate-limited primary and records winning judgeModel", async () => {
+    const { config } = loadProfiles(exampleProfilesPath());
+    const primary: RunnerTarget = { runner: "opencode", model: "opencode-go/primary-judge" };
+    const fallback1: RunnerTarget = { runner: "antigravity", model: "gemini-4-hydrogen-low" };
+    const customConfig = {
+      ...config,
+      router: {
+        ...resolveRouterConfig(config),
+        judge: primary,
+        judgeFallback: [fallback1],
+      },
+    };
+
+    const calledModels: string[] = [];
+    const routed = await classifyTask({
+      task: "Add a simple helper function",
+      role: "coder_routine",
+      cwd: tempHome,
+      config: customConfig,
+      runTargetFn: async (req) => {
+        calledModels.push(req.target.model ?? req.target.runner);
+        if (req.target.model === primary.model) {
+          return {
+            ok: false,
+            runner: req.target.runner,
+            model: req.target.model,
+            output: "",
+            durationMs: 25,
+            exitCode: 1,
+            rateLimited: true,
+            errorKind: "rate_limited",
+            error: "429 Too Many Requests",
+          };
+        }
+        return {
+          ok: true,
+          runner: req.target.runner,
+          model: req.target.model,
+          output: '{"score": 2, "category": "general", "confidence": 0.9, "risky": 0.1, "reason": "small helper"}',
+          durationMs: 30,
+          exitCode: 0,
+          rateLimited: false,
+          errorKind: "none",
+        };
+      },
+    });
+
+    expect(calledModels).toEqual([primary.model!, fallback1.model!]);
+    expect(routed.judge.effectiveScore).toBe(2);
+    expect(routed.judge.judgeModel).toBe(fallback1.model);
+  });
+
+  it("classifyTask falls back to judgeFallback[0] when primary judge returns unparseable output", async () => {
+    const { config } = loadProfiles(exampleProfilesPath());
+    const primary: RunnerTarget = { runner: "opencode", model: "opencode-go/primary-judge" };
+    const fallback1: RunnerTarget = { runner: "codex", model: "gpt-6.1-sol-mini" };
+    const customConfig = {
+      ...config,
+      router: {
+        ...resolveRouterConfig(config),
+        judge: primary,
+        judgeFallback: [fallback1],
+      },
+    };
+
+    const calledModels: string[] = [];
+    const routed = await classifyTask({
+      task: "Refactor config parser",
+      role: "coder_routine",
+      cwd: tempHome,
+      config: customConfig,
+      runTargetFn: async (req) => {
+        calledModels.push(req.target.model ?? req.target.runner);
+        if (req.target.model === primary.model) {
+          return {
+            ok: true,
+            runner: req.target.runner,
+            model: req.target.model,
+            output: "not valid json",
+            durationMs: 20,
+            exitCode: 0,
+            rateLimited: false,
+            errorKind: "none",
+          };
+        }
+        return {
+          ok: true,
+          runner: req.target.runner,
+          model: req.target.model,
+          output: '{"score": 3, "category": "general", "confidence": 0.85, "risky": 0.2, "reason": "moderate refactor"}',
+          durationMs: 25,
+          exitCode: 0,
+          rateLimited: false,
+          errorKind: "none",
+        };
+      },
+    });
+
+    expect(calledModels).toEqual([primary.model!, fallback1.model!]);
+    expect(routed.judge.effectiveScore).toBe(3);
+    expect(routed.judge.judgeModel).toBe(fallback1.model);
+  });
+
+  it("runJudgeWithFallback skips cooling/auth-blocked targets without calling runTargetFn and fails open when all are blocked", async () => {
+    const now = 1_700_000_000_000;
+    const primary: RunnerTarget = { runner: "opencode", model: "opencode-go/mimo-v2-pro" };
+    const authBlockedTarget: RunnerTarget = { runner: "codex", model: "gpt-6.1-sol" };
+    const healthyTarget: RunnerTarget = { runner: "antigravity", model: "gemini-4-hydrogen-low" };
+
+    const quotaState: Record<string, QuotaEntry> = {
+      [targetKey(primary)]: {
+        key: targetKey(primary),
+        failures: 1,
+        cooldownUntil: now + 60_000,
+        lastError: "429 Too Many Requests",
+        updatedAt: new Date(now).toISOString(),
+      },
+      [providerKey(authBlockedTarget)]: {
+        key: providerKey(authBlockedTarget),
+        failures: 1,
+        cooldownUntil: 0,
+        authError: true,
+        authFixCommand: "codex login",
+        lastError: "401 Unauthorized",
+        updatedAt: new Date(now).toISOString(),
+      },
+    };
+
+    const called: string[] = [];
+    const res = await runJudgeWithFallback({
+      targets: [primary, authBlockedTarget, healthyTarget],
+      prompt: "Classify task",
+      cwd: tempHome,
+      quotaState,
+      now,
+      parse: parseJudgeOutput,
+      runTargetFn: async (req) => {
+        called.push(`${req.target.runner}:${req.target.model}`);
+        return {
+          ok: true,
+          runner: req.target.runner,
+          model: req.target.model,
+          output: '{"score": 2, "category": "general", "confidence": 0.9, "risky": 0.1, "reason": "simple"}',
+          durationMs: 15,
+          exitCode: 0,
+          rateLimited: false,
+          errorKind: "none",
+        };
+      },
+    });
+
+    expect(called).toEqual(["antigravity:gemini-4-hydrogen-low"]);
+    expect(res.parsed?.score).toBe(2);
+    expect(res.target).toEqual(healthyTarget);
+    expect(res.fallbackUsed).toBe(true);
+    expect(res.attempts.map((a) => a.outcome)).toEqual(["skipped", "skipped", "ok"]);
+
+    // All candidates blocked/cooling -> fails open with parsed: null
+    const calledWhenAllBlocked: string[] = [];
+    const allBlocked = await runJudgeWithFallback({
+      targets: [primary, authBlockedTarget],
+      prompt: "Classify task",
+      cwd: tempHome,
+      quotaState,
+      now,
+      parse: parseJudgeOutput,
+      runTargetFn: async (req) => {
+        calledWhenAllBlocked.push(`${req.target.runner}:${req.target.model}`);
+        return {
+          ok: true,
+          runner: req.target.runner,
+          model: req.target.model,
+          output: '{"score": 1}',
+          durationMs: 10,
+          exitCode: 0,
+          rateLimited: false,
+          errorKind: "none",
+        };
+      },
+    });
+
+    expect(calledWhenAllBlocked).toEqual([]);
+    expect(allBlocked.parsed).toBeNull();
+    expect(allBlocked.fallbackUsed).toBe(false);
+    expect(allBlocked.attempts.map((a) => a.outcome)).toEqual(["skipped", "skipped"]);
+
+    // resolveJudgeChain deduplicates primary + judgeFallback
+    const { config } = loadProfiles(exampleProfilesPath());
+    const baseRouter = resolveRouterConfig(config);
+    const deduped = resolveJudgeChain({
+      ...baseRouter,
+      judge: primary,
+      judgeFallback: [primary, healthyTarget, healthyTarget],
+    });
+    expect(deduped).toEqual([primary, healthyTarget]);
+  });
+
+  it("applyRouterPolicy preserves manual_tester chain for normal/UI/low-confidence tasks and escalates high-risk tasks to Tier 5", () => {
+    const { config } = loadProfiles(exampleProfilesPath());
+    const router = resolveRouterConfig(config);
+    const manualTesterRole: RoleConfig = {
+      description: "Cheap Playwright/browser manual tester",
+      chain: [
+        { runner: "opencode", model: "opencode-go/glm-5", variant: "medium" },
+        { runner: "antigravity", model: "gemini-4-hydrogen-low" },
+      ],
+    };
+
+    const customUiRouter = {
+      ...router,
+      uiRoute: {
+        ...router.uiRoute!,
+        enabled: true,
+        target: { runner: "antigravity" as const, model: "gemini-pro-ui", variant: "high" as const },
+      },
+    };
+
+    // Normal/low-confidence/UI-like Playwright task -> stays on manual_tester chain
+    const uiPlaywright = parseJudgeOutput(
+      '{"score": 3, "category": "ui", "confidence": 0.4, "risky": 0.1, "reason": "click through checkout UI in Playwright"}',
+    );
+    const preserved = applyRouterPolicy(uiPlaywright, manualTesterRole, "manual_tester", customUiRouter);
+    expect(preserved.judge.matchedRoute).toBe("role");
+    expect(preserved.judge.effectiveScore).toBe(3);
+    expect(preserved.judge.policyNote).toBe("manual_tester role preserved");
+    expect(preserved.chain).toEqual(manualTesterRole.chain);
+
+    // High-risk task -> escalates to Tier 5
+    const highRisk = parseJudgeOutput(
+      '{"score": 3, "category": "ui", "confidence": 0.8, "risky": 0.9, "reason": "production billing live transaction test"}',
+    );
+    const escalated = applyRouterPolicy(highRisk, manualTesterRole, "manual_tester", customUiRouter);
+    expect(escalated.judge.effectiveScore).toBe(5);
+    expect(escalated.judge.matchedRoute).toBe("score");
+    expect(escalated.chain[0]?.model).toBe(customUiRouter.scoreMap["5"].target.model);
   });
 });
