@@ -30,6 +30,69 @@ export function parseAgyModelsOutput(stdout: string): string[] {
   return models;
 }
 
+function finiteNonNeg(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined;
+}
+
+function asObj(value: unknown): Record<string, unknown> | undefined {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : undefined;
+}
+
+function extractAgyUsage(parsed: Record<string, unknown>): RunUsage | undefined {
+  const resultObj = asObj(parsed.result);
+  const rawUsage = asObj(parsed.usage) ?? asObj(resultObj?.usage);
+  const inputTokens = finiteNonNeg(rawUsage?.input_tokens) ?? finiteNonNeg(rawUsage?.inputTokens);
+  const outputTokens =
+    finiteNonNeg(rawUsage?.output_tokens) ?? finiteNonNeg(rawUsage?.outputTokens);
+  const reasoningTokens =
+    finiteNonNeg(rawUsage?.thinking_tokens) ??
+    finiteNonNeg(rawUsage?.reasoning_tokens) ??
+    finiteNonNeg(rawUsage?.reasoningTokens);
+  const cacheReadTokens =
+    finiteNonNeg(rawUsage?.cache_read_tokens) ??
+    finiteNonNeg(rawUsage?.cacheReadTokens) ??
+    finiteNonNeg(rawUsage?.cache_read_input_tokens);
+  const cacheWriteTokens =
+    finiteNonNeg(rawUsage?.cache_write_tokens) ??
+    finiteNonNeg(rawUsage?.cacheWriteTokens) ??
+    finiteNonNeg(rawUsage?.cache_creation_input_tokens);
+  const totalTokensRaw =
+    finiteNonNeg(rawUsage?.total_tokens) ?? finiteNonNeg(rawUsage?.totalTokens);
+  const costUsd = finiteNonNeg(parsed.total_cost_usd) ?? finiteNonNeg(resultObj?.total_cost_usd);
+
+  // agy reports thinking_tokens inside output_tokens and cache_read inside input_tokens,
+  // so fallback total must not re-add reasoningTokens or cacheReadTokens.
+  const computedTotal =
+    totalTokensRaw ??
+    (inputTokens !== undefined || outputTokens !== undefined
+      ? (inputTokens ?? 0) + (outputTokens ?? 0)
+      : undefined);
+
+  if (
+    inputTokens === undefined &&
+    outputTokens === undefined &&
+    reasoningTokens === undefined &&
+    cacheReadTokens === undefined &&
+    cacheWriteTokens === undefined &&
+    computedTotal === undefined &&
+    costUsd === undefined
+  ) {
+    return undefined;
+  }
+
+  return {
+    ...(inputTokens !== undefined ? { inputTokens } : {}),
+    ...(outputTokens !== undefined ? { outputTokens } : {}),
+    ...(reasoningTokens !== undefined && reasoningTokens > 0 ? { reasoningTokens } : {}),
+    ...(cacheReadTokens !== undefined && cacheReadTokens > 0 ? { cacheReadTokens } : {}),
+    ...(cacheWriteTokens !== undefined && cacheWriteTokens > 0 ? { cacheWriteTokens } : {}),
+    ...(computedTotal !== undefined && computedTotal > 0 ? { totalTokens: computedTotal } : {}),
+    ...(costUsd !== undefined ? { costUsd } : {}),
+  };
+}
+
 export function parseAgyJsonOutput(stdout: string): {
   text: string;
   usage?: RunUsage;
@@ -50,86 +113,41 @@ export function parseAgyJsonOutput(stdout: string): {
             ? parsed.response
             : trimmed;
     const isError = parsed.is_error === true || parsed.error !== undefined;
-    const rawUsage =
-      parsed.usage && typeof parsed.usage === "object"
-        ? (parsed.usage as Record<string, unknown>)
-        : undefined;
-    const inputTokens =
-      typeof rawUsage?.input_tokens === "number"
-        ? rawUsage.input_tokens
-        : typeof rawUsage?.inputTokens === "number"
-          ? rawUsage.inputTokens
-          : undefined;
-    const outputTokens =
-      typeof rawUsage?.output_tokens === "number"
-        ? rawUsage.output_tokens
-        : typeof rawUsage?.outputTokens === "number"
-          ? rawUsage.outputTokens
-          : undefined;
-    const reasoningTokens =
-      typeof rawUsage?.thinking_tokens === "number"
-        ? rawUsage.thinking_tokens
-        : typeof rawUsage?.reasoning_tokens === "number"
-          ? rawUsage.reasoning_tokens
-          : undefined;
-    const cacheReadTokens =
-      typeof rawUsage?.cache_read_tokens === "number"
-        ? rawUsage.cache_read_tokens
-        : typeof rawUsage?.cacheReadTokens === "number"
-          ? rawUsage.cacheReadTokens
-          : undefined;
-    const totalTokensRaw =
-      typeof rawUsage?.total_tokens === "number"
-        ? rawUsage.total_tokens
-        : typeof rawUsage?.totalTokens === "number"
-          ? rawUsage.totalTokens
-          : undefined;
-    const costUsd =
-      typeof parsed.total_cost_usd === "number" ? parsed.total_cost_usd : undefined;
+    const usage = extractAgyUsage(parsed);
 
-    const computedTotal =
-      totalTokensRaw ??
-      (inputTokens !== undefined || outputTokens !== undefined
-        ? (inputTokens ?? 0) + (outputTokens ?? 0) + (reasoningTokens ?? 0) + (cacheReadTokens ?? 0)
-        : undefined);
-
-    const usage: RunUsage | undefined =
-      inputTokens !== undefined ||
-      outputTokens !== undefined ||
-      reasoningTokens !== undefined ||
-      cacheReadTokens !== undefined ||
-      computedTotal !== undefined ||
-      costUsd !== undefined
-        ? {
-            ...(inputTokens !== undefined ? { inputTokens } : {}),
-            ...(outputTokens !== undefined ? { outputTokens } : {}),
-            ...(reasoningTokens !== undefined && reasoningTokens > 0 ? { reasoningTokens } : {}),
-            ...(cacheReadTokens !== undefined && cacheReadTokens > 0 ? { cacheReadTokens } : {}),
-            ...(computedTotal !== undefined && computedTotal > 0 ? { totalTokens: computedTotal } : {}),
-            ...(costUsd !== undefined ? { costUsd } : {}),
-          }
-        : undefined;
-
-    return { text, usage, isError, raw: parsed };
+    return { text, ...(usage ? { usage } : {}), isError, raw: parsed };
   } catch {
     // Support stream-json NDJSON fallback
     const lines = trimmed.split(/\r?\n/);
     const chunks: string[] = [];
     const events: unknown[] = [];
     let isError = false;
+    let lastUsage: RunUsage | undefined;
     for (const line of lines) {
       try {
         const obj = JSON.parse(line) as Record<string, unknown>;
         events.push(obj);
         if (obj.is_error === true || obj.type === "error") isError = true;
         if (typeof obj.result === "string") chunks.push(obj.result);
-        else if (typeof obj.text === "string") chunks.push(obj.text);
+        else if (typeof asObj(obj.result)?.text === "string") {
+          chunks.push(asObj(obj.result)!.text as string);
+        } else if (typeof obj.text === "string") chunks.push(obj.text);
+        const u = extractAgyUsage(obj);
+        if (u) {
+          // Merge so a cost-only trailing event cannot erase an earlier token breakdown.
+          lastUsage = lastUsage ? { ...lastUsage, ...u } : u;
+        }
       } catch {
         // Ignore non-JSON lines.
       }
     }
     if (events.length > 0) {
-      return { text: chunks.join("").trim() || trimmed, isError, raw: events };
+      return {
+        text: chunks.join("").trim() || trimmed,
+        ...(lastUsage ? { usage: lastUsage } : {}),
+        isError,
+        raw: events,
+      };
     }
     return { text: trimmed, isError: false };
   }

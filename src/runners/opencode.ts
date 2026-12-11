@@ -30,17 +30,142 @@ function extractTextFromContent(content: unknown): string {
     .join("");
 }
 
+interface OpenCodeTokenAccumulator {
+  inputTokens: number;
+  outputTokens: number;
+  reasoningTokens: number;
+  cacheReadTokens: number;
+  cacheWriteTokens: number;
+  reportedTotalOnly: number;
+  sawUsage: boolean;
+}
+
+function createTokenAccumulator(): OpenCodeTokenAccumulator {
+  return {
+    inputTokens: 0,
+    outputTokens: 0,
+    reasoningTokens: 0,
+    cacheReadTokens: 0,
+    cacheWriteTokens: 0,
+    reportedTotalOnly: 0,
+    sawUsage: false,
+  };
+}
+
+function finiteNonNeg(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined;
+}
+
+function accumulateOpenCodeTokens(
+  acc: OpenCodeTokenAccumulator,
+  tokens: Record<string, unknown>,
+): void {
+  const inp =
+    finiteNonNeg(tokens.input) ??
+    finiteNonNeg(tokens.input_tokens) ??
+    finiteNonNeg(tokens.inputTokens);
+  const out =
+    finiteNonNeg(tokens.output) ??
+    finiteNonNeg(tokens.output_tokens) ??
+    finiteNonNeg(tokens.outputTokens);
+  const reasoning =
+    finiteNonNeg(tokens.reasoning) ??
+    finiteNonNeg(tokens.reasoning_tokens) ??
+    finiteNonNeg(tokens.reasoningTokens);
+  const cacheObj = asRecord(tokens.cache);
+  const cacheRead =
+    finiteNonNeg(cacheObj?.read) ??
+    finiteNonNeg(tokens.cache_read_tokens) ??
+    finiteNonNeg(tokens.cacheReadTokens) ??
+    finiteNonNeg(tokens.cache_read_input_tokens);
+  const cacheWrite =
+    finiteNonNeg(cacheObj?.write) ??
+    finiteNonNeg(tokens.cache_write_tokens) ??
+    finiteNonNeg(tokens.cacheWriteTokens) ??
+    finiteNonNeg(tokens.cache_creation_input_tokens);
+  const reportedTotal =
+    finiteNonNeg(tokens.total) ??
+    finiteNonNeg(tokens.total_tokens) ??
+    finiteNonNeg(tokens.totalTokens);
+
+  const hasBreakdown =
+    inp !== undefined ||
+    out !== undefined ||
+    reasoning !== undefined ||
+    cacheRead !== undefined ||
+    cacheWrite !== undefined;
+
+  if (!hasBreakdown) {
+    if (reportedTotal !== undefined && reportedTotal > 0) {
+      acc.reportedTotalOnly += reportedTotal;
+      acc.sawUsage = true;
+    }
+    return;
+  }
+
+  const rawIn = inp ?? 0;
+  const rawOut = out ?? 0;
+  const r = reasoning ?? 0;
+  const cRead = cacheRead ?? 0;
+  const cWrite = cacheWrite ?? 0;
+
+  // Canonical RunUsage uses inclusive inputTokens (uncached + cacheRead + cacheWrite)
+  // and inclusive outputTokens (visible + reasoning). OpenCode normally emits exclusive
+  // input/output/reasoning/cache fields; check `reportedTotal` when present so providers
+  // that already include reasoning or cache in input/output are never double-counted.
+  const sumAllInclusive = rawIn + rawOut;
+  const sumReasoningInsideOut = rawIn + rawOut + cRead + cWrite;
+  const sumCacheInsideIn = rawIn + rawOut + r;
+
+  let stepIn: number;
+  let stepOut: number;
+  if (
+    reportedTotal !== undefined &&
+    reportedTotal > 0 &&
+    reportedTotal === sumAllInclusive &&
+    (cRead > 0 || cWrite > 0 || r > 0)
+  ) {
+    stepIn = rawIn;
+    stepOut = rawOut;
+  } else if (
+    reportedTotal !== undefined &&
+    reportedTotal > 0 &&
+    reportedTotal === sumReasoningInsideOut &&
+    r > 0
+  ) {
+    stepIn = rawIn + cRead + cWrite;
+    stepOut = rawOut;
+  } else if (
+    reportedTotal !== undefined &&
+    reportedTotal > 0 &&
+    reportedTotal === sumCacheInsideIn &&
+    (cRead > 0 || cWrite > 0)
+  ) {
+    stepIn = rawIn;
+    stepOut = rawOut + r;
+  } else {
+    stepIn = rawIn + cRead + cWrite;
+    stepOut = rawOut + r;
+  }
+
+  acc.inputTokens += stepIn;
+  acc.outputTokens += stepOut;
+  acc.reasoningTokens += r;
+  acc.cacheReadTokens += cRead;
+  acc.cacheWriteTokens += cWrite;
+  acc.sawUsage = true;
+}
+
 export function parseOpenCodeJsonEvents(stdout: string): ParsedOpenCodeEvents {
   const events: unknown[] = [];
   const textChunks: string[] = [];
   const errorChunks: string[] = [];
-  let inputTokens = 0;
-  let outputTokens = 0;
-  let reasoningTokens = 0;
-  let cacheReadTokens = 0;
-  let costUsd = 0;
-  let sawUsage = false;
-  let sawCost = false;
+  const stepAcc = createTokenAccumulator();
+  const fallbackAcc = createTokenAccumulator();
+  let stepCostUsd = 0;
+  let fallbackCostUsd = 0;
+  let sawStepCost = false;
+  let sawFallbackCost = false;
 
   const lines = stdout.split(/\r?\n/);
   for (const rawLine of lines) {
@@ -87,64 +212,26 @@ export function parseOpenCodeJsonEvents(stdout: string): ParsedOpenCodeEvents {
       if (extracted) textChunks.push(extracted);
     }
 
-    const tokens = asRecord(part?.tokens) ?? asRecord(ev.tokens) ?? asRecord(ev.usage);
-    if (tokens) {
-      const inp =
-        typeof tokens.input === "number"
-          ? tokens.input
-          : typeof tokens.input_tokens === "number"
-            ? tokens.input_tokens
-            : typeof tokens.inputTokens === "number"
-              ? tokens.inputTokens
-              : undefined;
-      const out =
-        typeof tokens.output === "number"
-          ? tokens.output
-          : typeof tokens.output_tokens === "number"
-            ? tokens.output_tokens
-            : typeof tokens.outputTokens === "number"
-              ? tokens.outputTokens
-              : undefined;
-      const reasoning =
-        typeof tokens.reasoning === "number"
-          ? tokens.reasoning
-          : typeof tokens.reasoning_tokens === "number"
-            ? tokens.reasoning_tokens
-            : typeof tokens.reasoningTokens === "number"
-              ? tokens.reasoningTokens
-              : undefined;
-      const cacheObj = asRecord(tokens.cache);
-      const cacheRead =
-        typeof cacheObj?.read === "number"
-          ? cacheObj.read
-          : typeof tokens.cache_read_tokens === "number"
-            ? tokens.cache_read_tokens
-            : typeof tokens.cacheReadTokens === "number"
-              ? tokens.cacheReadTokens
-              : undefined;
-      if (inp !== undefined) {
-        inputTokens += inp;
-        sawUsage = true;
+    if (ev.type === "step_finish") {
+      const stepTokens = asRecord(part?.tokens) ?? asRecord(ev.tokens) ?? asRecord(ev.usage);
+      if (stepTokens) {
+        accumulateOpenCodeTokens(stepAcc, stepTokens);
       }
-      if (out !== undefined) {
-        outputTokens += out;
-        sawUsage = true;
+      const rawStepCost = finiteNonNeg(part?.cost) ?? finiteNonNeg(ev.cost);
+      if (rawStepCost !== undefined) {
+        stepCostUsd += rawStepCost;
+        sawStepCost = true;
       }
-      if (reasoning !== undefined) {
-        reasoningTokens += reasoning;
-        sawUsage = true;
+    } else {
+      const fallbackTokens = asRecord(part?.tokens) ?? asRecord(ev.tokens) ?? asRecord(ev.usage);
+      if (fallbackTokens) {
+        accumulateOpenCodeTokens(fallbackAcc, fallbackTokens);
       }
-      if (cacheRead !== undefined) {
-        cacheReadTokens += cacheRead;
-        sawUsage = true;
+      const rawFallbackCost = finiteNonNeg(part?.cost) ?? finiteNonNeg(ev.cost);
+      if (rawFallbackCost !== undefined) {
+        fallbackCostUsd += rawFallbackCost;
+        sawFallbackCost = true;
       }
-    }
-
-    const rawCost =
-      typeof part?.cost === "number" ? part.cost : typeof ev.cost === "number" ? ev.cost : undefined;
-    if (rawCost !== undefined) {
-      costUsd += rawCost;
-      sawCost = true;
     }
   }
 
@@ -155,16 +242,26 @@ export function parseOpenCodeJsonEvents(stdout: string): ParsedOpenCodeEvents {
         ? stdout.trim()
         : "";
 
-  const totalTokens = inputTokens + outputTokens + reasoningTokens + cacheReadTokens;
+  // Prefer per-step `step_finish` accounting so any summary/aggregate event cannot double-count.
+  // For cost, if steps only reported 0 while a summary event reported >0, prefer the summary cost.
+  const active = stepAcc.sawUsage ? stepAcc : fallbackAcc;
+  const sawCost = sawStepCost || sawFallbackCost;
+  const costUsd =
+    sawStepCost && (stepCostUsd > 0 || !sawFallbackCost) ? stepCostUsd : fallbackCostUsd;
+  const totalTokens = active.inputTokens + active.outputTokens + active.reportedTotalOnly;
+  const hasInOut = active.inputTokens > 0 || active.outputTokens > 0 || active.reportedTotalOnly === 0;
+
   const usage: RunUsage | undefined =
-    sawUsage || sawCost
+    active.sawUsage || sawCost
       ? {
-          ...(sawUsage
+          ...(active.sawUsage
             ? {
-                inputTokens,
-                outputTokens,
-                ...(reasoningTokens > 0 ? { reasoningTokens } : {}),
-                ...(cacheReadTokens > 0 ? { cacheReadTokens } : {}),
+                ...(hasInOut ? { inputTokens: active.inputTokens, outputTokens: active.outputTokens } : {}),
+                ...(active.reasoningTokens > 0 ? { reasoningTokens: active.reasoningTokens } : {}),
+                ...(active.cacheReadTokens > 0 ? { cacheReadTokens: active.cacheReadTokens } : {}),
+                ...(active.cacheWriteTokens > 0
+                  ? { cacheWriteTokens: active.cacheWriteTokens }
+                  : {}),
                 ...(totalTokens > 0 ? { totalTokens } : {}),
               }
             : {}),

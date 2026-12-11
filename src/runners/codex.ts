@@ -18,6 +18,7 @@ export function parseCodexJsonOutput(stdout: string): {
   let inputTokens = 0;
   let outputTokens = 0;
   let cacheReadTokens = 0;
+  let cacheWriteTokens = 0;
   let reasoningTokens = 0;
   let sawUsage = false;
   let sawJson = false;
@@ -42,19 +43,35 @@ export function parseCodexJsonOutput(stdout: string): {
 
     if (ev.type === "turn.completed" && ev.usage && typeof ev.usage === "object") {
       const u = ev.usage as Record<string, unknown>;
-      if (typeof u.input_tokens === "number") {
+      if (typeof u.input_tokens === "number" && Number.isFinite(u.input_tokens) && u.input_tokens >= 0) {
         inputTokens += u.input_tokens;
         sawUsage = true;
       }
-      if (typeof u.output_tokens === "number") {
+      if (typeof u.output_tokens === "number" && Number.isFinite(u.output_tokens) && u.output_tokens >= 0) {
         outputTokens += u.output_tokens;
         sawUsage = true;
       }
-      if (typeof u.cached_input_tokens === "number") {
+      if (
+        typeof u.cached_input_tokens === "number" &&
+        Number.isFinite(u.cached_input_tokens) &&
+        u.cached_input_tokens >= 0
+      ) {
         cacheReadTokens += u.cached_input_tokens;
         sawUsage = true;
       }
-      if (typeof u.reasoning_output_tokens === "number") {
+      if (
+        typeof u.cache_write_input_tokens === "number" &&
+        Number.isFinite(u.cache_write_input_tokens) &&
+        u.cache_write_input_tokens >= 0
+      ) {
+        cacheWriteTokens += u.cache_write_input_tokens;
+        sawUsage = true;
+      }
+      if (
+        typeof u.reasoning_output_tokens === "number" &&
+        Number.isFinite(u.reasoning_output_tokens) &&
+        u.reasoning_output_tokens >= 0
+      ) {
         reasoningTokens += u.reasoning_output_tokens;
         sawUsage = true;
       }
@@ -67,6 +84,7 @@ export function parseCodexJsonOutput(stdout: string): {
         inputTokens,
         outputTokens,
         ...(cacheReadTokens > 0 ? { cacheReadTokens } : {}),
+        ...(cacheWriteTokens > 0 ? { cacheWriteTokens } : {}),
         ...(reasoningTokens > 0 ? { reasoningTokens } : {}),
         ...(totalTokens > 0 ? { totalTokens } : {}),
       }

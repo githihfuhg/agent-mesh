@@ -174,10 +174,17 @@ export interface RunRequest {
 }
 
 export interface RunUsage {
+  /** Total input tokens processed (including cached reads and cache writes). */
   inputTokens?: number;
+  /** Total output tokens generated (including reasoning/thinking tokens). */
   outputTokens?: number;
+  /** Subset of outputTokens spent on reasoning/thinking. */
   reasoningTokens?: number;
+  /** Subset of inputTokens served from prompt cache. */
   cacheReadTokens?: number;
+  /** Subset of inputTokens written to prompt cache. */
+  cacheWriteTokens?: number;
+  /** Total tokens processed (= inputTokens + outputTokens). */
   totalTokens?: number;
   costUsd?: number;
 }
@@ -261,6 +268,7 @@ export interface HarnessQuotaSnapshot {
     outputTokens: number;
     reasoningTokens: number;
     cacheReadTokens: number;
+    cacheWriteTokens?: number;
     totalTokens: number;
     sessions?: number;
     prompts?: number;

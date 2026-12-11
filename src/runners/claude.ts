@@ -6,7 +6,11 @@ import { resolveBinary } from "../providers.ts";
 import type { DiscoveredMcpServer, RunRequest, RunResult, RunUsage } from "../types.ts";
 import { classifyRunResult, runSubprocess } from "./shared.ts";
 
-function parseClaudeJson(stdout: string): {
+function finiteNonNeg(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined;
+}
+
+export function parseClaudeJson(stdout: string): {
   text: string;
   usage?: RunUsage;
   isError: boolean;
@@ -24,22 +28,82 @@ function parseClaudeJson(stdout: string): {
           ? parsed.text
           : trimmed;
     const isError = parsed.is_error === true;
-    const rawUsage =
-      parsed.usage && typeof parsed.usage === "object"
-        ? (parsed.usage as Record<string, unknown>)
+    const costUsd = finiteNonNeg(parsed.total_cost_usd);
+
+    // Claude Code reports per-model aggregates across main + native subagent calls in `modelUsage`.
+    // Prefer summing `modelUsage` when available, falling back to top-level `usage`.
+    let rawInput: number | undefined;
+    let outputTokens: number | undefined;
+    let cacheReadTokens: number | undefined;
+    let cacheWriteTokens: number | undefined;
+
+    const modelUsage =
+      parsed.modelUsage && typeof parsed.modelUsage === "object" && !Array.isArray(parsed.modelUsage)
+        ? (parsed.modelUsage as Record<string, unknown>)
         : undefined;
-    const inputTokens =
-      typeof rawUsage?.input_tokens === "number" ? rawUsage.input_tokens : undefined;
-    const outputTokens =
-      typeof rawUsage?.output_tokens === "number" ? rawUsage.output_tokens : undefined;
-    const costUsd =
-      typeof parsed.total_cost_usd === "number" ? parsed.total_cost_usd : undefined;
+    if (modelUsage) {
+      let sawModelUsage = false;
+      let sumIn = 0;
+      let sumOut = 0;
+      let sumCacheRead = 0;
+      let sumCacheWrite = 0;
+      for (const entry of Object.values(modelUsage)) {
+        if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+        const rec = entry as Record<string, unknown>;
+        const mIn = finiteNonNeg(rec.inputTokens) ?? finiteNonNeg(rec.input_tokens);
+        const mOut = finiteNonNeg(rec.outputTokens) ?? finiteNonNeg(rec.output_tokens);
+        const mRead =
+          finiteNonNeg(rec.cacheReadInputTokens) ?? finiteNonNeg(rec.cache_read_input_tokens);
+        const mWrite =
+          finiteNonNeg(rec.cacheCreationInputTokens) ??
+          finiteNonNeg(rec.cache_creation_input_tokens);
+        if (mIn !== undefined || mOut !== undefined || mRead !== undefined || mWrite !== undefined) {
+          sawModelUsage = true;
+          sumIn += mIn ?? 0;
+          sumOut += mOut ?? 0;
+          sumCacheRead += mRead ?? 0;
+          sumCacheWrite += mWrite ?? 0;
+        }
+      }
+      if (sawModelUsage) {
+        rawInput = sumIn;
+        outputTokens = sumOut;
+        cacheReadTokens = sumCacheRead;
+        cacheWriteTokens = sumCacheWrite;
+      }
+    }
+
+    if (rawInput === undefined && outputTokens === undefined) {
+      const rawUsage =
+        parsed.usage && typeof parsed.usage === "object" && !Array.isArray(parsed.usage)
+          ? (parsed.usage as Record<string, unknown>)
+          : undefined;
+      rawInput = finiteNonNeg(rawUsage?.input_tokens);
+      outputTokens = finiteNonNeg(rawUsage?.output_tokens);
+      cacheReadTokens = finiteNonNeg(rawUsage?.cache_read_input_tokens);
+      cacheWriteTokens = finiteNonNeg(rawUsage?.cache_creation_input_tokens);
+    }
+
+    // Anthropic/Claude reports uncached `input_tokens` separately from cache read/creation.
+    // Normalize to canonical inclusive inputTokens = rawInput + cacheRead + cacheWrite.
+    const hasInput =
+      rawInput !== undefined || cacheReadTokens !== undefined || cacheWriteTokens !== undefined;
+    const inputTokens = hasInput
+      ? (rawInput ?? 0) + (cacheReadTokens ?? 0) + (cacheWriteTokens ?? 0)
+      : undefined;
+    const totalTokens =
+      inputTokens !== undefined || outputTokens !== undefined
+        ? (inputTokens ?? 0) + (outputTokens ?? 0)
+        : undefined;
 
     const usage: RunUsage | undefined =
       inputTokens !== undefined || outputTokens !== undefined || costUsd !== undefined
         ? {
             ...(inputTokens !== undefined ? { inputTokens } : {}),
             ...(outputTokens !== undefined ? { outputTokens } : {}),
+            ...(cacheReadTokens !== undefined && cacheReadTokens > 0 ? { cacheReadTokens } : {}),
+            ...(cacheWriteTokens !== undefined && cacheWriteTokens > 0 ? { cacheWriteTokens } : {}),
+            ...(totalTokens !== undefined && totalTokens > 0 ? { totalTokens } : {}),
             ...(costUsd !== undefined ? { costUsd } : {}),
           }
         : undefined;

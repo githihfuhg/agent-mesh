@@ -85,19 +85,40 @@ export async function runOllama(req: RunRequest): Promise<RunResult> {
     const parsed = JSON.parse(rawText) as {
       message?: { content?: string };
       prompt_eval_count?: number;
+      prompt_eval_cached_count?: number;
       eval_count?: number;
     };
 
     const output = parsed.message?.content ?? "";
+    const inputTokens =
+      typeof parsed.prompt_eval_count === "number" &&
+      Number.isFinite(parsed.prompt_eval_count) &&
+      parsed.prompt_eval_count >= 0
+        ? parsed.prompt_eval_count
+        : undefined;
+    const cacheReadTokens =
+      typeof parsed.prompt_eval_cached_count === "number" &&
+      Number.isFinite(parsed.prompt_eval_cached_count) &&
+      parsed.prompt_eval_cached_count >= 0
+        ? parsed.prompt_eval_cached_count
+        : undefined;
+    const outputTokens =
+      typeof parsed.eval_count === "number" &&
+      Number.isFinite(parsed.eval_count) &&
+      parsed.eval_count >= 0
+        ? parsed.eval_count
+        : undefined;
+    const totalTokens =
+      inputTokens !== undefined || outputTokens !== undefined
+        ? (inputTokens ?? 0) + (outputTokens ?? 0)
+        : undefined;
     const usage =
-      typeof parsed.prompt_eval_count === "number" || typeof parsed.eval_count === "number"
+      inputTokens !== undefined || outputTokens !== undefined
         ? {
-            ...(typeof parsed.prompt_eval_count === "number"
-              ? { inputTokens: parsed.prompt_eval_count }
-              : {}),
-            ...(typeof parsed.eval_count === "number"
-              ? { outputTokens: parsed.eval_count }
-              : {}),
+            ...(inputTokens !== undefined ? { inputTokens } : {}),
+            ...(outputTokens !== undefined ? { outputTokens } : {}),
+            ...(cacheReadTokens !== undefined && cacheReadTokens > 0 ? { cacheReadTokens } : {}),
+            ...(totalTokens !== undefined && totalTokens > 0 ? { totalTokens } : {}),
           }
         : undefined;
 

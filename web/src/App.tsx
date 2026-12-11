@@ -368,6 +368,7 @@ export function App() {
     totalOutputTokens: 0,
     totalReasoningTokens: 0,
     totalCacheReadTokens: 0,
+    totalCacheWriteTokens: 0,
     totalTokens: 0,
     totalCostUsd: 0,
     byRole: {},

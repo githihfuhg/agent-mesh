@@ -90,18 +90,91 @@ export function formatElapsed(startedAt: string, nowMs = Date.now()): string {
   return formatDuration(Math.max(0, nowMs - startMs));
 }
 
-export function formatTokens(usage?: RunUsage): string {
-  if (!usage) return "";
-  const total =
-    usage.totalTokens ??
-    (usage.inputTokens ?? 0) +
-      (usage.outputTokens ?? 0) +
-      (usage.reasoningTokens ?? 0) +
-      (usage.cacheReadTokens ?? 0);
+function nonNegFinite(value?: number): number {
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : 0;
+}
+
+function normalizeUsageForDisplay(usage?: RunUsage, runner?: string) {
+  if (!usage) {
+    return {
+      inputTokens: 0,
+      uncachedInputTokens: 0,
+      outputTokens: 0,
+      reasoningTokens: 0,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+      totalTokens: 0,
+    };
+  }
+  const rawIn = nonNegFinite(usage.inputTokens);
+  const rawOut = nonNegFinite(usage.outputTokens);
+  const reasoning = nonNegFinite(usage.reasoningTokens);
+  const cacheRead = nonNegFinite(usage.cacheReadTokens);
+  const cacheWrite = nonNegFinite(usage.cacheWriteTokens);
+  const rawTotal = nonNegFinite(usage.totalTokens);
+  const hadInvalidComponent =
+    (usage.inputTokens !== undefined &&
+      (!Number.isFinite(usage.inputTokens) || usage.inputTokens < 0)) ||
+    (usage.outputTokens !== undefined &&
+      (!Number.isFinite(usage.outputTokens) || usage.outputTokens < 0));
+  const allowLegacyExclusive = runner === undefined || runner === "opencode";
+  const exclusiveSum = rawIn + rawOut + reasoning + cacheRead + cacheWrite;
+  const isLegacyExclusive =
+    allowLegacyExclusive &&
+    rawTotal > 0 &&
+    rawTotal > rawIn + rawOut &&
+    rawTotal === exclusiveSum;
+
+  const inputTokens = isLegacyExclusive ? rawIn + cacheRead + cacheWrite : rawIn;
+  const outputTokens = isLegacyExclusive ? rawOut + reasoning : rawOut;
+  const uncachedInputTokens = isLegacyExclusive
+    ? rawIn
+    : Math.max(0, rawIn - cacheRead - cacheWrite);
+  const totalTokens =
+    !hadInvalidComponent && rawTotal > 0 ? rawTotal : inputTokens + outputTokens;
+
+  return {
+    inputTokens,
+    uncachedInputTokens,
+    outputTokens,
+    reasoningTokens: reasoning,
+    cacheReadTokens: cacheRead,
+    cacheWriteTokens: cacheWrite,
+    totalTokens,
+  };
+}
+
+export function formatTokens(usage?: RunUsage, runner?: string): string {
+  const norm = normalizeUsageForDisplay(usage, runner);
+  const total = norm.totalTokens;
   if (!total) return "";
   if (total >= 1_000_000) return `${(total / 1_000_000).toFixed(1)}M tok`;
   if (total >= 1_000) return `${(total / 1_000).toFixed(1)}k tok`;
   return `${total} tok`;
+}
+
+export function formatTokensTooltip(usage?: RunUsage, runner?: string): string {
+  const norm = normalizeUsageForDisplay(usage, runner);
+  if (!norm.totalTokens) return "";
+  const inParts: string[] = [];
+  if (norm.cacheReadTokens > 0 || norm.cacheWriteTokens > 0) {
+    inParts.push(`${norm.uncachedInputTokens.toLocaleString()} new`);
+    if (norm.cacheReadTokens > 0) {
+      inParts.push(`${norm.cacheReadTokens.toLocaleString()} cached`);
+    }
+    if (norm.cacheWriteTokens > 0) {
+      inParts.push(`${norm.cacheWriteTokens.toLocaleString()} cache write`);
+    }
+  } else {
+    inParts.push(norm.inputTokens.toLocaleString());
+  }
+  const outPart =
+    norm.reasoningTokens > 0
+      ? norm.reasoningTokens <= norm.outputTokens
+        ? `${norm.outputTokens.toLocaleString()} out (${norm.reasoningTokens.toLocaleString()} reasoning)`
+        : `${norm.outputTokens.toLocaleString()} out · ${norm.reasoningTokens.toLocaleString()} reasoning`
+      : `${norm.outputTokens.toLocaleString()} out`;
+  return `${inParts.join(" + ")} in / ${outPart}`;
 }
 
 export function shortModel(run: Pick<LiveRunRecord, "runner" | "model" | "variant">): string {
@@ -150,6 +223,7 @@ interface RowRefs {
   lastTask: string;
   lastChatBadge: string;
   lastTok: string;
+  lastTokTitle: string;
   lastBranch: string;
   lastFallback: string;
 }
@@ -586,6 +660,7 @@ export function createSubagentsView(
       lastTask: "",
       lastChatBadge: "",
       lastTok: "",
+      lastTokTitle: "",
       lastBranch: "",
       lastFallback: "",
     };
@@ -655,13 +730,15 @@ export function createSubagentsView(
     }
 
     const chatBadgeText = showChatBadge ? formatChatBadge(run.chatId, chats) : "";
-    const tokText = formatTokens(run.usage);
+    const tokText = formatTokens(run.usage, run.runner);
+    const tokTitle = tokText ? formatTokensTooltip(run.usage, run.runner) : "";
     const branchText = run.worktreeBranch ? `branch ${run.worktreeBranch}` : "";
     const fallbackText = run.fallbackUsed ? `fallback #${run.attempt}` : "";
 
     if (
       row.lastChatBadge !== chatBadgeText ||
       row.lastTok !== tokText ||
+      row.lastTokTitle !== tokTitle ||
       row.lastBranch !== branchText ||
       row.lastFallback !== fallbackText
     ) {
@@ -673,13 +750,17 @@ export function createSubagentsView(
         row.chatBadgeSpan.title = formatChatTooltip(run.chatId, chats);
       }
       row.tokSpan.hidden = !tokText;
-      if (tokText) setText(row.tokSpan, tokText);
+      if (tokText) {
+        setText(row.tokSpan, tokText);
+        row.tokSpan.title = tokTitle;
+      }
       row.branchSpan.hidden = !branchText;
       if (branchText) setText(row.branchSpan, branchText);
       row.fallbackSpan.hidden = !fallbackText;
       if (fallbackText) setText(row.fallbackSpan, fallbackText);
       row.lastChatBadge = chatBadgeText;
       row.lastTok = tokText;
+      row.lastTokTitle = tokTitle;
       row.lastBranch = branchText;
       row.lastFallback = fallbackText;
     }
@@ -1023,9 +1104,12 @@ export function createSubagentsView(
         : formatDuration(selected.durationMs),
     );
 
-    const tokText = formatTokens(selected.usage);
+    const tokText = formatTokens(selected.usage, selected.runner);
     detailTokens.hidden = !tokText;
-    if (tokText) setText(detailTokens, tokText);
+    if (tokText) {
+      setText(detailTokens, tokText);
+      detailTokens.title = formatTokensTooltip(selected.usage, selected.runner);
+    }
 
     const branchText = selected.worktreeBranch ?? "";
     detailBranch.hidden = !branchText;

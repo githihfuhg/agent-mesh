@@ -3,7 +3,10 @@ import { describe, expect, it } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { summarizeLedger } from "../src/ledger.ts";
+import { computeRowTotalTokens, normalizeRunUsage, summarizeLedger } from "../src/ledger.ts";
+import { formatTokens, formatTokensTooltip } from "../src/mcp/app/subagents-view.ts";
+import { parseAgyJsonOutput } from "../src/runners/antigravity.ts";
+import { parseClaudeJson } from "../src/runners/claude.ts";
 import { parseCodexJsonOutput } from "../src/runners/codex.ts";
 import {
   collectOpenCodeGoQuota,
@@ -289,5 +292,263 @@ describe("harness quotas and per-task token telemetry", () => {
     } finally {
       rmSync(fakeHome, { recursive: true, force: true });
     }
+  });
+
+  it("parses Claude cache_read/cache_creation and prefers modelUsage across subagents", () => {
+    const raw = JSON.stringify({
+      result: "Done",
+      is_error: false,
+      total_cost_usd: 0.042,
+      usage: {
+        input_tokens: 150,
+        cache_read_input_tokens: 45_000,
+        cache_creation_input_tokens: 5_000,
+        output_tokens: 800,
+      },
+    });
+    const parsed = parseClaudeJson(raw);
+    expect(parsed.text).toBe("Done");
+    expect(parsed.usage).toEqual({
+      inputTokens: 50_150,
+      outputTokens: 800,
+      cacheReadTokens: 45_000,
+      cacheWriteTokens: 5_000,
+      totalTokens: 50_950,
+      costUsd: 0.042,
+    });
+
+    const multiAgent = JSON.stringify({
+      result: "All done",
+      is_error: false,
+      total_cost_usd: 0.12,
+      usage: { input_tokens: 100, output_tokens: 200 },
+      modelUsage: {
+        "claude-opus": {
+          inputTokens: 100,
+          outputTokens: 200,
+          cacheReadInputTokens: 20_000,
+          cacheCreationInputTokens: 3_000,
+        },
+        "claude-haiku": {
+          inputTokens: 500,
+          outputTokens: 300,
+          cacheReadInputTokens: 10_000,
+          cacheCreationInputTokens: 1_000,
+        },
+      },
+    });
+    const parsedMulti = parseClaudeJson(multiAgent);
+    expect(parsedMulti.usage).toEqual({
+      inputTokens: 34_600,
+      outputTokens: 500,
+      cacheReadTokens: 30_000,
+      cacheWriteTokens: 4_000,
+      totalTokens: 35_100,
+      costUsd: 0.12,
+    });
+  });
+
+  it("does not double-count Antigravity thinking/cache tokens when total_tokens is absent and parses nested NDJSON usage", () => {
+    const noTotal = JSON.stringify({
+      result: "OK",
+      usage: {
+        input_tokens: 16_485,
+        output_tokens: 454,
+        thinking_tokens: 383,
+        cache_read_tokens: 12_000,
+      },
+    });
+    const parsedNoTotal = parseAgyJsonOutput(noTotal);
+    expect(parsedNoTotal.usage).toEqual({
+      inputTokens: 16_485,
+      outputTokens: 454,
+      reasoningTokens: 383,
+      cacheReadTokens: 12_000,
+      totalTokens: 16_939,
+    });
+
+    const ndjson = [
+      JSON.stringify({ type: "delta", text: "Hello " }),
+      JSON.stringify({
+        type: "result",
+        result: {
+          text: "world",
+          usage: { input_tokens: 1000, output_tokens: 100, thinking_tokens: 40, total_tokens: 1100 },
+        },
+      }),
+      // Trailing cost-only event must not erase the token breakdown.
+      JSON.stringify({ type: "summary", total_cost_usd: 0.01 }),
+    ].join("\n");
+    const parsedNdjson = parseAgyJsonOutput(ndjson);
+    expect(parsedNdjson.text).toBe("Hello world");
+    expect(parsedNdjson.usage).toEqual({
+      inputTokens: 1000,
+      outputTokens: 100,
+      reasoningTokens: 40,
+      totalTokens: 1100,
+      costUsd: 0.01,
+    });
+  });
+
+  it("captures Codex cache_write_input_tokens alongside cached_input_tokens", () => {
+    const codexOut = JSON.stringify({
+      type: "turn.completed",
+      usage: {
+        input_tokens: 50_000,
+        cached_input_tokens: 40_000,
+        cache_write_input_tokens: 5_000,
+        output_tokens: 600,
+        reasoning_output_tokens: 200,
+      },
+    });
+    const parsed = parseCodexJsonOutput(codexOut);
+    expect(parsed.usage).toEqual({
+      inputTokens: 50_000,
+      outputTokens: 600,
+      cacheReadTokens: 40_000,
+      cacheWriteTokens: 5_000,
+      reasoningTokens: 200,
+      totalTokens: 50_600,
+    });
+  });
+
+  it("includes cache.write in parseOpenCodeStatsJson", () => {
+    const ocStats = parseOpenCodeStatsJson(
+      JSON.stringify({
+        sessions: 2,
+        prompts: 4,
+        cost: 0.1,
+        tokens: { input: 1000, output: 200, reasoning: 50, cache: { read: 5000, write: 750 } },
+      }),
+    );
+    expect(ocStats.ok).toBe(true);
+    expect(ocStats.usageWindow?.cacheWriteTokens).toBe(750);
+    expect(ocStats.usageWindow?.totalTokens).toBe(7000);
+  });
+
+  it("normalizes legacy exclusive OpenCode rows and avoids fallback double-counting in ledger & MCP app", () => {
+    // Legacy OpenCode row persisted before inclusive normalization:
+    // inputTokens=72275 (uncached), cacheRead=831232, output=4381, reasoning=1815, total=909703
+    const legacyOc = normalizeRunUsage({
+      inputTokens: 72_275,
+      outputTokens: 4_381,
+      reasoningTokens: 1_815,
+      cacheReadTokens: 831_232,
+      totalTokens: 909_703,
+    });
+    expect(legacyOc).toEqual({
+      inputTokens: 903_507,
+      uncachedInputTokens: 72_275,
+      outputTokens: 6_196,
+      reasoningTokens: 1_815,
+      cacheReadTokens: 831_232,
+      cacheWriteTokens: 0,
+      totalTokens: 909_703,
+    });
+
+    // Canonical Codex usage without totalTokens must NOT re-add cacheReadTokens or reasoningTokens.
+    const codexNoTotal = {
+      inputTokens: 28_916,
+      outputTokens: 6,
+      cacheReadTokens: 14_976,
+      reasoningTokens: 12,
+    };
+    expect(
+      computeRowTotalTokens({
+        ts: "2026-12-11T00:00:00.000Z",
+        op: "delegate",
+        role: "checker",
+        runner: "codex",
+        fallbackUsed: false,
+        durationMs: 1000,
+        ok: true,
+        rateLimited: false,
+        cwd: "/tmp",
+        usage: codexNoTotal,
+      }),
+    ).toBe(28_922);
+    expect(formatTokens(codexNoTotal, "codex")).toBe("28.9k tok");
+    expect(formatTokensTooltip(codexNoTotal, "codex")).toBe(
+      "13,940 new + 14,976 cached in / 6 out · 12 reasoning",
+    );
+
+    // Non-opencode runners must NOT trigger legacy OpenCode exclusive re-expansion,
+    // and NaN/Infinity/negative counters must be sanitized cleanly.
+    const agyRow = normalizeRunUsage(
+      {
+        inputTokens: 100,
+        outputTokens: 20,
+        reasoningTokens: 5,
+        cacheReadTokens: 10,
+        totalTokens: 135,
+      },
+      "antigravity",
+    );
+    expect(agyRow.inputTokens).toBe(100);
+    expect(agyRow.outputTokens).toBe(20);
+
+    const poisoned = normalizeRunUsage(
+      {
+        inputTokens: Number.NaN,
+        outputTokens: 50,
+        cacheReadTokens: Number.POSITIVE_INFINITY,
+        totalTokens: 999,
+      },
+      "codex",
+    );
+    expect(poisoned).toEqual({
+      inputTokens: 0,
+      uncachedInputTokens: 0,
+      outputTokens: 50,
+      reasoningTokens: 0,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+      totalTokens: 50,
+    });
+
+    const summary = summarizeLedger([
+      {
+        ts: "2026-12-11T00:00:00.000Z",
+        op: "research",
+        role: "research",
+        runner: "opencode",
+        fallbackUsed: false,
+        durationMs: 5000,
+        ok: true,
+        rateLimited: false,
+        cwd: "/tmp",
+        usage: {
+          inputTokens: 72_275,
+          outputTokens: 4_381,
+          reasoningTokens: 1_815,
+          cacheReadTokens: 831_232,
+          totalTokens: 909_703,
+        },
+      },
+      {
+        ts: "2026-12-11T00:05:00.000Z",
+        op: "delegate",
+        role: "checker",
+        runner: "codex",
+        fallbackUsed: false,
+        durationMs: 8000,
+        ok: true,
+        rateLimited: false,
+        cwd: "/tmp",
+        usage: {
+          inputTokens: 1_829_122,
+          outputTokens: 7_439,
+          cacheReadTokens: 1_672_448,
+          reasoningTokens: 1_776,
+          totalTokens: 1_836_561,
+        },
+      },
+    ]);
+    expect(summary.totalInputTokens).toBe(903_507 + 1_829_122);
+    expect(summary.totalOutputTokens).toBe(6_196 + 7_439);
+    expect(summary.totalTokens).toBe(summary.totalInputTokens + summary.totalOutputTokens);
+    expect(summary.byRunner.opencode?.inputTokens).toBe(903_507);
+    expect(summary.byRunner.opencode?.cacheReadTokens).toBe(831_232);
+    expect(summary.byRole.checker?.cacheReadTokens).toBe(1_672_448);
   });
 });

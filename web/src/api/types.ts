@@ -180,6 +180,7 @@ export interface RunUsage {
   outputTokens?: number;
   reasoningTokens?: number;
   cacheReadTokens?: number;
+  cacheWriteTokens?: number;
   totalTokens?: number;
   costUsd?: number;
 }
@@ -209,6 +210,8 @@ export interface RoleLedgerStats {
   avgDurationMs: number;
   inputTokens: number;
   outputTokens: number;
+  cacheReadTokens?: number;
+  cacheWriteTokens?: number;
   totalTokens: number;
   costUsd: number;
 }
@@ -218,6 +221,8 @@ export interface RunnerLedgerStats {
   ok: number;
   inputTokens: number;
   outputTokens: number;
+  cacheReadTokens?: number;
+  cacheWriteTokens?: number;
   totalTokens: number;
   costUsd: number;
 }
@@ -233,6 +238,7 @@ export interface LedgerSummary {
   totalOutputTokens: number;
   totalReasoningTokens: number;
   totalCacheReadTokens: number;
+  totalCacheWriteTokens?: number;
   totalTokens: number;
   totalCostUsd: number;
   byRole: Record<string, RoleLedgerStats>;
@@ -263,6 +269,7 @@ export interface HarnessQuotaSnapshot {
     outputTokens: number;
     reasoningTokens: number;
     cacheReadTokens: number;
+    cacheWriteTokens?: number;
     totalTokens: number;
     sessions?: number;
     prompts?: number;

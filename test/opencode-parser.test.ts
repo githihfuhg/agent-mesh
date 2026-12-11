@@ -26,6 +26,90 @@ describe("parseOpenCodeJsonEvents", () => {
     expect(parsed.errorText).toBeUndefined();
   });
 
+  it("normalizes multi-step cache read/write and reasoning into inclusive input/output and ignores summary double-count", () => {
+    const ndjson = [
+      JSON.stringify({ type: "step_start", timestamp: 1 }),
+      JSON.stringify({
+        type: "step_finish",
+        part: {
+          tokens: { input: 200, output: 80, reasoning: 20, cache: { read: 10_000, write: 500 } },
+          cost: 0.002,
+        },
+      }),
+      JSON.stringify({
+        type: "step_finish",
+        part: {
+          tokens: { input: 300, output: 100, reasoning: 30, cache: { read: 15_000, write: 0 } },
+          cost: 0.003,
+        },
+      }),
+      // Hypothetical top-level summary event that repeats cumulative usage — must not be added on top.
+      JSON.stringify({
+        type: "session_summary",
+        tokens: { input: 500, output: 180, reasoning: 50, cache: { read: 25_000, write: 500 } },
+        cost: 0.005,
+      }),
+    ].join("\n");
+
+    const parsed = parseOpenCodeJsonEvents(ndjson);
+    expect(parsed.usage).toEqual({
+      inputTokens: 26_000, // 500 uncached + 25_000 cacheRead + 500 cacheWrite
+      outputTokens: 230, // 180 visible + 50 reasoning
+      reasoningTokens: 50,
+      cacheReadTokens: 25_000,
+      cacheWriteTokens: 500,
+      totalTokens: 26_230,
+      costUsd: 0.005,
+    });
+  });
+
+  it("avoids double-counting reasoning when reported total shows reasoning is already inside output", () => {
+    const ndjson = JSON.stringify({
+      type: "step_finish",
+      part: {
+        tokens: {
+          total: 10_280,
+          input: 200,
+          output: 80,
+          reasoning: 30,
+          cache: { read: 10_000, write: 0 },
+        },
+      },
+    });
+
+    const parsed = parseOpenCodeJsonEvents(ndjson);
+    expect(parsed.usage).toEqual({
+      inputTokens: 10_200,
+      outputTokens: 80,
+      reasoningTokens: 30,
+      cacheReadTokens: 10_000,
+      totalTokens: 10_280,
+    });
+  });
+
+  it("handles total-only OpenCode events and inclusive-input with exclusive-reasoning shape", () => {
+    const totalOnly = parseOpenCodeJsonEvents(
+      JSON.stringify({ type: "step_finish", part: { tokens: { total: 4200 } } }),
+    );
+    expect(totalOnly.usage).toEqual({ totalTokens: 4200 });
+
+    const inclusiveInput = parseOpenCodeJsonEvents(
+      JSON.stringify({
+        type: "step_finish",
+        part: {
+          tokens: { total: 125, input: 100, output: 20, reasoning: 5, cache: { read: 40 } },
+        },
+      }),
+    );
+    expect(inclusiveInput.usage).toEqual({
+      inputTokens: 100,
+      outputTokens: 25,
+      reasoningTokens: 5,
+      cacheReadTokens: 40,
+      totalTokens: 125,
+    });
+  });
+
   it("extracts error events including 429 rate-limit text", () => {
     const ndjson = [
       JSON.stringify({

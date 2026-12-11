@@ -146,8 +146,14 @@ export function QuotaView({
                         <span className="quota-usage-io mono muted tabular-nums">
                           {formatTokens(h.usageWindow.inputTokens)} in /{' '}
                           {formatTokens(h.usageWindow.outputTokens)} out
+                          {h.usageWindow.reasoningTokens > 0
+                            ? ` / ${formatTokens(h.usageWindow.reasoningTokens)} reasoning`
+                            : ''}
                           {h.usageWindow.cacheReadTokens > 0
                             ? ` / ${formatTokens(h.usageWindow.cacheReadTokens)} cache`
+                            : ''}
+                          {h.usageWindow.cacheWriteTokens && h.usageWindow.cacheWriteTokens > 0
+                            ? ` / ${formatTokens(h.usageWindow.cacheWriteTokens)} cache write`
                             : ''}
                         </span>
                       </div>

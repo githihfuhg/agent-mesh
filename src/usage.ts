@@ -275,7 +275,10 @@ export function parseOpenCodeStatsJson(stdout: string, windowLabel: string = "La
       typeof parsed.tokens?.reasoning === "number" ? parsed.tokens.reasoning : 0;
     const cacheReadTokens =
       typeof parsed.tokens?.cache?.read === "number" ? parsed.tokens.cache.read : 0;
-    const totalTokens = inputTokens + outputTokens + reasoningTokens + cacheReadTokens;
+    const cacheWriteTokens =
+      typeof parsed.tokens?.cache?.write === "number" ? parsed.tokens.cache.write : 0;
+    const totalTokens =
+      inputTokens + outputTokens + reasoningTokens + cacheReadTokens + cacheWriteTokens;
     const sessions = typeof parsed.sessions === "number" ? parsed.sessions : undefined;
     const prompts = typeof parsed.prompts === "number" ? parsed.prompts : undefined;
     const costUsd = typeof parsed.cost === "number" ? parsed.cost : undefined;
@@ -289,6 +292,7 @@ export function parseOpenCodeStatsJson(stdout: string, windowLabel: string = "La
         outputTokens,
         reasoningTokens,
         cacheReadTokens,
+        ...(cacheWriteTokens > 0 ? { cacheWriteTokens } : {}),
         totalTokens,
         ...(sessions !== undefined ? { sessions } : {}),
         ...(prompts !== undefined ? { prompts } : {}),

@@ -12,12 +12,15 @@ import { cx } from '../shared/lib/cn';
 import {
   formatAge,
   formatBytes,
+  formatCacheShare,
   formatDisplayPath,
   formatDuration,
   formatShortModel,
   formatShortTime,
+  formatStatsTooltip,
   formatTokens,
-  rowTotalTokens,
+  formatUsageTooltip,
+  normalizeRunUsage,
 } from '../shared/lib/format';
 import {
   Button,
@@ -115,6 +118,20 @@ export function ActivityView({
   const totalTokens =
     ledgerSummary.totalTokens ||
     ledgerSummary.totalInputTokens + ledgerSummary.totalOutputTokens;
+  const totalCacheShare = formatCacheShare(
+    ledgerSummary.totalCacheReadTokens,
+    ledgerSummary.totalInputTokens,
+  );
+  const totalTokensTooltip =
+    totalTokens > 0
+      ? formatStatsTooltip({
+          inputTokens: ledgerSummary.totalInputTokens,
+          outputTokens: ledgerSummary.totalOutputTokens,
+          cacheReadTokens: ledgerSummary.totalCacheReadTokens,
+          cacheWriteTokens: ledgerSummary.totalCacheWriteTokens,
+          reasoningTokens: ledgerSummary.totalReasoningTokens,
+        })
+      : undefined;
 
   return (
     <div className="view view-compact">
@@ -129,13 +146,14 @@ export function ActivityView({
             </span>
           ) : null}
         </div>
-        <div className="stat-cell">
+        <div className="stat-cell" title={totalTokensTooltip}>
           <span className="stat-label">Tokens</span>
           <span className="stat-value">{totalTokens > 0 ? formatTokens(totalTokens) : '—'}</span>
           {totalTokens > 0 ? (
             <span className="stat-sub mono">
               {formatTokens(ledgerSummary.totalInputTokens)} in /{' '}
               {formatTokens(ledgerSummary.totalOutputTokens)} out
+              {totalCacheShare ? ` · ${totalCacheShare}` : ''}
             </span>
           ) : null}
         </div>
@@ -232,11 +250,12 @@ export function ActivityView({
                     <tbody>
                       {liveRuns.slice(0, 15).map((run) => {
                         const isSelected = run.id === selectedRunId;
-                        const runTok =
-                          run.usage?.totalTokens ??
-                          (run.usage?.inputTokens ?? 0) +
-                            (run.usage?.outputTokens ?? 0) +
-                            (run.usage?.reasoningTokens ?? 0);
+                        const normUsage = normalizeRunUsage(run.usage, run.runner);
+                        const runTok = normUsage.totalTokens;
+                        const runCacheShare = formatCacheShare(
+                          normUsage.cacheReadTokens,
+                          normUsage.inputTokens,
+                        );
                         const elapsedMs =
                           run.status === 'running'
                             ? Math.max(0, now - Date.parse(run.startedAt))
@@ -285,7 +304,16 @@ export function ActivityView({
                               {formatDuration(elapsedMs)}
                             </td>
                             <td className="col-num mono tabular-nums col-nowrap">
-                              {runTok > 0 ? formatTokens(runTok) : '—'}
+                              {runTok > 0 ? (
+                                <span title={formatUsageTooltip(run.usage, run.runner)}>
+                                  {formatTokens(runTok)}
+                                  {runCacheShare ? (
+                                    <span className="muted cell-xs"> ({runCacheShare})</span>
+                                  ) : null}
+                                </span>
+                              ) : (
+                                '—'
+                              )}
                             </td>
                           </tr>
                         );
@@ -359,9 +387,12 @@ export function ActivityView({
                   </thead>
                   <tbody>
                     {ledgerSummary.recent.map((row, idx) => {
-                      const tok = rowTotalTokens(row);
-                      const inTok = row.usage?.inputTokens ?? 0;
-                      const outTok = row.usage?.outputTokens ?? 0;
+                      const normUsage = normalizeRunUsage(row.usage, row.runner);
+                      const tok = normUsage.totalTokens;
+                      const cacheShare = formatCacheShare(
+                        normUsage.cacheReadTokens,
+                        normUsage.inputTokens,
+                      );
                       return (
                         <tr key={`${row.ts}-${idx}`}>
                           <td
@@ -385,10 +416,11 @@ export function ActivityView({
                           </td>
                           <td className="col-num mono tabular-nums col-nowrap">
                             {tok > 0 ? (
-                              <span
-                                title={`${inTok.toLocaleString()} in / ${outTok.toLocaleString()} out`}
-                              >
+                              <span title={formatUsageTooltip(row.usage, row.runner)}>
                                 {formatTokens(tok)}
+                                {cacheShare ? (
+                                  <span className="muted cell-xs"> ({cacheShare})</span>
+                                ) : null}
                               </span>
                             ) : (
                               <span className="muted">—</span>
@@ -443,9 +475,7 @@ export function ActivityView({
                           <td className="col-num mono tabular-nums col-nowrap">{stats.ok}</td>
                           <td className="col-num mono tabular-nums col-nowrap">
                             {stats.totalTokens > 0 ? (
-                              <span
-                                title={`${stats.inputTokens.toLocaleString()} in / ${stats.outputTokens.toLocaleString()} out`}
-                              >
+                              <span title={formatStatsTooltip(stats)}>
                                 {formatTokens(stats.totalTokens)}
                               </span>
                             ) : (
@@ -480,12 +510,18 @@ export function ActivityView({
                         <tr key={runnerName}>
                           <td className="mono col-nowrap">{runnerName}</td>
                           <td className="col-num mono tabular-nums col-nowrap">{stats.runs}</td>
-                          <td className="col-num mono muted tabular-nums col-nowrap cell-xs">
+                          <td
+                            className="col-num mono muted tabular-nums col-nowrap cell-xs"
+                            title={stats.totalTokens > 0 ? formatStatsTooltip(stats) : undefined}
+                          >
                             {stats.totalTokens > 0
                               ? `${formatTokens(stats.inputTokens)} / ${formatTokens(stats.outputTokens)}`
                               : '—'}
                           </td>
-                          <td className="col-num mono tabular-nums col-nowrap cell-strong">
+                          <td
+                            className="col-num mono tabular-nums col-nowrap cell-strong"
+                            title={stats.totalTokens > 0 ? formatStatsTooltip(stats) : undefined}
+                          >
                             {stats.totalTokens > 0 ? formatTokens(stats.totalTokens) : '—'}
                           </td>
                         </tr>

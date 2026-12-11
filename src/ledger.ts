@@ -2,7 +2,76 @@ import { existsSync, readFileSync } from "node:fs";
 import { appendFile, mkdir } from "node:fs/promises";
 import { dirname } from "node:path";
 import { ledgerPath } from "./paths.ts";
-import type { LedgerRow } from "./types.ts";
+import type { LedgerRow, RunUsage } from "./types.ts";
+
+export interface NormalizedUsage {
+  /** Total input tokens (including cached reads and cache writes). */
+  inputTokens: number;
+  /** Uncached (new) input tokens. */
+  uncachedInputTokens: number;
+  /** Total output tokens (including reasoning). */
+  outputTokens: number;
+  reasoningTokens: number;
+  cacheReadTokens: number;
+  cacheWriteTokens: number;
+  totalTokens: number;
+}
+
+function nonNegFinite(value?: number): number {
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : 0;
+}
+
+export function normalizeRunUsage(u?: RunUsage, runner?: string): NormalizedUsage {
+  if (!u) {
+    return {
+      inputTokens: 0,
+      uncachedInputTokens: 0,
+      outputTokens: 0,
+      reasoningTokens: 0,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+      totalTokens: 0,
+    };
+  }
+  const rawIn = nonNegFinite(u.inputTokens);
+  const rawOut = nonNegFinite(u.outputTokens);
+  const reasoning = nonNegFinite(u.reasoningTokens);
+  const cacheRead = nonNegFinite(u.cacheReadTokens);
+  const cacheWrite = nonNegFinite(u.cacheWriteTokens);
+  const rawTotal = nonNegFinite(u.totalTokens);
+  const hadInvalidComponent =
+    (u.inputTokens !== undefined && (!Number.isFinite(u.inputTokens) || u.inputTokens < 0)) ||
+    (u.outputTokens !== undefined && (!Number.isFinite(u.outputTokens) || u.outputTokens < 0));
+
+  // Backward compatibility: older OpenCode rows stored uncached inputTokens and non-reasoning
+  // outputTokens separately while setting totalTokens = rawIn + rawOut + reasoning + cacheRead + cacheWrite.
+  // Restrict this heuristic to OpenCode (or unspecified runner) so other runners are never re-expanded.
+  const allowLegacyExclusive = runner === undefined || runner === "opencode";
+  const exclusiveSum = rawIn + rawOut + reasoning + cacheRead + cacheWrite;
+  const isLegacyExclusive =
+    allowLegacyExclusive &&
+    rawTotal > 0 &&
+    rawTotal > rawIn + rawOut &&
+    rawTotal === exclusiveSum;
+
+  const inputTokens = isLegacyExclusive ? rawIn + cacheRead + cacheWrite : rawIn;
+  const outputTokens = isLegacyExclusive ? rawOut + reasoning : rawOut;
+  const uncachedInputTokens = isLegacyExclusive
+    ? rawIn
+    : Math.max(0, rawIn - cacheRead - cacheWrite);
+  const totalTokens =
+    !hadInvalidComponent && rawTotal > 0 ? rawTotal : inputTokens + outputTokens;
+
+  return {
+    inputTokens,
+    uncachedInputTokens,
+    outputTokens,
+    reasoningTokens: reasoning,
+    cacheReadTokens: cacheRead,
+    cacheWriteTokens: cacheWrite,
+    totalTokens,
+  };
+}
 
 export interface RoleLedgerStats {
   runs: number;
@@ -11,6 +80,8 @@ export interface RoleLedgerStats {
   avgDurationMs: number;
   inputTokens: number;
   outputTokens: number;
+  cacheReadTokens?: number;
+  cacheWriteTokens?: number;
   totalTokens: number;
   costUsd: number;
 }
@@ -20,6 +91,8 @@ export interface RunnerLedgerStats {
   ok: number;
   inputTokens: number;
   outputTokens: number;
+  cacheReadTokens?: number;
+  cacheWriteTokens?: number;
   totalTokens: number;
   costUsd: number;
 }
@@ -35,6 +108,7 @@ export interface LedgerSummary {
   totalOutputTokens: number;
   totalReasoningTokens: number;
   totalCacheReadTokens: number;
+  totalCacheWriteTokens: number;
   totalTokens: number;
   totalCostUsd: number;
   byRole: Record<string, RoleLedgerStats>;
@@ -43,12 +117,7 @@ export interface LedgerSummary {
 }
 
 export function computeRowTotalTokens(row: LedgerRow): number {
-  const u = row.usage;
-  if (!u) return 0;
-  if (typeof u.totalTokens === "number" && Number.isFinite(u.totalTokens) && u.totalTokens > 0) {
-    return u.totalTokens;
-  }
-  return (u.inputTokens ?? 0) + (u.outputTokens ?? 0) + (u.reasoningTokens ?? 0);
+  return normalizeRunUsage(row.usage, row.runner).totalTokens;
 }
 
 export async function appendLedger(row: LedgerRow, filePath: string = ledgerPath()): Promise<void> {
@@ -99,6 +168,7 @@ export function summarizeLedger(rows: LedgerRow[]): LedgerSummary {
   let totalOutputTokens = 0;
   let totalReasoningTokens = 0;
   let totalCacheReadTokens = 0;
+  let totalCacheWriteTokens = 0;
   let totalTokens = 0;
   let totalCostUsd = 0;
 
@@ -113,17 +183,20 @@ export function summarizeLedger(rows: LedgerRow[]): LedgerSummary {
     if (row.errorKind === "auth_error") authErrorCount += 1;
     if (row.fallbackUsed) fallbackCount += 1;
 
-    const rowIn = row.usage?.inputTokens ?? 0;
-    const rowOut = row.usage?.outputTokens ?? 0;
-    const rowReason = row.usage?.reasoningTokens ?? 0;
-    const rowCache = row.usage?.cacheReadTokens ?? 0;
-    const rowTotal = computeRowTotalTokens(row);
-    const rowCost = row.usage?.costUsd ?? 0;
+    const norm = normalizeRunUsage(row.usage, row.runner);
+    const rowIn = norm.inputTokens;
+    const rowOut = norm.outputTokens;
+    const rowReason = norm.reasoningTokens;
+    const rowCacheRead = norm.cacheReadTokens;
+    const rowCacheWrite = norm.cacheWriteTokens;
+    const rowTotal = norm.totalTokens;
+    const rowCost = nonNegFinite(row.usage?.costUsd);
 
     totalInputTokens += rowIn;
     totalOutputTokens += rowOut;
     totalReasoningTokens += rowReason;
-    totalCacheReadTokens += rowCache;
+    totalCacheReadTokens += rowCacheRead;
+    totalCacheWriteTokens += rowCacheWrite;
     totalTokens += rowTotal;
     totalCostUsd += rowCost;
 
@@ -142,6 +215,12 @@ export function summarizeLedger(rows: LedgerRow[]): LedgerSummary {
     if (row.fallbackUsed) stats.fallbacks += 1;
     stats.inputTokens += rowIn;
     stats.outputTokens += rowOut;
+    if (rowCacheRead > 0) {
+      stats.cacheReadTokens = (stats.cacheReadTokens ?? 0) + rowCacheRead;
+    }
+    if (rowCacheWrite > 0) {
+      stats.cacheWriteTokens = (stats.cacheWriteTokens ?? 0) + rowCacheWrite;
+    }
     stats.totalTokens += rowTotal;
     stats.costUsd += rowCost;
     durationTotals[row.role] = (durationTotals[row.role] ?? 0) + (row.durationMs || 0);
@@ -158,6 +237,12 @@ export function summarizeLedger(rows: LedgerRow[]): LedgerSummary {
     if (row.ok) rStats.ok += 1;
     rStats.inputTokens += rowIn;
     rStats.outputTokens += rowOut;
+    if (rowCacheRead > 0) {
+      rStats.cacheReadTokens = (rStats.cacheReadTokens ?? 0) + rowCacheRead;
+    }
+    if (rowCacheWrite > 0) {
+      rStats.cacheWriteTokens = (rStats.cacheWriteTokens ?? 0) + rowCacheWrite;
+    }
     rStats.totalTokens += rowTotal;
     rStats.costUsd += rowCost;
   }
@@ -177,6 +262,7 @@ export function summarizeLedger(rows: LedgerRow[]): LedgerSummary {
     totalOutputTokens,
     totalReasoningTokens,
     totalCacheReadTokens,
+    totalCacheWriteTokens,
     totalTokens,
     totalCostUsd,
     byRole,
