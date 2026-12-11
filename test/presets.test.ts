@@ -85,11 +85,16 @@ describe("presets (antigravity-20 / antigravity-100 / custom)", () => {
         manualTester?.chain.some((t) => t.runner === "codex" || t.model?.startsWith("openai/")),
       ).toBe(false);
       expect(manualTester?.chain.some((t) => t.model?.includes("free"))).toBe(false);
+      expect(cfg.roles.checker?.readOnly).toBe(true);
+      expect(cfg.roles.checker?.neverDowngrade).toBe(true);
 
       const router = resolveRouterConfig(cfg);
       expect(router.judgeFallback).toBeDefined();
       expect(router.judgeFallback!.length).toBeGreaterThanOrEqual(1);
       expect(router.judgeFallback!.some((t) => t.model?.includes("free"))).toBe(false);
+      expect(
+        (router.judgeFallback ?? []).some((t) => t.runner === "codex" || t.model?.startsWith("openai/")),
+      ).toBe(false);
 
       const summary = summaryById.get(id);
       expect(summary).toBeDefined();

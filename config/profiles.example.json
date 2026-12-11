@@ -70,7 +70,7 @@
       ]
     },
     "manual_tester": {
-      "description": "Manual verification, exploratory QA, interactive end-to-end/browser/CLI checks, and reproduction scripts.",
+      "description": "Manual QA, Playwright / Chrome DevTools verification, spinning up test environments, and routine test setup.",
       "readOnly": false,
       "maxConcurrency": 3,
       "chain": [
