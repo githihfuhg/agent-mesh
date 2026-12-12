@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { describe, expect, it } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { computeRowTotalTokens, normalizeRunUsage, summarizeLedger } from "../src/ledger.ts";
@@ -14,6 +14,7 @@ import {
   parseCodexRateLimitsLine,
   parseOpenCodeGoUsageJson,
   parseOpenCodeStatsJson,
+  readCodexQuotaSnapshot,
   readOpenCodeGoApiKeys,
 } from "../src/usage.ts";
 
@@ -550,5 +551,179 @@ describe("harness quotas and per-task token telemetry", () => {
     expect(summary.byRunner.opencode?.inputTokens).toBe(903_507);
     expect(summary.byRunner.opencode?.cacheReadTokens).toBe(831_232);
     expect(summary.byRole.checker?.cacheReadTokens).toBe(1_672_448);
+  });
+
+  it("ignores expired mtime-bumped Codex rollouts and picks the newest fresh rate_limits event", () => {
+    const tmpHome = mkdtempSync(join(tmpdir(), "agent-mesh-codex-quota-"));
+    try {
+      const binDir = join(tmpHome, ".local", "bin");
+      mkdirSync(binDir, { recursive: true });
+      const fakeCodex = join(binDir, "codex");
+      writeFileSync(fakeCodex, "#!/bin/sh\nexit 0\n", "utf8");
+      chmodSync(fakeCodex, 0o755);
+
+      const nowMs = Date.parse("2026-12-12T14:30:00.000Z");
+      const novDir = join(tmpHome, ".codex", "sessions", "2026", "11", "10");
+      const decDir = join(tmpHome, ".codex", "sessions", "2026", "12", "12");
+      mkdirSync(novDir, { recursive: true });
+      mkdirSync(decDir, { recursive: true });
+
+      const novFile = join(novDir, "rollout-2026-11-10T18-51-46-old.jsonl");
+      writeFileSync(
+        novFile,
+        JSON.stringify({
+          timestamp: "2026-11-10T18:55:00.000Z",
+          type: "event_msg",
+          payload: {
+            type: "token_count",
+            rate_limits: {
+              plan_type: "pro",
+              primary: {
+                used_percent: 29.0,
+                window_minutes: 10080,
+                resets_at: Math.floor(Date.parse("2026-11-17T17:56:00.000Z") / 1000),
+              },
+            },
+          },
+        }) + "\n",
+        "utf8",
+      );
+
+      const decMorningFile = join(decDir, "rollout-2026-12-12T08-00-00-morning.jsonl");
+      writeFileSync(
+        decMorningFile,
+        JSON.stringify({
+          timestamp: "2026-12-12T08:15:00.000Z",
+          type: "event_msg",
+          payload: {
+            type: "token_count",
+            rate_limits: {
+              plan_type: "pro",
+              primary: {
+                used_percent: 20.0,
+                window_minutes: 300,
+                resets_at: Math.floor(Date.parse("2026-12-12T13:00:00.000Z") / 1000),
+              },
+              secondary: {
+                used_percent: 12.0,
+                window_minutes: 10080,
+                resets_at: Math.floor(Date.parse("2026-12-19T04:55:31.000Z") / 1000),
+              },
+            },
+          },
+        }) + "\n",
+        "utf8",
+      );
+
+      const decLatestFile = join(decDir, "rollout-2026-12-12T14-20-00-latest.jsonl");
+      writeFileSync(
+        decLatestFile,
+        JSON.stringify({
+          timestamp: "2026-12-12T14:25:00.000Z",
+          type: "event_msg",
+          payload: {
+            type: "token_count",
+            rate_limits: {
+              plan_type: "pro",
+              primary: {
+                used_percent: 4.0,
+                window_minutes: 10080,
+                resets_at: Math.floor(Date.parse("2026-12-19T04:55:31.000Z") / 1000),
+              },
+              credits: { has_credits: true, balance: "61986" },
+            },
+          },
+        }) + "\n",
+        "utf8",
+      );
+
+      // Create 8 newer empty/no-rate-limits sessions so a small mtime-only limit (6) would miss decLatestFile.
+      for (let i = 0; i < 8; i++) {
+        const emptyFile = join(decDir, `rollout-2026-12-12T14-26-0${i}-empty.jsonl`);
+        writeFileSync(
+          emptyFile,
+          JSON.stringify({ timestamp: "2026-12-12T14:26:00.000Z", type: "session_meta" }) + "\n",
+          "utf8",
+        );
+        const ts = new Date(nowMs - (10 - i) * 1000);
+        utimesSync(emptyFile, ts, ts);
+      }
+
+      // Bump mtime of both the expired Nov 10 file and the older Dec 12 morning file ABOVE decLatestFile.
+      const tLatest = new Date(nowMs - 60_000);
+      const tMorningBumped = new Date(nowMs - 2_000);
+      const tNovBumped = new Date(nowMs - 1_000);
+      utimesSync(decLatestFile, tLatest, tLatest);
+      utimesSync(decMorningFile, tMorningBumped, tMorningBumped);
+      utimesSync(novFile, tNovBumped, tNovBumped);
+
+      const snapshot = readCodexQuotaSnapshot(tmpHome, nowMs);
+      expect(snapshot.status).toBe("ok");
+      expect(snapshot.plan).toBe("pro");
+      expect(snapshot.buckets).toHaveLength(1);
+      expect(snapshot.buckets[0]?.remainingPct).toBe(96);
+      expect(snapshot.buckets[0]?.window).toBe("weekly");
+      expect(snapshot.buckets[0]?.resetAt).toBe("2026-12-19T04:55:31.000Z");
+
+      // Removing the latest file leaves decMorningFile, which has an expired 5h bucket and a fresh weekly bucket.
+      rmSync(decLatestFile);
+      const fallbackSnapshot = readCodexQuotaSnapshot(tmpHome, nowMs);
+      expect(fallbackSnapshot.status).toBe("ok");
+      expect(fallbackSnapshot.buckets).toHaveLength(1);
+      expect(fallbackSnapshot.buckets[0]?.window).toBe("weekly");
+      expect(fallbackSnapshot.buckets[0]?.remainingPct).toBe(88);
+
+      // Removing decMorningFile leaves only expired Nov 10 telemetry -> must report unavailable, not 71%.
+      rmSync(decMorningFile);
+      const expiredOnlySnapshot = readCodexQuotaSnapshot(tmpHome, nowMs);
+      expect(expiredOnlySnapshot.status).toBe("unavailable");
+      expect(expiredOnlySnapshot.buckets).toEqual([]);
+
+      // Large (>256 KiB) rollout whose final event only has an expired 5h bucket still recovers
+      // an earlier fresh weekly bucket from the tail without returning unavailable.
+      const largeFile = join(decDir, "rollout-2026-12-12T14-27-00-large.jsonl");
+      const paddingLine = JSON.stringify({ type: "log", text: "x".repeat(4096) }) + "\n";
+      const freshWeeklyLine =
+        JSON.stringify({
+          timestamp: "2026-12-12T14:24:00.000Z",
+          type: "event_msg",
+          payload: {
+            type: "token_count",
+            rate_limits: {
+              plan_type: "pro",
+              primary: {
+                used_percent: 6.0,
+                window_minutes: 10080,
+                resets_at: Math.floor(Date.parse("2026-12-19T04:55:31.000Z") / 1000),
+              },
+            },
+          },
+        }) + "\n";
+      const expiredTailLine =
+        JSON.stringify({
+          timestamp: "2026-12-12T14:26:30.000Z",
+          type: "event_msg",
+          payload: {
+            type: "token_count",
+            rate_limits: {
+              plan_type: "pro",
+              primary: {
+                used_percent: 50.0,
+                window_minutes: 300,
+                resets_at: Math.floor(Date.parse("2026-12-12T14:00:00.000Z") / 1000),
+              },
+            },
+          },
+        }) + "\n";
+      writeFileSync(largeFile, paddingLine.repeat(80) + freshWeeklyLine + expiredTailLine, "utf8");
+
+      const largeSnapshot = readCodexQuotaSnapshot(tmpHome, nowMs);
+      expect(largeSnapshot.status).toBe("ok");
+      expect(largeSnapshot.buckets).toHaveLength(1);
+      expect(largeSnapshot.buckets[0]?.window).toBe("weekly");
+      expect(largeSnapshot.buckets[0]?.remainingPct).toBe(94);
+    } finally {
+      rmSync(tmpHome, { recursive: true, force: true });
+    }
   });
 });

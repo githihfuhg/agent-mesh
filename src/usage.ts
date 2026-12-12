@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { resolveBinary } from "./providers.ts";
@@ -94,9 +94,11 @@ export function parseCodexRateLimitsLine(line: string): {
   buckets: HarnessQuotaBucket[];
   plan?: string;
   detail: string;
+  eventTimestampMs?: number;
 } | null {
   try {
     const ev = JSON.parse(line) as {
+      timestamp?: string;
       type?: string;
       payload?: {
         type?: string;
@@ -160,18 +162,36 @@ export function parseCodexRateLimitsLine(line: string): {
     const detail = Number.isFinite(balanceNum)
       ? `Latest session telemetry (${Math.round(balanceNum).toLocaleString()} credits)`
       : "Latest session telemetry";
+    const parsedTs = typeof ev.timestamp === "string" ? Date.parse(ev.timestamp) : NaN;
+    const eventTimestampMs = Number.isFinite(parsedTs) ? parsedTs : undefined;
 
-    return { buckets, ...(plan ? { plan } : {}), detail };
+    return {
+      buckets,
+      ...(plan ? { plan } : {}),
+      detail,
+      ...(eventTimestampMs !== undefined ? { eventTimestampMs } : {}),
+    };
   } catch {
     return null;
   }
 }
 
-function findRecentCodexSessionFiles(sessionsDir: string, limit: number = 6): string[] {
-  if (!existsSync(sessionsDir)) return [];
-  const found: Array<{ path: string; mtimeMs: number }> = [];
+interface CodexSessionFile {
+  path: string;
+  relPath: string;
+  mtimeMs: number;
+  size: number;
+}
 
-  const walk = (dir: string, depth: number) => {
+function findRecentCodexSessionFiles(
+  sessionsDir: string,
+  mtimeLimit: number = 24,
+  pathLimit: number = 12,
+): CodexSessionFile[] {
+  if (!existsSync(sessionsDir)) return [];
+  const found: CodexSessionFile[] = [];
+
+  const walk = (dir: string, relPrefix: string, depth: number) => {
     if (depth > 4) return;
     let entries;
     try {
@@ -181,11 +201,13 @@ function findRecentCodexSessionFiles(sessionsDir: string, limit: number = 6): st
     }
     for (const ent of entries) {
       const full = join(dir, ent.name);
+      const rel = relPrefix ? `${relPrefix}/${ent.name}` : ent.name;
       if (ent.isDirectory()) {
-        walk(full, depth + 1);
+        walk(full, rel, depth + 1);
       } else if (ent.isFile() && ent.name.endsWith(".jsonl")) {
         try {
-          found.push({ path: full, mtimeMs: statSync(full).mtimeMs });
+          const st = statSync(full);
+          found.push({ path: full, relPath: rel, mtimeMs: st.mtimeMs, size: st.size });
         } catch {
           // Ignore unreadable file.
         }
@@ -193,15 +215,127 @@ function findRecentCodexSessionFiles(sessionsDir: string, limit: number = 6): st
     }
   };
 
-  walk(sessionsDir, 0);
-  return found
-    .sort((a, b) => b.mtimeMs - a.mtimeMs)
-    .slice(0, limit)
-    .map((x) => x.path);
+  walk(sessionsDir, "", 0);
+  const byMtime = [...found].sort((a, b) => b.mtimeMs - a.mtimeMs).slice(0, mtimeLimit);
+  const byPath = [...found]
+    .sort((a, b) => (a.relPath < b.relPath ? 1 : a.relPath > b.relPath ? -1 : 0))
+    .slice(0, pathLimit);
+
+  const seen = new Set<string>();
+  const combined: CodexSessionFile[] = [];
+  for (const item of [...byMtime, ...byPath]) {
+    if (seen.has(item.path)) continue;
+    seen.add(item.path);
+    combined.push(item);
+  }
+  return combined;
 }
 
-export function readCodexQuotaSnapshot(homeDir: string = homedir()): HarnessQuotaSnapshot {
-  const fetchedAt = new Date().toISOString();
+const CODEX_TAIL_READ_BYTES = 256 * 1024;
+const CODEX_MAX_FULL_READ_BYTES = 32 * 1024 * 1024;
+
+function filterFreshCodexBuckets(
+  buckets: HarnessQuotaBucket[],
+  nowMs: number,
+): HarnessQuotaBucket[] {
+  return buckets.filter((b) => {
+    if (!b.resetAt) return true;
+    const resetMs = Date.parse(b.resetAt);
+    return !Number.isFinite(resetMs) || resetMs > nowMs;
+  });
+}
+
+function scanFreshRateLimitsBackwards(
+  text: string,
+  dropFirstPartialLine: boolean,
+  nowMs: number,
+): {
+  parsed: NonNullable<ReturnType<typeof parseCodexRateLimitsLine>>;
+  freshBuckets: HarnessQuotaBucket[];
+} | null {
+  const lines = text.trim().split(/\r?\n/);
+  const minIndex = dropFirstPartialLine ? 1 : 0;
+  for (let i = lines.length - 1; i >= minIndex; i--) {
+    const line = lines[i]!;
+    if (!line.includes("rate_limits")) continue;
+    const parsed = parseCodexRateLimitsLine(line);
+    if (!parsed) continue;
+    const freshBuckets = filterFreshCodexBuckets(parsed.buckets, nowMs);
+    if (freshBuckets.length > 0) {
+      return { parsed, freshBuckets };
+    }
+  }
+  return null;
+}
+
+function readLatestFreshCodexRateLimitsFromFile(
+  file: CodexSessionFile,
+  nowMs: number,
+): {
+  parsed: NonNullable<ReturnType<typeof parseCodexRateLimitsLine>>;
+  freshBuckets: HarnessQuotaBucket[];
+} | null {
+  if (file.size <= CODEX_TAIL_READ_BYTES) {
+    return scanFreshRateLimitsBackwards(readFileSync(file.path, "utf8"), false, nowMs);
+  }
+
+  let fd: number | null = null;
+  try {
+    fd = openSync(file.path, "r");
+    const buf = Buffer.allocUnsafe(CODEX_TAIL_READ_BYTES);
+    const bytesRead = readSync(fd, buf, 0, CODEX_TAIL_READ_BYTES, file.size - CODEX_TAIL_READ_BYTES);
+    const tailText = buf.subarray(0, bytesRead).toString("utf8");
+    const fromTail = scanFreshRateLimitsBackwards(tailText, true, nowMs);
+    if (fromTail) return fromTail;
+  } finally {
+    if (fd !== null) {
+      try {
+        closeSync(fd);
+      } catch {
+        // Ignore close errors.
+      }
+    }
+  }
+
+  if (file.size <= CODEX_MAX_FULL_READ_BYTES) {
+    return scanFreshRateLimitsBackwards(readFileSync(file.path, "utf8"), false, nowMs);
+  }
+  return null;
+}
+
+interface CodexRateLimitCandidate {
+  parsed: NonNullable<ReturnType<typeof parseCodexRateLimitsLine>>;
+  freshBuckets: HarnessQuotaBucket[];
+  eventTimestampMs?: number;
+  maxResetAtMs: number;
+  mtimeMs: number;
+}
+
+function isNewerCodexCandidate(
+  candidate: CodexRateLimitCandidate,
+  current: CodexRateLimitCandidate,
+): boolean {
+  // Strictly transitive total order:
+  // (hasEventTimestamp, eventTimestampMs, maxResetAtMs, mtimeMs)
+  const candHasTs = candidate.eventTimestampMs !== undefined ? 1 : 0;
+  const currHasTs = current.eventTimestampMs !== undefined ? 1 : 0;
+  if (candHasTs !== currHasTs) return candHasTs > currHasTs;
+
+  const candTs = candidate.eventTimestampMs ?? 0;
+  const currTs = current.eventTimestampMs ?? 0;
+  if (candTs !== currTs) return candTs > currTs;
+
+  if (candidate.maxResetAtMs !== current.maxResetAtMs) {
+    return candidate.maxResetAtMs > current.maxResetAtMs;
+  }
+  return candidate.mtimeMs > current.mtimeMs;
+}
+
+export function readCodexQuotaSnapshot(
+  homeDir: string = homedir(),
+  nowMs: number = Date.now(),
+): HarnessQuotaSnapshot {
+  const fetchedAt = new Date(nowMs).toISOString();
   const binary = resolveBinary("codex", homeDir);
   if (!binary) {
     return {
@@ -214,29 +348,48 @@ export function readCodexQuotaSnapshot(homeDir: string = homedir()): HarnessQuot
   }
 
   const sessionsDir = join(homeDir, ".codex", "sessions");
-  const files = findRecentCodexSessionFiles(sessionsDir, 6);
+  const files = findRecentCodexSessionFiles(sessionsDir);
+  let best: CodexRateLimitCandidate | null = null;
+
   for (const file of files) {
     try {
-      const content = readFileSync(file, "utf8");
-      const lines = content.trim().split(/\r?\n/);
-      for (let i = lines.length - 1; i >= 0; i--) {
-        const line = lines[i]!;
-        if (!line.includes("rate_limits")) continue;
-        const parsed = parseCodexRateLimitsLine(line);
-        if (parsed) {
-          return {
-            runner: "codex",
-            status: "ok",
-            detail: parsed.detail,
-            ...(parsed.plan ? { plan: parsed.plan } : {}),
-            fetchedAt,
-            buckets: parsed.buckets,
-          };
+      const match = readLatestFreshCodexRateLimitsFromFile(file, nowMs);
+      if (!match) continue;
+      const { parsed, freshBuckets } = match;
+
+      let maxResetAtMs = 0;
+      for (const b of freshBuckets) {
+        if (!b.resetAt) continue;
+        const resetMs = Date.parse(b.resetAt);
+        if (Number.isFinite(resetMs) && resetMs > maxResetAtMs) {
+          maxResetAtMs = resetMs;
         }
+      }
+
+      const candidate: CodexRateLimitCandidate = {
+        parsed,
+        freshBuckets,
+        ...(parsed.eventTimestampMs !== undefined ? { eventTimestampMs: parsed.eventTimestampMs } : {}),
+        maxResetAtMs,
+        mtimeMs: file.mtimeMs,
+      };
+      if (!best || isNewerCodexCandidate(candidate, best)) {
+        best = candidate;
       }
     } catch {
       // Try next file.
     }
+  }
+
+  if (best) {
+    return {
+      runner: "codex",
+      status: "ok",
+      detail: best.parsed.detail,
+      ...(best.parsed.plan ? { plan: best.parsed.plan } : {}),
+      fetchedAt,
+      buckets: best.freshBuckets,
+    };
   }
 
   return {
