@@ -1,4 +1,9 @@
 import { Box, Text, useApp, useInput } from "ink";
+import { existsSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { syncOpenCodeNativeSetup } from "../opencode-sync.ts";
+import { refreshQuotaBudget } from "../quota-monitor.ts";
 import { useEffect, useRef, useState } from "react";
 import { loadProfiles, saveProfiles } from "../config.ts";
 import { readLedger, summarizeLedger, type LedgerSummary } from "../ledger.ts";
@@ -70,12 +75,23 @@ export function App() {
       setNowMs(Date.now());
       setQuotaState(loadQuotaState());
       setLedgerSummary(summarizeLedger(readLedger()));
+      if (!pickerOpen) {
+        try {
+          const fresh = loadProfiles();
+          setConfig((prev) =>
+            JSON.stringify(prev) === JSON.stringify(fresh.config) ? prev : fresh.config,
+          );
+          setProfilesSource(fresh.source);
+        } catch {
+          // Ignore transient partial writes while polling.
+        }
+      }
     }, 2500);
     return () => {
       clearInterval(interval);
       if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
     };
-  }, []);
+  }, [pickerOpen]);
 
   useInput((input, key) => {
     if (pickerOpen) return;
@@ -109,6 +125,15 @@ export function App() {
       const savedTo = saveProfiles(next);
       setConfig(next);
       setProfilesSource(savedTo);
+      void refreshQuotaBudget({ force: true, config: next }).catch(() => {});
+      if (existsSync(join(homedir(), ".config", "opencode"))) {
+        try {
+          syncOpenCodeNativeSetup(next, { mergeConfig: false });
+        } catch {
+          showToast("Profile saved, OpenCode sync failed");
+          return;
+        }
+      }
       showToast(`Saved: ${message}`);
     } catch (error) {
       showToast(`Save error: ${error instanceof Error ? error.message : String(error)}`);

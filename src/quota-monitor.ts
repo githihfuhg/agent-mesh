@@ -513,6 +513,9 @@ export function readQuotaBudget(opts?: {
   const bPath = opts?.budgetPath ?? quotaBudgetPath();
   const raw = readBudgetRaw(bPath);
   if (!raw) return null;
+  if (opts?.config && raw.policyKey !== JSON.stringify(resolveQuotaPolicyConfig(opts.config))) {
+    return null;
+  }
 
   const nowMs = opts?.nowMs ?? Date.now();
   const policy = resolveQuotaPolicyConfig(opts?.config);
@@ -614,7 +617,17 @@ export async function refreshQuotaBudget(opts?: {
   const qPath = opts?.quotaPath ?? quotaStatePath();
   const sPath = opts?.slotsPath ?? slotsStatePath();
 
+  let config = opts?.config;
+  if (!config) {
+    try {
+      config = loadProfiles().config;
+    } catch {
+      // Use default limits when starting without a profile.
+    }
+  }
+  const policy = resolveQuotaPolicyConfig(config);
   const existing = readQuotaBudget({
+    config,
     budgetPath: bPath,
     slotsPath: sPath,
     quotaPath: qPath,
@@ -642,15 +655,6 @@ export async function refreshQuotaBudget(opts?: {
   }
 
   try {
-    let config = opts?.config;
-    if (!config) {
-      try {
-        config = loadProfiles().config;
-      } catch {
-        config = undefined;
-      }
-    }
-    const policy = resolveQuotaPolicyConfig(config);
     const collectFn = opts?.collectFn ?? collectHarnessQuotas;
     const snapshots = await collectFn();
     const bucketMap = groupBucketsByPool(snapshots);
@@ -695,6 +699,7 @@ export async function refreshQuotaBudget(opts?: {
     }
 
     const snapshot: QuotaBudgetSnapshot = {
+      policyKey: JSON.stringify(policy),
       updatedAt: new Date(nowMs).toISOString(),
       ...(opts?.force
         ? { lastForcedRefreshAt: new Date(nowMs).toISOString() }
@@ -821,24 +826,50 @@ export function startQuotaMonitorPoller(opts?: {
   config?: ProfilesConfig;
   pollIntervalMs?: number;
 }): { stop: () => void } {
-  const policy = resolveQuotaPolicyConfig(opts?.config);
-  const intervalMs = opts?.pollIntervalMs ?? policy.pollIntervalMs;
+  let stopped = false;
+  let timer: ReturnType<typeof setTimeout> | null = null;
 
-  // Non-blocking initial refresh
-  void refreshQuotaBudget({ config: opts?.config }).catch(() => {});
+  const resolveIntervalMs = (): number => {
+    if (opts?.pollIntervalMs !== undefined) return opts.pollIntervalMs;
+    if (opts?.config) return resolveQuotaPolicyConfig(opts.config).pollIntervalMs;
+    try {
+      return resolveQuotaPolicyConfig(loadProfiles().config).pollIntervalMs;
+    } catch {
+      return resolveQuotaPolicyConfig().pollIntervalMs;
+    }
+  };
 
-  const timer = setInterval(() => {
-    void refreshQuotaBudget({ config: opts?.config }).catch(() => {});
-  }, intervalMs);
+  const scheduleNext = () => {
+    if (stopped) return;
+    const delayMs = Math.max(1_000, resolveIntervalMs());
+    timer = setTimeout(() => {
+      if (stopped) return;
+      void refreshQuotaBudget({ config: opts?.config })
+        .catch(() => {})
+        .finally(() => {
+          scheduleNext();
+        });
+    }, delayMs);
+    // Do not prevent short-lived CLI processes from exiting
+    if (typeof timer === "object" && timer !== null && "unref" in timer) {
+      (timer as { unref: () => void }).unref();
+    }
+  };
 
-  // Do not prevent short-lived CLI processes from exiting
-  if (typeof timer === "object" && timer !== null && "unref" in timer) {
-    (timer as { unref: () => void }).unref();
-  }
+  // Non-blocking initial refresh, then dynamically reschedule using live pollIntervalMs
+  void refreshQuotaBudget({ config: opts?.config })
+    .catch(() => {})
+    .finally(() => {
+      scheduleNext();
+    });
 
   return {
     stop() {
-      clearInterval(timer);
+      stopped = true;
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
     },
   };
 }

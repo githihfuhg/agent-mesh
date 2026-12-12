@@ -69,6 +69,30 @@ describe("MCP auto-detach, mesh_wait, attachments, and raised timeouts", () => {
     }
   });
 
+  it("uses the current checker chain for every request unless explicitly overridden", async () => {
+    const seen: string[] = [];
+    const server = createAgentMeshServer({
+      profilesPath: profilesFile, quotaPath, ledgerFilePath,
+      runsStore: { runsPath, chatsDir, logsDir },
+      runTargetFn: async ({ target }) => {
+        seen.push(target.model!);
+        return { ok: true, runner: target.runner, model: target.model, output: "OK",
+          durationMs: 1, exitCode: 0, rateLimited: false, errorKind: "none" };
+      },
+    });
+    const delegate = getToolHandler(server, "mesh_delegate");
+    const args = { task: "Review", cwd: tempDir, role: "checker", runner: "codex",
+      model: "old-model", variant: "high", inheritContext: false };
+    const profile = JSON.parse(readFileSync(profilesFile, "utf8"));
+    for (const model of ["new-model", "updated-model"]) {
+      profile.roles.checker.chain = [{ runner: "codex", model, variant: "medium" }];
+      writeFileSync(profilesFile, JSON.stringify(profile));
+      await delegate(args);
+    }
+    await delegate({ ...args, overrideRole: true });
+    expect(seen).toEqual(["new-model", "updated-model", "old-model"]);
+  });
+
   it("returns fast mesh_delegate results synchronously in one call", async () => {
     const server = createAgentMeshServer({
       profilesPath: profilesFile,

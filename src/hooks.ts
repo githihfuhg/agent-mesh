@@ -303,13 +303,15 @@ export function isSameExecutorModel(
   return false;
 }
 
-const SCOPED_MESH_TOOLS = new Set(["mesh_research", "mesh_delegate", "mesh_monitor", "mesh_wait"]);
+const SCOPED_MESH_TOOLS = new Set([
+  "mesh_research", "mesh_delegate", "mesh_monitor", "mesh_wait", "mesh_list_models", "mesh_presets",
+]);
 const BARE_MESH_TOOL_RE =
-  /^(mesh_(?:research|delegate|monitor|wait|global_monitor|app_[a-zA-Z0-9_-]+))$/;
+  /^(mesh_(?:research|delegate|monitor|wait|list_models|presets|global_monitor|app_[a-zA-Z0-9_-]+))$/;
 const PREFIXED_MCP_TOOL_RE =
-  /^mcp__(.+)__(mesh_(?:research|delegate|monitor|wait|global_monitor|app_[a-zA-Z0-9_-]+))$/;
+  /^mcp__(.+)__(mesh_(?:research|delegate|monitor|wait|list_models|presets|global_monitor|app_[a-zA-Z0-9_-]+))$/;
 const PREFIXED_SERVER_TOOL_RE =
-  /^(.+?)(?:__|:|_)(mesh_(?:research|delegate|monitor|wait|global_monitor|app_[a-zA-Z0-9_-]+))$/;
+  /^(.+?)(?:__|:|_)(mesh_(?:research|delegate|monitor|wait|list_models|presets|global_monitor|app_[a-zA-Z0-9_-]+))$/;
 const AGENT_MESH_SERVER_RE = /(?:^|[_:/.-])agent[-_]mesh(?:$|[_:/.-])/i;
 const BLOCKED_PRE_TOOL_REASON =
   "Direct model access to agent-mesh global/app tools is blocked to enforce per-chat isolation.";
@@ -1159,6 +1161,7 @@ export async function evaluateHookPayloadAsync(
 
   // 1. Check short-TTL cache first (0ms hit on retries or identical prompts).
   const cached = lookupCachedJudge(prompt, {
+    config,
     ...(opts?.cachePath ? { cachePath: opts.cachePath } : {}),
     now,
   });
@@ -1261,7 +1264,7 @@ export async function evaluateHookPayloadAsync(
         ...(judgeModel ? { judgeModel } : {}),
         parsed: parsedForCache,
       },
-      { ...(opts?.cachePath ? { cachePath: opts.cachePath } : {}), now },
+      { config, ...(opts?.cachePath ? { cachePath: opts.cachePath } : {}), now },
     );
     const advice = buildHookAdviceFromVerdict(verdict, config, quota, now, harness, callerModel);
     return formatHarnessHookOutput(harness, advice, chatId);

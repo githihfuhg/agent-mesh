@@ -26,6 +26,7 @@ import {
   formatBindWaitingHint,
   isBindWaitingStatus,
   isUnboundChatView,
+  normalizeChatId,
   selectGlobalChatFilter,
   shouldApplyResponse,
   UNBOUND_POLL_DELAY_MS,
@@ -96,22 +97,18 @@ async function fetchUnboundChats() {
     if (Array.isArray(data?.chats)) {
       const chats = data.chats as ChatSummary[];
       state.chats = chats;
-      if (unboundBaseline === null) {
-        unboundBaseline = captureUnboundBaseline(chats);
-      } else {
-        const autoChatId = detectAutoBindChatId(unboundBaseline, chats);
-        if (autoChatId && bindChatManually(state, autoChatId)) {
-          unboundBaseline = null;
-          clearUnboundPollTimer();
-          clearBindWaitTimer();
-          snapshotSeq++;
-          scheduleNextPoll();
-          render();
-          void fetchSnapshot(true);
-          return;
-        }
-        unboundBaseline = captureUnboundBaseline(chats);
+      const autoChatId = normalizeChatId(data.currentChatId) ?? detectAutoBindChatId(unboundBaseline, chats);
+      if (autoChatId && bindChatManually(state, autoChatId)) {
+        unboundBaseline = null;
+        clearUnboundPollTimer();
+        clearBindWaitTimer();
+        snapshotSeq++;
+        scheduleNextPoll();
+        render();
+        void fetchSnapshot(true);
+        return;
       }
+      unboundBaseline = captureUnboundBaseline(chats);
       if (state.statusMessage?.startsWith("Waiting for mesh_monitor")) {
         state.statusMessage = formatBindWaitingHint(state.chats.length > 0);
       }

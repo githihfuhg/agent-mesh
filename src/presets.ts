@@ -164,6 +164,7 @@ export function applyPreset(
     existing = null;
   }
 
+  const preservedQuotaPolicy = existing?.quotaPolicy ?? found.config.quotaPolicy;
   const nextConfig: ProfilesConfig = {
     version: 1,
     activePreset: found.id,
@@ -176,6 +177,7 @@ export function applyPreset(
     worktree: existing?.worktree
       ? resolveWorktreeConfig(existing)
       : resolveWorktreeConfig(found.config),
+    ...(preservedQuotaPolicy ? { quotaPolicy: preservedQuotaPolicy } : {}),
   };
 
   const savedTo = saveProfiles(nextConfig, opts?.profilesPath ?? profilesPath());
@@ -214,6 +216,7 @@ export function saveUserPreset(
     router: resolveRouterConfig(sourceConfig),
     inheritance: resolveInheritanceConfig(sourceConfig),
     worktree: resolveWorktreeConfig(sourceConfig),
+    ...(sourceConfig.quotaPolicy ? { quotaPolicy: sourceConfig.quotaPolicy } : {}),
   };
 
   const filePayload = PresetFileSchema.parse({

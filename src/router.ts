@@ -53,20 +53,20 @@ const MAX_JUDGE_TASK_CHARS = 10_000;
 const JUDGE_CACHE_TTL_MS = 3 * 60_000;
 const JUDGE_CACHE_MAX_ENTRIES = 32;
 
-export function judgeCacheKey(text: string): string {
+export function judgeCacheKey(text: string, config?: ProfilesConfig): string {
   const normalized = text.trim().replace(/\s+/g, " ").toLowerCase();
-  return createHash("sha256").update(normalized).digest("hex").slice(0, 24);
+  return createHash("sha256").update(normalized).update(JSON.stringify(config ?? null)).digest("hex").slice(0, 24);
 }
 
 export function lookupCachedJudge(
   text: string,
-  opts?: { cachePath?: string; now?: number; ttlMs?: number },
+  opts?: { config?: ProfilesConfig; cachePath?: string; now?: number; ttlMs?: number },
 ): CachedJudgeEntry | null {
   const path = opts?.cachePath ?? hookJudgeCachePath();
   if (!existsSync(path)) return null;
   const now = opts?.now ?? Date.now();
   const ttlMs = opts?.ttlMs ?? JUDGE_CACHE_TTL_MS;
-  const key = judgeCacheKey(text);
+  const key = judgeCacheKey(text, opts?.config);
   try {
     const raw = JSON.parse(readFileSync(path, "utf8")) as unknown;
     if (!Array.isArray(raw)) return null;
@@ -86,11 +86,11 @@ export function lookupCachedJudge(
 export function saveCachedJudge(
   text: string,
   entry: Omit<CachedJudgeEntry, "key" | "ts">,
-  opts?: { cachePath?: string; now?: number },
+  opts?: { config?: ProfilesConfig; cachePath?: string; now?: number },
 ): void {
   const path = opts?.cachePath ?? hookJudgeCachePath();
   const now = opts?.now ?? Date.now();
-  const key = judgeCacheKey(text);
+  const key = judgeCacheKey(text, opts?.config);
   let existing: CachedJudgeEntry[] = [];
   if (existsSync(path)) {
     try {
@@ -555,6 +555,15 @@ export function applyRouterPolicy(
       effectiveScore = routerConfig.minCheckerScore;
       notes.push(`checker floor -> ${routerConfig.minCheckerScore}`);
     }
+    return {
+      judge: {
+        rawScore: parsed.score, effectiveScore, confidence: parsed.confidence,
+        risky: parsed.risky, reason: parsed.reason, judgeModel, category: parsed.category,
+        policyNote: [...notes, "protected role chain preserved"].join("; "),
+        matchedRoute: "role",
+      },
+      chain: roleConfig.chain.map((target) => ({ ...target })),
+    };
   } else if (role !== "research" && !roleConfig.readOnly) {
     if (effectiveScore < routerConfig.minCodingScore) {
       effectiveScore = routerConfig.minCodingScore;
@@ -667,6 +676,7 @@ export async function classifyTask(opts: {
 
   if (opts.useCache) {
     const cached = lookupCachedJudge(opts.task, {
+      config: opts.config,
       ...(opts.cachePath ? { cachePath: opts.cachePath } : {}),
     });
     if (cached) {
@@ -723,7 +733,7 @@ export async function classifyTask(opts: {
     saveCachedJudge(
       opts.task,
       { parsed, ...(winningModel ? { judgeModel: winningModel } : {}) },
-      { ...(opts.cachePath ? { cachePath: opts.cachePath } : {}) },
+      { config: opts.config, ...(opts.cachePath ? { cachePath: opts.cachePath } : {}) },
     );
   }
   return applyRouterPolicy(parsed, roleConfig, opts.role, routerConfig, winningModel);

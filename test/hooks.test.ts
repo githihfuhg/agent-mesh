@@ -859,7 +859,7 @@ describe("LLM-judge hooks across 4 harnesses (antigravity, codex, claude, openco
         ).toEqual({});
       }
 
-      // Non-scoped mesh tools or unrelated tools pass through cleanly
+      // Profile inspection also signals the current conversation to the pane.
       expect(
         evaluatePreToolUseHook(
           harness,
@@ -871,7 +871,9 @@ describe("LLM-judge hooks across 4 harnesses (antigravity, codex, claude, openco
           },
           { env: cleanEnv },
         ),
-      ).toEqual({});
+      ).toEqual({
+        hookSpecificOutput: { ...expectedRewriteBase, updatedInput: { chatId: "sess-42" } },
+      });
     }
   });
 

@@ -211,6 +211,7 @@ export interface PoolBudget {
 }
 
 export interface QuotaBudgetSnapshot {
+  policyKey?: string;
   updatedAt: string;
   lastForcedRefreshAt?: string;
   pools: Record<string, PoolBudget>;

@@ -124,6 +124,12 @@ describe("presets (antigravity-20 / antigravity-100 / custom)", () => {
           ...seeded.config.worktree!,
           autoPruneStaleHours: 48,
         },
+        quotaPolicy: {
+          pollIntervalMs: 30_000,
+          pools: {
+            codex: { reserveFloorPct: 20, maxConcurrency: 2 },
+          },
+        },
       },
       profilesFile,
     );
@@ -133,6 +139,8 @@ describe("presets (antigravity-20 / antigravity-100 / custom)", () => {
     expect(switched.config.activePreset).toBe("antigravity-100");
     expect(switched.config.inheritance?.extraSkillDirs).toEqual(["/tmp/my-custom-skills"]);
     expect(switched.config.worktree?.autoPruneStaleHours).toBe(48);
+    expect(switched.config.quotaPolicy?.pollIntervalMs).toBe(30_000);
+    expect(switched.config.quotaPolicy?.pools?.codex?.reserveFloorPct).toBe(20);
 
     const reloaded = loadProfiles(profilesFile).config;
     expect(reloaded.activePreset).toBe("antigravity-100");
@@ -146,7 +154,13 @@ describe("presets (antigravity-20 / antigravity-100 / custom)", () => {
     const userDir = join(tempDir, "presets");
 
     const base = applyPreset("antigravity-20", { profilesPath: profilesFile, userDir });
-    const draft = { ...base.config, defaultTimeoutMs: 222_000 };
+    const draft = {
+      ...base.config,
+      defaultTimeoutMs: 222_000,
+      quotaPolicy: {
+        pollIntervalMs: 25_000,
+      },
+    };
     const saved = saveUserPreset(
       "my-team",
       { name: "My Team Preset", description: "Custom snapshot", config: draft },
@@ -156,6 +170,7 @@ describe("presets (antigravity-20 / antigravity-100 / custom)", () => {
     expect(saved.preset.source).toBe("user");
     expect(saved.preset.active).toBe(true);
     expect(saved.config.defaultTimeoutMs).toBe(222_000);
+    expect(saved.config.quotaPolicy?.pollIntervalMs).toBe(25_000);
 
     const del = deleteUserPreset("my-team", { profilesPath: profilesFile, userDir });
     expect(del.deleted).toBe("my-team");

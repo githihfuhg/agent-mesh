@@ -1388,10 +1388,18 @@ describe("MCP App UI scope state helpers", () => {
       await srv._registeredTools.mesh_monitor!.handler({ chatId: "chat-zero-runs" });
       const listAfterMonitor = await srv._registeredTools.mesh_app_list_chats!.handler({});
       const chatsAfterMonitor = listAfterMonitor.structuredContent?.chats as UiChatSummary[];
+      const pane = createAgentMeshServer({ runsStore: localStore }) as unknown as InspectableMcpServer;
+      const separate = await pane._registeredTools.mesh_app_list_chats!.handler({});
+      expect(detectAutoBindChatId(null, separate.structuredContent?.chats as UiChatSummary[])).toBe("chat-zero-runs");
       expect(chatsAfterMonitor).toHaveLength(1);
       expect(chatsAfterMonitor[0]?.chatId).toBe("chat-zero-runs");
       expect(chatsAfterMonitor[0]?.totalCount).toBe(0);
       expect(chatsAfterMonitor[0]?.mcpActivitySeq).toBe(1);
+      const recent = chatsAfterMonitor[0]!;
+      const now = recent.mcpActivityAt!;
+      expect(detectAutoBindChatId(null, [recent], now + 500)).toBe("chat-zero-runs");
+      expect(detectAutoBindChatId(null, [recent], now + 31_000)).toBeNull();
+      expect(detectAutoBindChatId(null, [recent, { ...recent, chatId: "other" }], now)).toBeNull();
       expect(detectAutoBindChatId(serverBaseline, chatsAfterMonitor)).toBe("chat-zero-runs");
 
       // Subsequent mesh_wait increments mcpActivitySeq for that chat

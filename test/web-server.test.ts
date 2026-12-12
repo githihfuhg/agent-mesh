@@ -9,10 +9,13 @@ import { startWebUiServer, type WebUiServerHandle } from "../src/web/server.ts";
 
 describe("web UI server", () => {
   let tempDir = "";
+  const previousHome = process.env.AGENT_MESH_HOME;
   let handle: WebUiServerHandle | null = null;
 
   beforeEach(() => {
     tempDir = mkdtempSync(join(tmpdir(), "agent-mesh-web-"));
+    // The worktree cleanup endpoint uses meshHome independently of profilesPath.
+    process.env.AGENT_MESH_HOME = tempDir;
   });
 
   afterEach(() => {
@@ -20,6 +23,8 @@ describe("web UI server", () => {
       handle.stop();
       handle = null;
     }
+    if (previousHome === undefined) delete process.env.AGENT_MESH_HOME;
+    else process.env.AGENT_MESH_HOME = previousHome;
     if (tempDir) rmSync(tempDir, { recursive: true, force: true });
   });
 

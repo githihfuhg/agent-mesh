@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
@@ -27,6 +27,7 @@ import { readQuotaBudget, refreshQuotaBudget, startQuotaMonitorPoller } from "..
 import { executeWithFallback, type RunTargetFn } from "../runners/index.ts";
 import {
   findLiveRun,
+  chatRunsFilePath,
   formatChatLabel,
   generateRunId,
   listLiveRuns,
@@ -50,6 +51,10 @@ import {
   type ManagedMcpJob,
   type McpToolResponse,
 } from "./jobs.ts";
+
+const overrideRoleSchema = z.boolean().optional().describe(
+  "For checker and neverDowngrade roles, set true only if the user explicitly requested overriding the saved target for this call.",
+);
 
 let providerCache: { at: number; providers: ProviderStatus[] } | null = null;
 const PROVIDER_CACHE_TTL_MS = 60_000;
@@ -126,6 +131,9 @@ export function extractChatIdFromExtra(extra: unknown): string | undefined {
   const candidates = [
     m.conversationId,
     m["com.google.antigravity/conversationId"],
+    m.chatId,
+    m.threadId,
+    m["openai/conversationId"],
     m.sessionId,
   ];
   for (const candidate of candidates) {
@@ -366,6 +374,8 @@ export function createAgentMeshServer(opts?: {
   const quotaPath = opts?.quotaPath;
   const ledgerFilePath = opts?.ledgerFilePath;
   const jobRegistry = new McpJobRegistry();
+  const titlesPath = resolveTitlesPath(opts?.titlesPath, runsStore);
+  const activityDir = join(dirname(titlesPath), "mcp-activity");
   let mcpActivitySeq = 0;
   const mcpActivityByChatId = new Map<
     string,
@@ -376,13 +386,42 @@ export function createAgentMeshServer(opts?: {
     if (!normalized || normalized === "__unassigned__") return;
     mcpActivitySeq += 1;
     const prev = mcpActivityByChatId.get(normalized);
-    mcpActivityByChatId.set(normalized, {
+    const activity = {
       seq: mcpActivitySeq,
       at: Date.now(),
       cwd: cwd?.trim() || prev?.cwd,
-    });
+    };
+    mcpActivityByChatId.set(normalized, activity);
+    // A monitor can be connected to another stdio server even before a run starts.
+    try {
+      mkdirSync(activityDir, { recursive: true });
+      const path = chatRunsFilePath(normalized, activityDir);
+      const tmp = path + "." + process.pid + ".tmp";
+      writeFileSync(tmp, JSON.stringify({ chatId: normalized, at: activity.at }), { mode: 0o600 });
+      renameSync(tmp, path);
+    } catch {
+      // Read-only state directories still support same-process binding.
+    }
   };
-  const titlesPath = resolveTitlesPath(opts?.titlesPath, runsStore);
+  const mergeRecentActivity = () => {
+    try {
+      for (const name of readdirSync(activityDir)) {
+        if (!name.endsWith(".json")) continue;
+        try {
+          const { chatId, at } = JSON.parse(readFileSync(join(activityDir, name), "utf8"));
+          if (typeof chatId !== "string" || !Number.isFinite(at) || Date.now() - at > 30_000) continue;
+          const prev = mcpActivityByChatId.get(chatId);
+          if (!prev || at > prev.at) {
+            mcpActivityByChatId.set(chatId, { at, seq: ++mcpActivitySeq, cwd: prev?.cwd });
+          }
+        } catch {
+          // Skip unreadable entries.
+        }
+      }
+    } catch {
+      // No shared activity yet.
+    }
+  };
   const titlesSyncOpts: SyncHostChatTitlesOptions = {
     ...opts?.chatTitlesSync,
     titlesPath,
@@ -422,10 +461,12 @@ export function createAgentMeshServer(opts?: {
         "List configured agent-mesh roles, complexity + UI router config, inheritance policy, discovered skills & MCP portability, worktrees, active cooldowns/auth errors, and discovered providers/models.",
       inputSchema: {
         refresh: z.boolean().optional().describe("Bypass 60s provider discovery cache."),
+        chatId: z.string().optional().describe("Current conversation ID for monitor binding."),
         cwd: z.string().optional().describe("Optional working directory for workspace skill/MCP inspection."),
       },
     },
-    async ({ refresh, cwd }) => {
+    async ({ refresh, cwd, chatId }, extra) => {
+      recordChatMcpActivity(extractChatIdFromExtra(extra) ?? normalizeChatId(chatId), cwd);
       try {
         const { config, source } = loadProfiles(profilesPath);
         const quota = loadQuotaState();
@@ -500,9 +541,10 @@ export function createAgentMeshServer(opts?: {
         cwd: z.string().min(1).describe("Absolute path to the working directory/repository."),
         paths: z.array(z.string()).optional().describe("Optional relative paths or files to prioritize."),
         role: z.string().optional().describe('Role name from profiles.json (default: "research").'),
-        runner: RunnerKindSchema.optional().describe("Optional runner override (opencode | codex | antigravity | claude | ollama)."),
-        model: z.string().optional().describe("Optional model id override (e.g. opencode/deepseek-v4.1-flash-free)."),
-        variant: VariantLevelSchema.optional().describe("Optional reasoning variant (low | medium | high | max)."),
+        overrideRole: overrideRoleSchema,
+        runner: RunnerKindSchema.optional().describe("Optional runner override (opencode | codex | antigravity | claude | ollama). Omit unless the user explicitly requested a specific runner so the live role config in profiles.json applies."),
+        model: z.string().optional().describe("Optional model id override. Omit unless the user explicitly requested a specific model so live runtime changes in profiles.json always apply."),
+        variant: VariantLevelSchema.optional().describe("Optional reasoning variant (low | medium | high | max). Omit unless the user explicitly requested a specific reasoning level."),
         skills: z.array(z.string()).optional().describe("Optional skill names to inline from host skills."),
         attachments: z
           .array(z.string().min(1))
@@ -517,7 +559,7 @@ export function createAgentMeshServer(opts?: {
       },
     },
     async (
-      { query, cwd, paths, role, runner, model, variant, skills, attachments, background, inheritContext, chatId },
+      { query, cwd, paths, role, overrideRole, runner, model, variant, skills, attachments, background, inheritContext, chatId },
       extra,
     ) => {
       try {
@@ -549,7 +591,7 @@ export function createAgentMeshServer(opts?: {
               ...(runTargetFn ? { runTargetFn } : {}),
               ...(quotaPath ? { quotaPath } : {}),
               ...(ledgerFilePath ? { ledgerFilePath } : {}),
-              override: {
+              override: !overrideRole && (targetRole === "checker" || config.roles[targetRole]?.neverDowngrade) ? undefined : {
                 ...(runner ? { runner } : {}),
                 ...(model ? { model } : {}),
                 ...(variant ? { variant } : {}),
@@ -650,13 +692,14 @@ export function createAgentMeshServer(opts?: {
           .string()
           .optional()
           .describe('Role name from profiles.json (default: "coder_routine"; use "ui_design" for frontend/UI, "checker" for review/audit, "manual_tester" for Playwright / Chrome DevTools verification, test-environment setup, and routine manual QA, or "auto" for router classification).'),
+        overrideRole: overrideRoleSchema,
         autoRoute: z
           .boolean()
           .optional()
           .describe("Use the configured complexity + UI judge to select model and variant automatically when no explicit model override is given."),
-        runner: RunnerKindSchema.optional().describe("Optional runner override (opencode | codex | antigravity | claude | ollama)."),
-        model: z.string().optional().describe("Optional model id override."),
-        variant: VariantLevelSchema.optional().describe("Optional reasoning variant (low | medium | high | max)."),
+        runner: RunnerKindSchema.optional().describe("Optional runner override (opencode | codex | antigravity | claude | ollama). Omit unless the user explicitly requested a specific runner so the live role config in profiles.json applies."),
+        model: z.string().optional().describe("Optional model id override. Omit unless the user explicitly requested a specific model so live runtime changes in profiles.json always apply."),
+        variant: VariantLevelSchema.optional().describe("Optional reasoning variant (low | medium | high | max). Omit unless the user explicitly requested a specific reasoning level."),
         skills: z.array(z.string()).optional().describe("Optional host skill names to inline into the worker prompt."),
         attachments: z
           .array(z.string().min(1))
@@ -684,6 +727,7 @@ export function createAgentMeshServer(opts?: {
         cwd,
         role,
         autoRoute,
+        overrideRole,
         runner,
         model,
         variant,
@@ -744,7 +788,7 @@ export function createAgentMeshServer(opts?: {
                 ...(quotaPath ? { quotaPath } : {}),
                 ...(ledgerFilePath ? { ledgerFilePath } : {}),
                 ...(ownedWorktree ? { worktreeBranch: ownedWorktree.branch } : {}),
-                override: {
+                override: !overrideRole && (targetRole === "checker" || config.roles[targetRole]?.neverDowngrade) ? undefined : {
                   ...(runner ? { runner } : {}),
                   ...(model ? { model } : {}),
                   ...(variant ? { variant } : {}),
@@ -1105,8 +1149,16 @@ export function createAgentMeshServer(opts?: {
       inputSchema: {},
       _meta: APP_ONLY_META,
     },
-    async () => {
+    async (_, extra) => {
       const allRuns = listLiveRuns({ ...runsStore, scope: "global", chatId: undefined });
+      const currentChatId = extractChatIdFromExtra(extra);
+      mergeRecentActivity();
+      // The pane and the worker may use different stdio processes. Only run
+      // starts are binding signals. Log updates and completion are not.
+      const starts = new Map<string, number>();
+      for (const run of allRuns) {
+        if (run.chatId) starts.set(run.chatId, Math.max(starts.get(run.chatId) ?? 0, Date.parse(run.startedAt) || 0));
+      }
       const chatIds = [
         ...allRuns.map((r) => r.chatId),
         ...mcpActivityByChatId.keys(),
@@ -1124,8 +1176,9 @@ export function createAgentMeshServer(opts?: {
         chats.push({
           ...c,
           chatId: id,
+          mcpActivityAt: Math.max(starts.get(id) ?? 0, activity?.at ?? 0),
           ...(activity
-            ? { mcpActivitySeq: activity.seq, mcpActivityAt: activity.at }
+            ? { mcpActivitySeq: activity.seq }
             : {}),
         });
       }
@@ -1150,9 +1203,10 @@ export function createAgentMeshServer(opts?: {
         const bTime = Math.max(Date.parse(b.lastActivityAt) || 0, b.mcpActivityAt ?? 0);
         return bTime - aTime;
       });
+      const payload = { chats, currentChatId };
       return {
-        content: [{ type: "text" as const, text: JSON.stringify({ chats }) }],
-        structuredContent: { chats },
+        content: [{ type: "text" as const, text: JSON.stringify(payload) }],
+        structuredContent: payload,
       };
     },
   );
@@ -1211,7 +1265,10 @@ export function createAgentMeshServer(opts?: {
     },
     async ({ preset, scope, chatId }, extra) => {
       try {
-        applyPreset(preset.trim(), presetOpts);
+        const applied = applyPreset(preset.trim(), presetOpts);
+        if (!profilesPath && !quotaPath) {
+          void refreshQuotaBudget({ force: true, config: applied.config }).catch(() => {});
+        }
         const effectiveScope = scope ?? "chat";
         const snapshot =
           effectiveScope === "global"
@@ -1317,10 +1374,12 @@ export function createAgentMeshServer(opts?: {
           .optional()
           .describe('Preset ID for "apply", "save", or "delete" (e.g. "antigravity-20", "antigravity-100").'),
         name: z.string().optional().describe('Human-readable label when action="save".'),
+        chatId: z.string().optional().describe("Current conversation ID for monitor binding."),
         description: z.string().optional().describe('Short description when action="save".'),
       },
     },
-    async ({ action, preset, name, description }) => {
+    async ({ action, preset, name, description, chatId }, extra) => {
+      recordChatMcpActivity(extractChatIdFromExtra(extra) ?? normalizeChatId(chatId));
       try {
         const op = action ?? "list";
         if (op === "list") {
@@ -1350,6 +1409,9 @@ export function createAgentMeshServer(opts?: {
 
         if (op === "apply") {
           const applied = applyPreset(preset.trim(), presetOpts);
+          if (!profilesPath && !quotaPath) {
+            void refreshQuotaBudget({ force: true, config: applied.config }).catch(() => {});
+          }
           return {
             content: [
               {
@@ -1372,6 +1434,9 @@ export function createAgentMeshServer(opts?: {
 
         if (op === "delete") {
           const deleted = deleteUserPreset(preset.trim(), presetOpts);
+          if (!profilesPath && !quotaPath) {
+            void refreshQuotaBudget({ force: true, config: deleted.config }).catch(() => {});
+          }
           return {
             content: [
               {
@@ -1393,6 +1458,9 @@ export function createAgentMeshServer(opts?: {
         }
 
         const saved = saveUserPreset(preset.trim(), { name, description }, presetOpts);
+        if (!profilesPath && !quotaPath) {
+          void refreshQuotaBudget({ force: true, config: saved.config }).catch(() => {});
+        }
         return {
           content: [
             {

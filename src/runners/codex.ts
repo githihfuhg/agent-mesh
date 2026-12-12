@@ -241,7 +241,8 @@ export async function runCodex(req: RunRequest): Promise<RunResult> {
     const parsed = parseCodexJsonOutput(res.stdout);
     const stdout = parsed.text;
     const stderr = res.stderr.trim();
-    const combinedErrors = [stderr, parsed.errorText ?? "", res.earlyAbort?.reason ?? ""]
+    // Keep the actionable failure visible in the monitor's truncated fallback reason.
+    const combinedErrors = [parsed.errorText ?? "", res.earlyAbort?.reason ?? "", stderr]
       .filter(Boolean)
       .join("\n");
     const classified = res.earlyAbort

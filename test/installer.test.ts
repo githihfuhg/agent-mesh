@@ -99,7 +99,7 @@ describe("installer & vendored superpowers", () => {
     const agyPreTool = agyHooks["agent-mesh-router"].PreToolUse;
     expect(agyPreTool).toHaveLength(1);
     expect(agyPreTool[0]?.matcher).toBe(
-      "call_mcp_tool|mcp_tool|.*mesh_(research|delegate|monitor|wait|global_monitor|app_.*)",
+      "call_mcp_tool|mcp_tool|.*mesh_(research|delegate|monitor|wait|list_models|presets|global_monitor|app_.*)",
     );
     expect(agyPreTool[0]?.hooks).toEqual([
       {
@@ -143,6 +143,8 @@ describe("installer & vendored superpowers", () => {
       "mesh_research",
       "mcp__agent-mesh__mesh_delegate",
       "mcp__agent_mesh__mesh_monitor",
+      "mcp__agent_mesh__mesh_list_models",
+      "mcp__agent_mesh__mesh_presets",
       "mcp__agent-mesh__mesh_wait",
       "mcp__plugin_agent-mesh_agent-mesh__mesh_delegate",
       "mcp__agent-mesh__mesh_global_monitor",
@@ -153,7 +155,7 @@ describe("installer & vendored superpowers", () => {
     for (const nonSample of [
       "mcp__other-server__mesh_research",
       "mcp__other-server__mesh_global_monitor",
-      "mcp__agent-mesh__mesh_list_models",
+      "mcp__other-server__mesh_list_models",
     ]) {
       expect(codexMatcherRe.test(nonSample)).toBe(false);
     }
@@ -192,7 +194,7 @@ describe("installer & vendored superpowers", () => {
     for (const nonSample of [
       "mcp__other-server__mesh_research",
       "mcp__other-server__mesh_global_monitor",
-      "mcp__agent-mesh__mesh_list_models",
+      "mcp__other-server__mesh_list_models",
     ]) {
       expect(claudeMatcherRe.test(nonSample)).toBe(false);
     }

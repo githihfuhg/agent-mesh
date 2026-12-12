@@ -186,7 +186,9 @@ function renderOpenCodeInstructions(
     "- **Research & Exploration:** Use native `task` with `subagent_type: \"mesh-research\"` instead of loading large files into the primary context.",
     "- **Scoped Coding (by complexity score 2..5):** Use native `task` with `subagent_type: \"mesh-coder-s2\"` (small edits/tests), `\"mesh-coder-s3\"` (routine features), `\"mesh-coder-s4\"` (multi-file logic), or `\"mesh-coder-s5\"` (architecture/security).",
     "- **UI / Visual Design:** Use native `task` with `subagent_type: \"mesh-ui\"`.",
-    "- **Code Review & Audits:** Use native `task` with `subagent_type: \"mesh-checker\"` when `mesh-checker` is primary, OR call MCP `mesh_delegate` with `role: \"checker\"` when cross-harness review (e.g. Codex CLI `gpt-6.2-sol#max`) is desired.",
+    config.roles.checker?.chain[0]?.runner === "opencode"
+      ? "- **Code Review & Audits:** Use native `task` with `subagent_type: \"mesh-checker\"`."
+      : "- **Code Review & Audits:** Call MCP `mesh_delegate` with `role: \"checker\"`. Omit runner, model and variant to use the current profile.",
     ...(config.roles.manual_tester?.chain?.length
       ? [
           "- **Manual QA & Test Environments (`mesh-tester`):** Use native `task` with `subagent_type: \"mesh-tester\"` for manual/interactive testing, Playwright or Chrome DevTools browser verification, spinning up local servers, and seeding fixtures; pass relevant screenshots/traces via `attachments` when delegating cross-harness with `role: \"manual_tester\"`.",

@@ -67,7 +67,7 @@ export function App() {
   const stateQuery = useQuery({
     queryKey: ['mesh-state'],
     queryFn: fetchState,
-    refetchOnWindowFocus: false,
+    refetchOnWindowFocus: true,
   });
 
   const usageQuery = useQuery({
@@ -93,16 +93,19 @@ export function App() {
   const savedJson = stateQuery.data ? JSON.stringify(stateQuery.data.config) : '';
   const draftJson = draftConfig ? JSON.stringify(draftConfig) : '';
   const dirty = Boolean(draftConfig && savedJson && draftJson !== savedJson);
+  const previousSaved = React.useRef(savedJson);
 
   React.useEffect(() => {
-    if (stateQuery.data && !draftConfig) {
+    const pristine = !draftConfig || draftJson === previousSaved.current;
+    previousSaved.current = savedJson;
+    if (stateQuery.data && pristine && draftJson !== savedJson) {
       setDraftConfig(structuredClone(stateQuery.data.config));
       const firstRole = Object.keys(stateQuery.data.config.roles)[0];
       if (firstRole && !stateQuery.data.config.roles[selectedRole]) {
         setSelectedRole(firstRole);
       }
     }
-  }, [stateQuery.data, draftConfig, selectedRole]);
+  }, [stateQuery.data, draftConfig, draftJson, savedJson, selectedRole]);
 
   const handleRefresh = async () => {
     setNotice(null);

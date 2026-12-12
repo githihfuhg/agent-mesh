@@ -25,7 +25,7 @@ Use the `agent-mesh` MCP tools whenever offloading work to external/cheaper mode
 5. If `mesh_delegate` or `mesh_research` returns `status: "running"` with a `runId`, call `mesh_wait({ runId, chatId })` until completion instead of abandoning or redoing the work inline.
 6. Prefer `mesh_research` for broad repository searches or multi-file tracing so raw file noise stays out of the main context.
 7. For parallel code changes, pass `worktree: true` to `mesh_delegate` so each worker edits an isolated branch under `~/.agent-mesh/worktrees`.
-8. Never downgrade `role: "checker"` to a fast/cheap tier; keep verification on strong models.
+8. Use the saved `role: "checker"` chain. Omit runner, model and variant. Only set `overrideRole: true` for an explicit one-off override requested by the user.
 9. Route Playwright / Chrome DevTools verification, local test-environment setup, and routine manual QA flows to `mesh_delegate` (`role: "manual_tester"`, which uses a cheap DeepSeek model by default in shipped presets — DeepSeek V4.1 Flash); keep complex debugging, architecture, and feature work on `coder_routine`/`autoRoute` and independent code reviews on `checker`.
 
 ## Pairing with Superpowers Skills

@@ -21,6 +21,24 @@ bun src/cli.ts setup
    - `agent-mesh tui` — опциональный клавиатурный терминальный дашборд
 3. Устанавливает плагин `agent-mesh` (MCP + мост `AGENTS.md` + 9 завендоренных скиллов `obra/superpowers`) в Antigravity и агентов/скиллы в OpenCode.
 
+### Codex
+
+The local plugin uses the existing Agent Mesh MCP server and the hooks installed by `setup`.
+Run these commands from the repository root.
+
+```bash
+codex mcp get agent-mesh || codex mcp add agent-mesh -- "$(command -v bun)" "$PWD/src/mcp/server.ts"
+codex plugin marketplace add "$PWD/adapters/codex"
+codex plugin add agent-mesh@agent-mesh-local
+codex plugin list --marketplace agent-mesh-local --json
+```
+
+Saved profiles apply to new calls. Checker and other protected roles keep their configured
+chain even with automatic routing. For an explicit one-off MCP override, pass
+`overrideRole: true` together with the requested target. Edit the judge chain under
+**Router → Router fallback chain**. After source updates, rebuild both interfaces with
+`bun run build:ui && bun run build:mcp-app` and reconnect existing MCP clients.
+
 ## Ключевые возможности
 
 - **Автоопределение провайдеров и auth-ошибок** (`src/providers.ts`, `src/quota.ts`):

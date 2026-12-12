@@ -183,6 +183,15 @@ describe("quota monitor, burn-rate engine & dynamic concurrency scaling", () => 
       });
       expect(collectCalls).toBe(3);
       expect(fresh.pools["opencode:go"]?.remainingPct).toBe(92);
+      const policy = defaultQuotaPolicyConfig();
+      const changed = await ensureFreshQuotaBudget({
+        config: { version: 1, roles: {}, defaultTimeoutMs: 900000,
+          quotaPolicy: { ...policy, pools: { ...policy.pools,
+            "opencode:go": { maxConcurrency: 1, reserveFloorPct: 95 } } } },
+        budgetPath, historyPath, lockPath, quotaPath, slotsPath, collectFn, nowMs: t0 + 201_000,
+      });
+      expect(collectCalls).toBe(4);
+      expect(changed.pools["opencode:go"]?.allowedConcurrency).toBe(0);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

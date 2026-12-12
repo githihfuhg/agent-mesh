@@ -105,6 +105,7 @@ export async function startWebUiServer(opts?: WebUiServerOptions): Promise<WebUi
   const hostname = opts?.hostname ?? "127.0.0.1";
   const customProfilesPath = opts?.profilesPath;
   const customQuotaPath = opts?.quotaPath ?? quotaStatePath();
+  const liveProfile = !customProfilesPath && !opts?.quotaPath;
   const customLedgerPath = opts?.ledgerPath ?? ledgerPath();
 
   let usageCache: { at: number; harnesses: HarnessQuotaSnapshot[] } | null = null;
@@ -255,6 +256,9 @@ export async function startWebUiServer(opts?: WebUiServerOptions): Promise<WebUi
             profilesPath: customProfilesPath,
             userDir: opts?.userPresetsDir,
           });
+          if (liveProfile) {
+            void refreshQuotaBudget({ force: true, config: applied.config }).catch(() => {});
+          }
           return jsonResponse({
             ok: true,
             activePreset: applied.preset.id,
@@ -290,6 +294,9 @@ export async function startWebUiServer(opts?: WebUiServerOptions): Promise<WebUi
               userDir: opts?.userPresetsDir,
             },
           );
+          if (liveProfile) {
+            void refreshQuotaBudget({ force: true, config: saved.config }).catch(() => {});
+          }
           return jsonResponse({
             ok: true,
             activePreset: saved.preset.id,
@@ -316,6 +323,9 @@ export async function startWebUiServer(opts?: WebUiServerOptions): Promise<WebUi
             profilesPath: customProfilesPath,
             userDir: opts?.userPresetsDir,
           });
+          if (liveProfile) {
+            void refreshQuotaBudget({ force: true, config: deleted.config }).catch(() => {});
+          }
           return jsonResponse({
             ok: true,
             deleted: deleted.deleted,
@@ -346,6 +356,9 @@ export async function startWebUiServer(opts?: WebUiServerOptions): Promise<WebUi
             } catch {
               // Non-fatal OpenCode native subagent sync error.
             }
+          }
+          if (liveProfile) {
+            void refreshQuotaBudget({ force: true, config }).catch(() => {});
           }
           const presets = listPresets({
             profilesPath: savedTo,
@@ -378,6 +391,9 @@ export async function startWebUiServer(opts?: WebUiServerOptions): Promise<WebUi
             clearCooldown(body.key, customQuotaPath);
           } else {
             clearAllCooldowns(customQuotaPath);
+          }
+          if (liveProfile) {
+            void refreshQuotaBudget({ force: true }).catch(() => {});
           }
           return jsonResponse({ ok: true, quotaState: loadQuotaState(customQuotaPath) });
         } catch (error) {

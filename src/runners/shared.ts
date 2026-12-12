@@ -1,3 +1,4 @@
+import { delimiter, dirname, isAbsolute } from "node:path";
 import {
   authFixCommandFor,
   isAuthError,
@@ -231,12 +232,22 @@ export async function runSubprocess(
   let streamDrainTimer: ReturnType<typeof setTimeout> | undefined;
   const streamAbort = new AbortController();
 
+  const env: Record<string, string | undefined> = { ...process.env, AGENT_MESH_SUBAGENT: "1", ...opts.env };
+  // GUI hosts can resolve an absolute NVM CLI but its /usr/bin/env node
+  // shebang still searches PATH. Preserve an explicitly selected Node first.
+  const executable = command[0];
+  if (executable && isAbsolute(executable)) {
+    const bin = dirname(executable);
+    if (!env.PATH?.split(delimiter).includes(bin) && Bun.which("node", { PATH: bin })) {
+      env.PATH = env.PATH ? env.PATH + delimiter + bin : bin;
+    }
+  }
   const proc = Bun.spawn(command, {
     cwd: opts.cwd,
     stdout: "pipe",
     stderr: "pipe",
     stdin: "ignore",
-    env: { ...process.env, AGENT_MESH_SUBAGENT: "1", ...(opts.env ?? {}) },
+    env,
   });
 
   const abortStreamsSoon = (delayMs = 150) => {

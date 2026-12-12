@@ -343,15 +343,16 @@ async function probeCodex(
   });
   const combined = `${statusRes.stdout}\n${statusRes.stderr}`.trim();
   const loggedIn = statusRes.exitCode === 0 && /logged in/i.test(combined);
+  const launchFailed = statusRes.timedOut || statusRes.exitCode === 126 || statusRes.exitCode === 127;
 
   return {
     runner: "codex",
     installed: true,
     binaryPath: binary,
     authenticated: loggedIn,
-    authStatus: loggedIn ? "ok" : "auth_error",
-    authDetail: combined || (loggedIn ? "Logged in" : "Not logged in"),
-    ...(loggedIn ? {} : { fixCommand: authFixCommandFor("codex") }),
+    authStatus: loggedIn ? "ok" : launchFailed ? "unknown" : "auth_error",
+    authDetail: combined || (launchFailed ? "Could not run codex login status" : loggedIn ? "Logged in" : "Not logged in"),
+    ...(loggedIn || launchFailed ? {} : { fixCommand: authFixCommandFor("codex") }),
     models,
   };
 }

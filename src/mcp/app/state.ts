@@ -123,6 +123,7 @@ export interface ChatSummary {
 export interface UnboundChatBaselineEntry {
   totalCount: number;
   mcpActivitySeq: number;
+  mcpActivityAt: number;
 }
 
 export interface SnapshotPayload {
@@ -392,22 +393,31 @@ export function captureUnboundBaseline(
     baseline[id] = {
       totalCount: chat.totalCount,
       mcpActivitySeq: chat.mcpActivitySeq ?? 0,
+      mcpActivityAt: chat.mcpActivityAt ?? 0,
     };
   }
   return baseline;
 }
 
 export function detectAutoBindChatId(
-  baseline: Record<string, UnboundChatBaselineEntry>,
+  baseline: Record<string, UnboundChatBaselineEntry> | null,
   chats: ChatSummary[],
+  now = Date.now(),
 ): string | null {
   const newlyActive: string[] = [];
   for (const chat of chats) {
     const id = normalizeChatId(chat.chatId);
     if (!id || id === UNASSIGNED_CHAT_FILTER) continue;
+    if (!baseline) {
+      // Cover MCP calls that raced pane startup, never arbitrary historical chats.
+      const age = now - (chat.mcpActivityAt ?? 0);
+      if (chat.mcpActivityAt && age >= 0 && age <= 30_000) newlyActive.push(id);
+      continue;
+    }
     const prev = baseline[id];
     const seq = chat.mcpActivitySeq ?? 0;
-    if (!prev || seq > prev.mcpActivitySeq || chat.totalCount > prev.totalCount) {
+    if (!prev || seq > prev.mcpActivitySeq || chat.totalCount > prev.totalCount ||
+        (chat.mcpActivityAt ?? 0) > prev.mcpActivityAt) {
       newlyActive.push(id);
     }
   }

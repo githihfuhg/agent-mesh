@@ -1,0 +1,12 @@
+{
+  "name": "agent-mesh-local",
+  "interface": { "displayName": "Agent Mesh" },
+  "plugins": [
+    {
+      "name": "agent-mesh",
+      "source": { "source": "local", "path": "./plugins/agent-mesh" },
+      "policy": { "installation": "AVAILABLE", "authentication": "ON_INSTALL" },
+      "category": "Developer Tools"
+    }
+  ]
+}

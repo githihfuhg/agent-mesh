@@ -109,7 +109,7 @@ export function RouterView({
   const router = config.router;
   const roleNames = Object.keys(config.roles);
 
-  const [judgeEditOpen, setJudgeEditOpen] = React.useState(false);
+  const [judgeEditOpen, setJudgeEditOpen] = React.useState(true);
   const [guardsEditOpen, setGuardsEditOpen] = React.useState(false);
   const [expandedRoute, setExpandedRoute] = React.useState<string | null>(null);
 
@@ -257,14 +257,15 @@ export function RouterView({
         <div className="router-summary-grid">
           <div className="router-summary-col">
             <div className="router-summary-head">
-              <span className="router-summary-label">Judge</span>
+              <span className="router-summary-label">Router model (judge)</span>
               <button
                 type="button"
                 className="link-btn"
                 style={{ fontSize: 'var(--text-xs)' }}
+                aria-expanded={judgeEditOpen}
                 onClick={() => setJudgeEditOpen((v) => !v)}
               >
-                {judgeEditOpen ? 'Done' : 'Edit'}
+                {judgeEditOpen ? 'Collapse' : 'Edit model & fallbacks'}
               </button>
             </div>
             <div className="mono" style={{ fontSize: 'var(--text-xs)', color: 'var(--fg-strong)' }}>
@@ -343,7 +344,7 @@ export function RouterView({
 
             <div className="grid gap-2 pt-3 surface-divider">
               <div className="router-summary-head">
-                <span className="router-summary-label">Fallbacks ({judgeFallbacks.length})</span>
+                <span className="router-summary-label">Router fallback chain ({judgeFallbacks.length})</span>
                 <Button
                   ghost
                   onClick={() => updateJudgeFallback((prev) => [...prev, defaultFallbackTarget()])}
@@ -637,7 +638,7 @@ export function RouterView({
 
                     <div className="grid gap-2 pt-3 surface-divider">
                       <div className="router-summary-head">
-                        <span className="router-summary-label">Fallbacks ({fallbacks.length})</span>
+                        <span className="router-summary-label">Fallback chain ({fallbacks.length})</span>
                         <Button
                           ghost
                           onClick={() =>
@@ -798,7 +799,7 @@ export function RouterView({
 
                     <div className="grid gap-2 pt-3 surface-divider">
                       <div className="router-summary-head">
-                        <span className="router-summary-label">Fallbacks ({fallbacks.length})</span>
+                        <span className="router-summary-label">Fallback chain ({fallbacks.length})</span>
                         <Button
                           ghost
                           onClick={() =>

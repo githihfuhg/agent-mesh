@@ -138,7 +138,8 @@ describe("providers, auth errors & complexity router", () => {
 
     // Checker neverDowngrade keeps checker chain over uiRoute
     const checkerUi = applyRouterPolicy(uiParsed, checkerRole, "checker", customUiRouter);
-    expect(checkerUi.judge.matchedRoute).toBe("score");
+    expect(checkerUi.judge.matchedRoute).toBe("role");
+    expect(checkerUi.chain).toEqual(checkerRole.chain);
     expect(checkerUi.judge.effectiveScore).toBeGreaterThanOrEqual(router.minCheckerScore);
 
     // High-risk UI edit escalates to score 5 instead of downgrading
@@ -1268,5 +1269,16 @@ Available models:
     expect(secondCalls).toBe(0);
     expect(second.judge.judgeModel).toBe(fallback1.model);
     expect(second.judge.policyNote).toContain("reused hook judge verdict");
+    customConfig.router.judge.model = "opencode-go/updated-judge";
+    const third = await classifyTask({
+      task: "Add pagination to list endpoint", role: "coder_routine", cwd: tempHome,
+      config: customConfig, useCache: true, cachePath,
+      runTargetFn: async ({ target }) => ({
+        ok: true, runner: target.runner, model: target.model, durationMs: 1,
+        output: '{"score":4,"confidence":0.9,"risky":0.1,"reason":"updated"}',
+        exitCode: 0, rateLimited: false, errorKind: "none",
+      }),
+    });
+    expect(third.judge.judgeModel).toBe("opencode-go/updated-judge");
   });
 });

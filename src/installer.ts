@@ -22,9 +22,9 @@ import { listVendoredSuperpowers, superpowersDir } from "./superpowers.ts";
 
 const MANAGED_MARKER = ".agent-mesh-managed.json";
 const ANTIGRAVITY_PRE_TOOL_MATCHER =
-  "call_mcp_tool|mcp_tool|.*mesh_(research|delegate|monitor|wait|global_monitor|app_.*)";
+  "call_mcp_tool|mcp_tool|.*mesh_(research|delegate|monitor|wait|list_models|presets|global_monitor|app_.*)";
 const MCP_PRE_TOOL_MATCHER =
-  "(?:mcp__.*agent[-_]mesh.*__|^)mesh_(research|delegate|monitor|wait|global_monitor|app_.*)";
+  "(?:mcp__.*agent[-_]mesh.*__|^)mesh_(research|delegate|monitor|wait|list_models|presets|global_monitor|app_.*)";
 
 export interface InitConfigResult {
   path: string;
@@ -82,7 +82,7 @@ import { spawn } from "node:child_process";
 
 const AGENT_MESH_BIN = ${JSON.stringify(agentMeshBin)};
 const DESKTOP_SAFE_PATH = ${JSON.stringify(desktopPath)};
-const MESH_SCOPED_TOOL_RE = /(?:^|[:_\\/.-])mesh_(?:research|delegate|monitor|wait)$/;
+const MESH_SCOPED_TOOL_RE = /(?:^|[:_\\/.-])mesh_(?:research|delegate|monitor|wait|list_models|presets)$/;
 const MESH_BLOCKED_TOOL_RE = /(?:^|[:_\\/.-])mesh_(?:global_monitor|app_[a-zA-Z0-9_-]*)$/;
 const BLOCKED_PRE_TOOL_MESSAGE =
   "Direct model access to agent-mesh global/app tools is blocked to enforce per-chat isolation.";
