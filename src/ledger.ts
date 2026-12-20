@@ -2,7 +2,8 @@ import { existsSync, readFileSync } from "node:fs";
 import { appendFile, mkdir } from "node:fs/promises";
 import { dirname } from "node:path";
 import { ledgerPath } from "./paths.ts";
-import type { LedgerRow, RunUsage } from "./types.ts";
+import { computeOutputSpeed, modelStatsKey, roundOutputSpeed, type OutputSpeed } from "./speed.ts";
+import type { LedgerRow, RunUsage, RunnerKind } from "./types.ts";
 
 export interface NormalizedUsage {
   /** Total input tokens (including cached reads and cache writes). */
@@ -84,6 +85,8 @@ export interface RoleLedgerStats {
   cacheWriteTokens?: number;
   totalTokens: number;
   costUsd: number;
+  avgOutputTokPerSec?: number;
+  speedSource?: "generation" | "wall";
 }
 
 export interface RunnerLedgerStats {
@@ -95,6 +98,31 @@ export interface RunnerLedgerStats {
   cacheWriteTokens?: number;
   totalTokens: number;
   costUsd: number;
+  avgOutputTokPerSec?: number;
+  speedSource?: "generation" | "wall";
+}
+
+export interface ModelLedgerStats {
+  key: string;
+  runner: RunnerKind;
+  model?: string;
+  variant?: string;
+  runs: number;
+  ok: number;
+  fallbacks: number;
+  avgDurationMs: number;
+  inputTokens: number;
+  outputTokens: number;
+  reasoningTokens?: number;
+  cacheReadTokens?: number;
+  cacheWriteTokens?: number;
+  totalTokens: number;
+  costUsd: number;
+  avgOutputTokPerSec?: number;
+  speedSource?: "generation" | "wall";
+  speedRuns: number;
+  speedOutputTokens: number;
+  speedBasisMs: number;
 }
 
 export interface LedgerSummary {
@@ -113,6 +141,7 @@ export interface LedgerSummary {
   totalCostUsd: number;
   byRole: Record<string, RoleLedgerStats>;
   byRunner: Record<string, RunnerLedgerStats>;
+  byModel: Record<string, ModelLedgerStats>;
   recent: LedgerRow[];
 }
 
@@ -158,6 +187,88 @@ export function readLedger(filePath: string = ledgerPath()): LedgerRow[] {
   return rows;
 }
 
+interface SpeedAccumulator {
+  genOutputTokens: number;
+  genBasisMs: number;
+  genRuns: number;
+  allOutputTokens: number;
+  allBasisMs: number;
+  allSpeedRuns: number;
+}
+
+function createSpeedAccumulator(): SpeedAccumulator {
+  return {
+    genOutputTokens: 0,
+    genBasisMs: 0,
+    genRuns: 0,
+    allOutputTokens: 0,
+    allBasisMs: 0,
+    allSpeedRuns: 0,
+  };
+}
+
+function getSpeedAccumulator(
+  map: Map<string, SpeedAccumulator>,
+  key: string,
+): SpeedAccumulator {
+  let acc = map.get(key);
+  if (!acc) {
+    acc = createSpeedAccumulator();
+    map.set(key, acc);
+  }
+  return acc;
+}
+
+function accumulateSpeed(acc: SpeedAccumulator, speed: OutputSpeed | undefined): void {
+  if (!speed) return;
+  acc.allOutputTokens += speed.outputTokens;
+  acc.allBasisMs += speed.basisMs;
+  acc.allSpeedRuns += 1;
+  if (speed.source === "generation") {
+    acc.genOutputTokens += speed.outputTokens;
+    acc.genBasisMs += speed.basisMs;
+    acc.genRuns += 1;
+  }
+}
+
+function finalizeSpeed(acc: SpeedAccumulator): {
+  avgOutputTokPerSec?: number;
+  speedSource?: "generation" | "wall";
+  speedRuns: number;
+  speedOutputTokens: number;
+  speedBasisMs: number;
+} {
+  if (acc.genBasisMs > 0 && acc.genOutputTokens > 0) {
+    const avgOutputTokPerSec = roundOutputSpeed(
+      acc.genOutputTokens / (acc.genBasisMs / 1000),
+    );
+    if (avgOutputTokPerSec !== undefined) {
+      return {
+        avgOutputTokPerSec,
+        speedSource: "generation",
+        speedRuns: acc.genRuns,
+        speedOutputTokens: acc.genOutputTokens,
+        speedBasisMs: acc.genBasisMs,
+      };
+    }
+  }
+  if (acc.allBasisMs > 0 && acc.allOutputTokens > 0) {
+    const avgOutputTokPerSec = roundOutputSpeed(
+      acc.allOutputTokens / (acc.allBasisMs / 1000),
+    );
+    if (avgOutputTokPerSec !== undefined) {
+      return {
+        avgOutputTokPerSec,
+        speedSource: "wall",
+        speedRuns: acc.allSpeedRuns,
+        speedOutputTokens: acc.allOutputTokens,
+        speedBasisMs: acc.allBasisMs,
+      };
+    }
+  }
+  return { speedRuns: 0, speedOutputTokens: 0, speedBasisMs: 0 };
+}
+
 export function summarizeLedger(rows: LedgerRow[]): LedgerSummary {
   let successCount = 0;
   let failCount = 0;
@@ -173,8 +284,13 @@ export function summarizeLedger(rows: LedgerRow[]): LedgerSummary {
   let totalCostUsd = 0;
 
   const durationTotals: Record<string, number> = {};
+  const modelDurationTotals: Record<string, number> = {};
   const byRole: Record<string, RoleLedgerStats> = {};
   const byRunner: Record<string, RunnerLedgerStats> = {};
+  const byModel: Record<string, ModelLedgerStats> = {};
+  const roleSpeed = new Map<string, SpeedAccumulator>();
+  const runnerSpeed = new Map<string, SpeedAccumulator>();
+  const modelSpeed = new Map<string, SpeedAccumulator>();
 
   for (const row of rows) {
     if (row.ok) successCount += 1;
@@ -191,6 +307,10 @@ export function summarizeLedger(rows: LedgerRow[]): LedgerSummary {
     const rowCacheWrite = norm.cacheWriteTokens;
     const rowTotal = norm.totalTokens;
     const rowCost = nonNegFinite(row.usage?.costUsd);
+    const speed = computeOutputSpeed(
+      { outputTokens: norm.outputTokens, generationMs: row.usage?.generationMs },
+      row.durationMs,
+    );
 
     totalInputTokens += rowIn;
     totalOutputTokens += rowOut;
@@ -224,6 +344,7 @@ export function summarizeLedger(rows: LedgerRow[]): LedgerSummary {
     stats.totalTokens += rowTotal;
     stats.costUsd += rowCost;
     durationTotals[row.role] = (durationTotals[row.role] ?? 0) + (row.durationMs || 0);
+    accumulateSpeed(getSpeedAccumulator(roleSpeed, row.role), speed);
 
     const rStats = (byRunner[row.runner] ??= {
       runs: 0,
@@ -245,10 +366,80 @@ export function summarizeLedger(rows: LedgerRow[]): LedgerSummary {
     }
     rStats.totalTokens += rowTotal;
     rStats.costUsd += rowCost;
+    accumulateSpeed(getSpeedAccumulator(runnerSpeed, row.runner), speed);
+
+    const modelKey = modelStatsKey(row.runner, row.model, row.variant);
+    const mStats = (byModel[modelKey] ??= {
+      key: modelKey,
+      runner: row.runner,
+      ...(row.model ? { model: row.model } : {}),
+      ...(row.variant ? { variant: row.variant } : {}),
+      runs: 0,
+      ok: 0,
+      fallbacks: 0,
+      avgDurationMs: 0,
+      inputTokens: 0,
+      outputTokens: 0,
+      totalTokens: 0,
+      costUsd: 0,
+      speedRuns: 0,
+      speedOutputTokens: 0,
+      speedBasisMs: 0,
+    });
+    mStats.runs += 1;
+    if (row.ok) mStats.ok += 1;
+    if (row.fallbackUsed) mStats.fallbacks += 1;
+    mStats.inputTokens += rowIn;
+    mStats.outputTokens += rowOut;
+    if (rowReason > 0) {
+      mStats.reasoningTokens = (mStats.reasoningTokens ?? 0) + rowReason;
+    }
+    if (rowCacheRead > 0) {
+      mStats.cacheReadTokens = (mStats.cacheReadTokens ?? 0) + rowCacheRead;
+    }
+    if (rowCacheWrite > 0) {
+      mStats.cacheWriteTokens = (mStats.cacheWriteTokens ?? 0) + rowCacheWrite;
+    }
+    mStats.totalTokens += rowTotal;
+    mStats.costUsd += rowCost;
+    modelDurationTotals[modelKey] = (modelDurationTotals[modelKey] ?? 0) + (row.durationMs || 0);
+    accumulateSpeed(getSpeedAccumulator(modelSpeed, modelKey), speed);
   }
 
   for (const [role, stats] of Object.entries(byRole)) {
     stats.avgDurationMs = stats.runs > 0 ? Math.round((durationTotals[role] ?? 0) / stats.runs) : 0;
+    const speed = finalizeSpeed(roleSpeed.get(role) ?? createSpeedAccumulator());
+    if (speed.avgOutputTokPerSec !== undefined) {
+      stats.avgOutputTokPerSec = speed.avgOutputTokPerSec;
+    }
+    if (speed.speedSource !== undefined) {
+      stats.speedSource = speed.speedSource;
+    }
+  }
+
+  for (const [runner, stats] of Object.entries(byRunner)) {
+    const speed = finalizeSpeed(runnerSpeed.get(runner) ?? createSpeedAccumulator());
+    if (speed.avgOutputTokPerSec !== undefined) {
+      stats.avgOutputTokPerSec = speed.avgOutputTokPerSec;
+    }
+    if (speed.speedSource !== undefined) {
+      stats.speedSource = speed.speedSource;
+    }
+  }
+
+  for (const [key, stats] of Object.entries(byModel)) {
+    stats.avgDurationMs =
+      stats.runs > 0 ? Math.round((modelDurationTotals[key] ?? 0) / stats.runs) : 0;
+    const speed = finalizeSpeed(modelSpeed.get(key) ?? createSpeedAccumulator());
+    if (speed.avgOutputTokPerSec !== undefined) {
+      stats.avgOutputTokPerSec = speed.avgOutputTokPerSec;
+    }
+    if (speed.speedSource !== undefined) {
+      stats.speedSource = speed.speedSource;
+    }
+    stats.speedRuns = speed.speedRuns;
+    stats.speedOutputTokens = speed.speedOutputTokens;
+    stats.speedBasisMs = speed.speedBasisMs;
   }
 
   return {
@@ -267,6 +458,7 @@ export function summarizeLedger(rows: LedgerRow[]): LedgerSummary {
     totalCostUsd,
     byRole,
     byRunner,
+    byModel,
     recent: rows.slice(-30).reverse(),
   };
 }

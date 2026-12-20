@@ -17,6 +17,7 @@ import {
   extractAgyUsage,
   parseAgyJsonOutput,
 } from "../src/runners/antigravity.ts";
+import { computeOutputSpeed, formatOutputSpeed } from "../src/speed.ts";
 import { buildClaudeRunArgs, runClaude } from "../src/runners/claude.ts";
 import {
   detectCliEarlyAbort,
@@ -126,6 +127,7 @@ describe("antigravity stream-json parsing and live output", () => {
       reasoningTokens: 419,
       cacheReadTokens: 15116,
       totalTokens: 20258,
+      generationMs: 2880,
     });
   });
 
@@ -179,7 +181,142 @@ describe("antigravity stream-json parsing and live output", () => {
       cacheReadTokens: 15,
       totalTokens: 180,
       costUsd: 0.0125,
+      generationMs: 2000,
     });
+  });
+
+  test("parseAgyJsonOutput sums deduplicated agent_response durations and excludes tool steps", () => {
+    const ndjson = [
+      JSON.stringify({ event: "init", conversation_id: "conv-gen" }),
+      // Tool step duration must NOT count toward generationMs
+      JSON.stringify({
+        event: "step_update",
+        step_update: {
+          step_index: 1,
+          state: "DONE",
+          step_type: "tool",
+          tool_name: "run_command",
+          duration_seconds: 12.5,
+        },
+      }),
+      // ACTIVE agent_response must not count
+      JSON.stringify({
+        event: "step_update",
+        step_update: {
+          step_index: 2,
+          state: "ACTIVE",
+          step_type: "agent_response",
+          duration_seconds: 9.9,
+        },
+      }),
+      // First DONE on step_index 2, later superseded by a second DONE on the same step_index
+      JSON.stringify({
+        event: "step_update",
+        step_update: {
+          step_index: 2,
+          state: "DONE",
+          step_type: "agent_response",
+          duration_seconds: 1.5,
+        },
+      }),
+      JSON.stringify({
+        event: "step_update",
+        step_update: {
+          step_index: 2,
+          state: "DONE",
+          step_type: "agent_response",
+          duration_seconds: 2.25,
+        },
+      }),
+      // Second distinct agent_response step
+      JSON.stringify({
+        event: "step_update",
+        step_update: {
+          step_index: 4,
+          state: "DONE",
+          step_type: "agent_response",
+          duration_seconds: 1.75,
+        },
+      }),
+      // Unindexed DONE agent_response accumulates normally
+      JSON.stringify({
+        event: "step_update",
+        step_update: {
+          state: "DONE",
+          step_type: "agent_response",
+          duration_seconds: 0.5,
+        },
+      }),
+      JSON.stringify({
+        event: "result",
+        result: {
+          status: "SUCCESS",
+          response: "Complete",
+          usage: { input_tokens: 500, output_tokens: 200, total_tokens: 700 },
+        },
+      }),
+    ].join("\n");
+
+    const parsed = parseAgyJsonOutput(ndjson);
+    expect(parsed.usage).toEqual({
+      inputTokens: 500,
+      outputTokens: 200,
+      totalTokens: 700,
+      generationMs: 4500, // 2.25 + 1.75 + 0.50 = 4.50s (tool 12.5s excluded, step 2 deduped)
+    });
+
+    // Zero outputTokens omits generationMs even when agent_response durations exist
+    const zeroOut = parseAgyJsonOutput(
+      [
+        JSON.stringify({
+          event: "step_update",
+          step_update: {
+            step_index: 1,
+            state: "DONE",
+            step_type: "agent_response",
+            duration_seconds: 2.0,
+          },
+        }),
+        JSON.stringify({
+          event: "result",
+          result: {
+            status: "SUCCESS",
+            response: "",
+            usage: { input_tokens: 100, output_tokens: 0, total_tokens: 100 },
+          },
+        }),
+      ].join("\n"),
+    );
+    expect(zeroOut.usage?.generationMs).toBeUndefined();
+  });
+
+  test("parseAgyJsonOutput dedupes duplicate DONE step usage by step_index when no authoritative result exists", () => {
+    const duplicateDone = JSON.stringify({
+      event: "step_update",
+      step_update: {
+        step_index: 3,
+        state: "DONE",
+        step_type: "agent_response",
+        duration_seconds: 1,
+        usage: {
+          input_tokens: 20,
+          output_tokens: 10,
+          total_tokens: 30,
+        },
+      },
+    });
+    const parsed = parseAgyJsonOutput([duplicateDone, duplicateDone].join("\n"));
+    expect(parsed.isError).toBe(false);
+    expect(parsed.usage).toEqual({
+      inputTokens: 20,
+      outputTokens: 10,
+      totalTokens: 30,
+      generationMs: 1000,
+    });
+    expect(parsed.usage?.outputTokens).toBe(10);
+    expect(parsed.usage?.generationMs).toBe(1000);
+    expect(computeOutputSpeed(parsed.usage)?.tokensPerSec).toBe(10);
+    expect(formatOutputSpeed(computeOutputSpeed(parsed.usage))).toBe("10 tok/s");
   });
 
   test("parseAgyJsonOutput detects error result status, result error, and event error", () => {

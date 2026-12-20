@@ -551,6 +551,10 @@ async function main() {
       const sub = positionals[0] ?? "list";
       if (sub === "list") {
         const presets = listPresets();
+        if (flags.json) {
+          console.log(JSON.stringify(presets.map(({ id, name, active }) => ({ id, name, active }))));
+          break;
+        }
         if (presets.length === 0) {
           console.log("No presets found.");
         } else {

@@ -14,7 +14,13 @@ import {
   sortableKeyboardCoordinates,
   verticalListSortingStrategy,
 } from '@dnd-kit/sortable';
-import type { ProfilesConfig, ProviderStatus, RoleConfig, RunnerTarget } from '../api/types';
+import type {
+  LedgerSummary,
+  ProfilesConfig,
+  ProviderStatus,
+  RoleConfig,
+  RunnerTarget,
+} from '../api/types';
 import { SortableChainRow } from '../components/TargetEditorRow';
 import {
   Button,
@@ -28,12 +34,14 @@ import {
 
 export function RolesView({
   config,
+  ledgerSummary,
   providers,
   selectedRole,
   onSelectRole,
   onUpdateConfig,
 }: {
   config: ProfilesConfig;
+  ledgerSummary?: LedgerSummary;
   providers: ProviderStatus[];
   selectedRole: string;
   onSelectRole: (name: string) => void;
@@ -266,6 +274,7 @@ export function RolesView({
                           index={idx}
                           total={role.chain.length}
                           target={target}
+                          byModel={ledgerSummary?.byModel}
                           providers={providers}
                           onChange={(nextTarget) =>
                             updateActiveRole((r) => ({

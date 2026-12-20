@@ -376,6 +376,7 @@ export function App() {
     totalCostUsd: 0,
     byRole: {},
     byRunner: {},
+    byModel: {},
     recent: [],
   };
 
@@ -467,6 +468,7 @@ export function App() {
       ) : activeTab === 'roles' ? (
         <RolesView
           config={effectiveConfig}
+          ledgerSummary={ledgerSummary}
           providers={providers}
           selectedRole={selectedRole}
           onSelectRole={setSelectedRole}

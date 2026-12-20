@@ -1,6 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import { isRateLimitError } from "../src/quota.ts";
 import { buildOpenCodeRunArgs, parseOpenCodeJsonEvents } from "../src/runners/opencode.ts";
+import { computeOutputSpeed } from "../src/speed.ts";
 
 describe("parseOpenCodeJsonEvents", () => {
   it("extracts text, token usage, and cost from NDJSON events", () => {
@@ -23,7 +24,144 @@ describe("parseOpenCodeJsonEvents", () => {
       totalTokens: 165,
       costUsd: 0.0012,
     });
+    expect(parsed.usage?.generationMs).toBeUndefined();
     expect(parsed.errorText).toBeUndefined();
+  });
+
+  it("extracts generationMs from step_start/step_finish timestamps minus merged overlapping tool_use intervals", () => {
+    const base = 1_766_200_000_000;
+    const ndjson = [
+      // Step 1: 6000ms total, with two overlapping tools [1000..3000] and [2000..4000] -> merged 3000ms -> 3000ms gen
+      JSON.stringify({ type: "step_start", timestamp: base }),
+      JSON.stringify({
+        type: "tool_use",
+        part: {
+          tool: "read",
+          state: { status: "completed", time: { start: base + 1000, end: base + 3000 } },
+        },
+      }),
+      JSON.stringify({
+        type: "tool_use",
+        part: {
+          tool: "grep",
+          state: { status: "completed", time: { start: base + 2000, end: base + 4000 } },
+        },
+      }),
+      JSON.stringify({
+        type: "step_finish",
+        timestamp: base + 6000,
+        part: { tokens: { input: 200, output: 150 } },
+      }),
+      // Step 2: 2500ms total, one disjoint tool [6500..7000] -> 500ms -> 2000ms gen
+      JSON.stringify({ type: "step_start", timestamp: base + 6200 }),
+      JSON.stringify({
+        type: "tool_use",
+        part: {
+          tool: "read",
+          state: { status: "completed", time: { start: base + 6500, end: base + 7000 } },
+        },
+      }),
+      JSON.stringify({ type: "text", part: { text: "Done" } }),
+      JSON.stringify({
+        type: "step_finish",
+        timestamp: base + 8700,
+        part: { tokens: { input: 300, output: 100 } },
+      }),
+    ].join("\n");
+
+    const parsed = parseOpenCodeJsonEvents(ndjson);
+    expect(parsed.usage).toEqual({
+      inputTokens: 500,
+      outputTokens: 250,
+      totalTokens: 750,
+      generationMs: 5000,
+    });
+
+    // Supports Unix-second timestamps as well
+    const secBase = 1_766_200_000;
+    const secParsed = parseOpenCodeJsonEvents(
+      [
+        JSON.stringify({ type: "step_start", timestamp: secBase }),
+        JSON.stringify({
+          type: "tool_use",
+          part: {
+            tool: "read",
+            state: { status: "completed", time: { start: secBase + 1, end: secBase + 2.5 } },
+          },
+        }),
+        JSON.stringify({
+          type: "step_finish",
+          timestamp: secBase + 5,
+          part: { tokens: { input: 100, output: 70 } },
+        }),
+      ].join("\n"),
+    );
+    expect(secParsed.usage?.generationMs).toBe(3500);
+
+    // Tool duration exceeding step duration clamps to 0 and omits generationMs
+    const clamped = parseOpenCodeJsonEvents(
+      [
+        JSON.stringify({ type: "step_start", timestamp: base }),
+        JSON.stringify({
+          type: "tool_use",
+          part: {
+            tool: "bash",
+            state: { status: "completed", time: { start: base, end: base + 5000 } },
+          },
+        }),
+        JSON.stringify({
+          type: "step_finish",
+          timestamp: base + 2000,
+          part: { tokens: { input: 100, output: 20 } },
+        }),
+      ].join("\n"),
+    );
+    expect(clamped.usage?.generationMs).toBeUndefined();
+  });
+
+  it("clips overlapping tool intervals to the step range before subtracting", () => {
+    const base = 1_766_200_000_000;
+    const ndjson = [
+      JSON.stringify({ type: "step_start", timestamp: base + 1000 }),
+      JSON.stringify({
+        type: "tool_use",
+        part: {
+          tool: "read",
+          state: { status: "completed", time: { start: base + 500, end: base + 1500 } },
+        },
+      }),
+      JSON.stringify({
+        type: "step_finish",
+        timestamp: base + 3000,
+        part: { tokens: { output: 15 } },
+      }),
+    ].join("\n");
+
+    const parsed = parseOpenCodeJsonEvents(ndjson);
+    expect(parsed.usage?.outputTokens).toBe(15);
+    expect(parsed.usage?.generationMs).toBe(1500);
+    expect(computeOutputSpeed(parsed.usage)?.tokensPerSec).toBe(10);
+  });
+
+  it("omits partial generationMs when any output-producing step lacks event timestamps", () => {
+    const base = 1_766_200_000_000;
+    const ndjson = [
+      JSON.stringify({ type: "step_start", timestamp: base }),
+      JSON.stringify({
+        type: "step_finish",
+        timestamp: base + 1000,
+        part: { tokens: { input: 10, output: 10 } },
+      }),
+      JSON.stringify({ type: "step_start" }),
+      JSON.stringify({
+        type: "step_finish",
+        part: { tokens: { input: 10, output: 90 } },
+      }),
+    ].join("\n");
+
+    const parsed = parseOpenCodeJsonEvents(ndjson);
+    expect(parsed.usage?.outputTokens).toBe(100);
+    expect(parsed.usage?.generationMs).toBeUndefined();
   });
 
   it("normalizes multi-step cache read/write and reasoning into inclusive input/output and ignores summary double-count", () => {

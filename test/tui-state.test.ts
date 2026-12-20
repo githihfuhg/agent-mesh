@@ -113,6 +113,8 @@ describe("tui state & persistence helpers", () => {
       outputTokens: 20,
       totalTokens: 120,
       costUsd: 0.001,
+      avgOutputTokPerSec: 200,
+      speedSource: "wall",
     });
     expect(summary.recent[0]?.ts).toBe("2026-12-08T10:05:00.000Z");
   });

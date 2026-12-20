@@ -28,8 +28,11 @@ import { formatPoolShortLabel, poolIdForTarget } from "../quota-pools.ts";
 import { classifyTask } from "../router.ts";
 import {
   appendLiveRunChunk,
+  clearLiveRunAttemptMetrics,
   createLiveRun,
   finishLiveRun,
+  flushLiveRunStdoutBuffer,
+  getLiveRunMetrics,
   resetLiveRunStdoutBuffer,
   updateLiveRun,
   type LiveRunsStoreOptions,
@@ -581,7 +584,9 @@ export async function executeWithFallback(opts: {
       let result: RunResult;
       let attemptSucceeded = false;
       try {
-        if (liveRunId) resetLiveRunStdoutBuffer(liveRunId);
+        if (liveRunId) {
+          clearLiveRunAttemptMetrics(liveRunId, { store: effectiveRunsStore });
+        }
         ensureLiveRun(target);
         if (liveRunId && (executionCount > 1 || fallbackUsed)) {
           updateLiveRun(
@@ -593,6 +598,7 @@ export async function executeWithFallback(opts: {
               attempt: executionCount,
               fallbackUsed,
               fallbackTrace,
+              usage: undefined,
             },
             effectiveRunsStore,
           );
@@ -627,12 +633,41 @@ export async function executeWithFallback(opts: {
           ...(liveRunId ? { runId: liveRunId } : {}),
           ...(liveRunId
             ? {
+                onAttemptReset: () =>
+                  clearLiveRunAttemptMetrics(liveRunId!, { store: effectiveRunsStore }),
+              }
+            : {}),
+          ...(liveRunId
+            ? {
                 onOutputChunk: (chunk, stream) =>
                   appendLiveRunChunk(liveRunId!, target.runner, chunk, stream, effectiveRunsStore),
               }
             : {}),
         });
         attemptSucceeded = result.ok;
+
+        if (liveRunId) {
+          if (result.ok) {
+            flushLiveRunStdoutBuffer(liveRunId, {
+              runner: target.runner,
+              store: effectiveRunsStore,
+            });
+          }
+          const liveMetrics = getLiveRunMetrics(liveRunId);
+          if (
+            result.usage &&
+            result.usage.outputTokens &&
+            result.usage.outputTokens > 0 &&
+            result.usage.generationMs == null &&
+            liveMetrics?.generationMs &&
+            liveMetrics.generationMs > 0
+          ) {
+            result = {
+              ...result,
+              usage: { ...result.usage, generationMs: liveMetrics.generationMs },
+            };
+          }
+        }
 
         // Persist cooldown/auth/success BEFORE releasing the slot so waiting runs see updated health immediately.
         if (result.ok) {

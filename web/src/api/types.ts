@@ -178,6 +178,7 @@ export interface JudgeSummary {
 }
 
 export interface RunUsage {
+  generationMs?: number;
   inputTokens?: number;
   outputTokens?: number;
   reasoningTokens?: number;
@@ -216,6 +217,8 @@ export interface RoleLedgerStats {
   cacheWriteTokens?: number;
   totalTokens: number;
   costUsd: number;
+  avgOutputTokPerSec?: number;
+  speedSource?: 'generation' | 'wall';
 }
 
 export interface RunnerLedgerStats {
@@ -227,6 +230,31 @@ export interface RunnerLedgerStats {
   cacheWriteTokens?: number;
   totalTokens: number;
   costUsd: number;
+  avgOutputTokPerSec?: number;
+  speedSource?: 'generation' | 'wall';
+}
+
+export interface ModelLedgerStats {
+  key: string;
+  runner: RunnerKind;
+  model?: string;
+  variant?: string;
+  runs: number;
+  ok: number;
+  fallbacks: number;
+  avgDurationMs: number;
+  inputTokens: number;
+  outputTokens: number;
+  reasoningTokens?: number;
+  cacheReadTokens?: number;
+  cacheWriteTokens?: number;
+  totalTokens: number;
+  costUsd: number;
+  avgOutputTokPerSec?: number;
+  speedSource?: 'generation' | 'wall';
+  speedRuns: number;
+  speedOutputTokens?: number;
+  speedBasisMs?: number;
 }
 
 export interface LedgerSummary {
@@ -245,6 +273,7 @@ export interface LedgerSummary {
   totalCostUsd: number;
   byRole: Record<string, RoleLedgerStats>;
   byRunner: Record<string, RunnerLedgerStats>;
+  byModel?: Record<string, ModelLedgerStats>;
   recent: LedgerRow[];
 }
 

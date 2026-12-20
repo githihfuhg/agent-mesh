@@ -38,17 +38,15 @@ export interface ChatTitleStoreOptions {
 export type FetchLike = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
 
 export interface AntigravityFetchOptions {
+  conversations?: unknown[];
   env?: Record<string, string | undefined>;
   fetchFn?: FetchLike;
   timeoutMs?: number;
 }
 
-export interface SyncHostChatTitlesOptions {
+export interface SyncHostChatTitlesOptions extends AntigravityFetchOptions {
   titlesPath?: string;
-  env?: Record<string, string | undefined>;
   homeDir?: string;
-  fetchFn?: FetchLike;
-  timeoutMs?: number;
   ttlMs?: number;
   nowMs?: number;
   force?: boolean;
@@ -353,18 +351,22 @@ export async function fetchAntigravityConversationTitle(
   return title ?? null;
 }
 
-export async function fetchAntigravityConversationTitles(
-  opts?: AntigravityFetchOptions,
-): Promise<Map<string, string>> {
-  const out = new Map<string, string>();
+export async function listAntigravityConversations(opts?: AntigravityFetchOptions): Promise<unknown[]> {
   const data = await postAntigravityConversationRpc(
     "ListConversations",
     { pageSize: 100, includeArchived: true },
     opts,
   );
-  if (!data || typeof data !== "object" || Array.isArray(data)) return out;
+  if (!data || typeof data !== "object" || Array.isArray(data)) return [];
   const conversations = (data as Record<string, unknown>).conversations;
-  if (!Array.isArray(conversations)) return out;
+  return Array.isArray(conversations) ? conversations : [];
+}
+
+export async function fetchAntigravityConversationTitles(
+  opts?: AntigravityFetchOptions,
+): Promise<Map<string, string>> {
+  const out = new Map<string, string>();
+  const conversations = opts?.conversations ?? await listAntigravityConversations(opts);
   for (const conv of conversations) {
     const { id, title } = extractAntigravityTitleFromConversation(conv);
     if (id && title) {
@@ -574,6 +576,7 @@ export async function syncHostChatTitles(
   // 1. Antigravity ConversationService (single batch call + bounded GetConversation for misses).
   if (antigravityEndpoint(env)) {
     const listed = await fetchAntigravityConversationTitles({
+      conversations: opts?.conversations,
       env,
       fetchFn: opts?.fetchFn,
       timeoutMs: opts?.timeoutMs,

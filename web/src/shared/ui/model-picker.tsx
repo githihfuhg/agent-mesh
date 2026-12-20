@@ -1,7 +1,8 @@
 import React from 'react';
 import { Check, Search, X } from 'lucide-react';
-import { RUNNERS, type ProviderStatus, type RunnerKind } from '../../api/types';
+import { RUNNERS, type ModelLedgerStats, type ProviderStatus, type RunnerKind } from '../../api/types';
 import { cx } from '../lib/cn';
+import { formatOutputSpeed, lookupModelSpeed } from '../lib/format';
 import { Button, DialogShell, StatusText } from './ui';
 
 export function providerTone(status?: ProviderStatus): 'good' | 'warn' | 'danger' | 'muted' {
@@ -26,10 +27,32 @@ export function providerLabel(status?: ProviderStatus): string {
   return 'Unknown';
 }
 
+export function ModelSpeedLabel({
+  speed,
+  badge,
+}: {
+  speed: NonNullable<ReturnType<typeof lookupModelSpeed>>;
+  badge?: boolean;
+}) {
+  const label = formatOutputSpeed(speed.avgOutputTokPerSec);
+  const time = speed.speedSource === 'generation' ? 'gen time' : 'wall time';
+  const variants = speed.exactVariant ? '' : ', all variants';
+  const count = `${speed.runs} ${speed.runs === 1 ? 'run' : 'runs'}`;
+  return (
+    <span
+      className={cx('shrink-0 whitespace-nowrap tabular-nums', badge ? 'tag' : 'mono muted')}
+      title={`Avg ${label} across ${count} (${time}${variants})`}
+    >
+      {label}
+    </span>
+  );
+}
+
 export function ModelPickerDialog({
   open,
   onOpenChange,
   providers,
+  byModel,
   currentRunner,
   currentModel,
   onSelect,
@@ -37,6 +60,7 @@ export function ModelPickerDialog({
   open: boolean;
   onOpenChange: (open: boolean) => void;
   providers: ProviderStatus[];
+  byModel?: Record<string, ModelLedgerStats>;
   currentRunner: RunnerKind;
   currentModel?: string;
   onSelect: (runner: RunnerKind, model: string | undefined) => void;
@@ -153,6 +177,7 @@ export function ModelPickerDialog({
           entries.map((entry) => {
             const isSelected = entry.runner === currentRunner && entry.model === currentModel;
             const parts = splitModelId(entry.model);
+            const speed = open && lookupModelSpeed(byModel, entry.runner, entry.model);
             return (
               <button
                 key={`${entry.runner}:${entry.model}`}
@@ -171,6 +196,7 @@ export function ModelPickerDialog({
                   </span>
                 </div>
                 <div className="flex items-center gap-2 shrink-0">
+                  {speed ? <ModelSpeedLabel speed={speed} /> : null}
                   <StatusText tone={providerTone(entry.status)}>{providerLabel(entry.status)}</StatusText>
                   {isSelected ? <Check size={14} aria-hidden="true" /> : null}
                 </div>

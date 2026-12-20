@@ -42,6 +42,7 @@ export interface RunUsage {
   cacheWriteTokens?: number;
   totalTokens?: number;
   costUsd?: number;
+  generationMs?: number;
 }
 
 export interface FallbackTraceEntry {
@@ -73,8 +74,9 @@ export interface PoolBudgetView {
 
 export interface LiveRunRecord {
   id: string;
-  status: "running" | "ok" | "failed";
-  op: "research" | "delegate";
+  status: "running" | "ok" | "failed" | "unknown";
+  op: "research" | "delegate" | "native";
+  nativeDepth?: number;
   role: string;
   runner: string;
   model?: string;
@@ -114,6 +116,7 @@ export interface ChatSummary {
   cwd?: string;
   runningCount: number;
   totalCount: number;
+  meshCount?: number;
   lastActivityAt: string;
   latestTask?: string;
   mcpActivitySeq?: number;
@@ -391,7 +394,7 @@ export function captureUnboundBaseline(
     const id = normalizeChatId(chat.chatId);
     if (!id || id === UNASSIGNED_CHAT_FILTER) continue;
     baseline[id] = {
-      totalCount: chat.totalCount,
+      totalCount: chat.meshCount ?? chat.totalCount,
       mcpActivitySeq: chat.mcpActivitySeq ?? 0,
       mcpActivityAt: chat.mcpActivityAt ?? 0,
     };
@@ -416,7 +419,8 @@ export function detectAutoBindChatId(
     }
     const prev = baseline[id];
     const seq = chat.mcpActivitySeq ?? 0;
-    if (!prev || seq > prev.mcpActivitySeq || chat.totalCount > prev.totalCount ||
+    if (chat.meshCount === 0 && !seq && !chat.mcpActivityAt) continue;
+    if (!prev || seq > prev.mcpActivitySeq || (chat.meshCount ?? chat.totalCount) > prev.totalCount ||
         (chat.mcpActivityAt ?? 0) > prev.mcpActivityAt) {
       newlyActive.push(id);
     }

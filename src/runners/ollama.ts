@@ -4,7 +4,7 @@ import {
   readImageBase64,
 } from "../attachments.ts";
 import { authFixCommandFor, isRateLimitError } from "../quota.ts";
-import type { RunRequest, RunResult } from "../types.ts";
+import type { RunRequest, RunResult, RunUsage } from "../types.ts";
 
 export function buildOllamaChatPayload(
   req: Pick<RunRequest, "prompt" | "cwd" | "target" | "attachments">,
@@ -37,6 +37,63 @@ export function buildOllamaChatPayload(
     ],
     stream: false,
   };
+}
+
+export function parseOllamaChatResponse(rawText: string): {
+  output: string;
+  usage?: RunUsage;
+} {
+  const parsed = JSON.parse(rawText) as {
+    message?: { content?: string };
+    prompt_eval_count?: number;
+    prompt_eval_cached_count?: number;
+    eval_count?: number;
+    eval_duration?: number;
+  };
+
+  const output = parsed.message?.content ?? "";
+  const inputTokens =
+    typeof parsed.prompt_eval_count === "number" &&
+    Number.isFinite(parsed.prompt_eval_count) &&
+    parsed.prompt_eval_count >= 0
+      ? parsed.prompt_eval_count
+      : undefined;
+  const cacheReadTokens =
+    typeof parsed.prompt_eval_cached_count === "number" &&
+    Number.isFinite(parsed.prompt_eval_cached_count) &&
+    parsed.prompt_eval_cached_count >= 0
+      ? parsed.prompt_eval_cached_count
+      : undefined;
+  const outputTokens =
+    typeof parsed.eval_count === "number" &&
+    Number.isFinite(parsed.eval_count) &&
+    parsed.eval_count >= 0
+      ? parsed.eval_count
+      : undefined;
+  const totalTokens =
+    inputTokens !== undefined || outputTokens !== undefined
+      ? (inputTokens ?? 0) + (outputTokens ?? 0)
+      : undefined;
+  const generationMs =
+    outputTokens !== undefined &&
+    outputTokens > 0 &&
+    typeof parsed.eval_duration === "number" &&
+    Number.isFinite(parsed.eval_duration) &&
+    parsed.eval_duration > 0
+      ? Math.max(1, Math.round(parsed.eval_duration / 1e6))
+      : undefined;
+  const usage: RunUsage | undefined =
+    inputTokens !== undefined || outputTokens !== undefined
+      ? {
+          ...(inputTokens !== undefined ? { inputTokens } : {}),
+          ...(outputTokens !== undefined ? { outputTokens } : {}),
+          ...(cacheReadTokens !== undefined && cacheReadTokens > 0 ? { cacheReadTokens } : {}),
+          ...(totalTokens !== undefined && totalTokens > 0 ? { totalTokens } : {}),
+          ...(generationMs !== undefined ? { generationMs } : {}),
+        }
+      : undefined;
+
+  return { output, ...(usage ? { usage } : {}) };
 }
 
 export async function runOllama(req: RunRequest): Promise<RunResult> {
@@ -82,45 +139,7 @@ export async function runOllama(req: RunRequest): Promise<RunResult> {
       };
     }
 
-    const parsed = JSON.parse(rawText) as {
-      message?: { content?: string };
-      prompt_eval_count?: number;
-      prompt_eval_cached_count?: number;
-      eval_count?: number;
-    };
-
-    const output = parsed.message?.content ?? "";
-    const inputTokens =
-      typeof parsed.prompt_eval_count === "number" &&
-      Number.isFinite(parsed.prompt_eval_count) &&
-      parsed.prompt_eval_count >= 0
-        ? parsed.prompt_eval_count
-        : undefined;
-    const cacheReadTokens =
-      typeof parsed.prompt_eval_cached_count === "number" &&
-      Number.isFinite(parsed.prompt_eval_cached_count) &&
-      parsed.prompt_eval_cached_count >= 0
-        ? parsed.prompt_eval_cached_count
-        : undefined;
-    const outputTokens =
-      typeof parsed.eval_count === "number" &&
-      Number.isFinite(parsed.eval_count) &&
-      parsed.eval_count >= 0
-        ? parsed.eval_count
-        : undefined;
-    const totalTokens =
-      inputTokens !== undefined || outputTokens !== undefined
-        ? (inputTokens ?? 0) + (outputTokens ?? 0)
-        : undefined;
-    const usage =
-      inputTokens !== undefined || outputTokens !== undefined
-        ? {
-            ...(inputTokens !== undefined ? { inputTokens } : {}),
-            ...(outputTokens !== undefined ? { outputTokens } : {}),
-            ...(cacheReadTokens !== undefined && cacheReadTokens > 0 ? { cacheReadTokens } : {}),
-            ...(totalTokens !== undefined && totalTokens > 0 ? { totalTokens } : {}),
-          }
-        : undefined;
+    const { output, usage } = parseOllamaChatResponse(rawText);
 
     return {
       ok: true,

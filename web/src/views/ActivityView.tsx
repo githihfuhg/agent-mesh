@@ -10,11 +10,14 @@ import type {
 } from '../api/types';
 import { cx } from '../shared/lib/cn';
 import {
+  computeOutputSpeed,
   formatAge,
   formatBytes,
   formatCacheShare,
   formatDisplayPath,
   formatDuration,
+  formatOutputSpeed,
+  formatOutputSpeedTooltip,
   formatShortModel,
   formatShortTime,
   formatStatsTooltip,
@@ -33,6 +36,27 @@ import {
 } from '../shared/ui/ui';
 
 type RunsTab = 'live' | 'history' | 'breakdown';
+
+function RunSpeedCell({
+  outputTokens,
+  generationMs,
+  durationMs,
+}: {
+  outputTokens: number;
+  generationMs?: number;
+  durationMs?: number;
+}) {
+  const usage = { outputTokens, generationMs };
+  const speed = computeOutputSpeed(usage, durationMs);
+  return (
+    <td
+      className="col-num mono tabular-nums col-nowrap"
+      title={formatOutputSpeedTooltip(usage, durationMs)}
+    >
+      {formatOutputSpeed(speed) || '—'}
+    </td>
+  );
+}
 
 export function ActivityView({
   config,
@@ -104,6 +128,13 @@ export function ActivityView({
   const now = Date.now();
   const roleRows = Object.entries(ledgerSummary.byRole);
   const runnerRows = Object.entries(ledgerSummary.byRunner ?? {});
+  const modelRows = React.useMemo(
+    () =>
+      Object.values(ledgerSummary.byModel ?? {}).sort(
+        (a, b) => b.runs - a.runs || (b.avgOutputTokPerSec ?? 0) - (a.avgOutputTokPerSec ?? 0),
+      ),
+    [ledgerSummary.byModel],
+  );
   const successRate =
     ledgerSummary.totalRuns > 0
       ? `${Math.round((ledgerSummary.successCount / ledgerSummary.totalRuns) * 100)}%`
@@ -244,6 +275,7 @@ export function ActivityView({
                         <th>Model</th>
                         <th>Task</th>
                         <th className="col-num">Duration</th>
+                        <th className="col-num">Speed</th>
                         <th className="col-num">Tokens</th>
                       </tr>
                     </thead>
@@ -303,6 +335,11 @@ export function ActivityView({
                             <td className="col-num mono tabular-nums col-nowrap">
                               {formatDuration(elapsedMs)}
                             </td>
+                            <RunSpeedCell
+                              outputTokens={normUsage.outputTokens}
+                              generationMs={run.usage?.generationMs}
+                              durationMs={run.status === 'running' ? undefined : run.durationMs}
+                            />
                             <td className="col-num mono tabular-nums col-nowrap">
                               {runTok > 0 ? (
                                 <span title={formatUsageTooltip(run.usage, run.runner)}>
@@ -381,6 +418,7 @@ export function ActivityView({
                       <th>Task</th>
                       <th>Target</th>
                       <th className="col-num">Tokens</th>
+                      <th className="col-num">Speed</th>
                       <th className="col-num">Duration</th>
                       <th>Status</th>
                     </tr>
@@ -426,6 +464,11 @@ export function ActivityView({
                               <span className="muted">—</span>
                             )}
                           </td>
+                          <RunSpeedCell
+                            outputTokens={normUsage.outputTokens}
+                            generationMs={row.usage?.generationMs}
+                            durationMs={row.durationMs}
+                          />
                           <td className="col-num mono tabular-nums col-nowrap">
                             {formatDuration(row.durationMs)}
                           </td>
@@ -448,12 +491,65 @@ export function ActivityView({
               </div>
             )}
           </div>
-        ) : roleRows.length === 0 && runnerRows.length === 0 ? (
+        ) : modelRows.length === 0 && roleRows.length === 0 && runnerRows.length === 0 ? (
           <div className="surface">
             <EmptyState compact title="No usage breakdown yet" />
           </div>
         ) : (
           <div className="breakdown-grid">
+            {modelRows.length > 0 ? (
+              <div className="surface col-span-full">
+                <div className="table-wrap">
+                  <table className="data-table is-compact">
+                    <caption className="section-title px-3 py-2 text-start">By Model</caption>
+                    <thead>
+                      <tr>
+                        <th>Model</th>
+                        <th className="col-num">Runs</th>
+                        <th className="col-num">OK</th>
+                        <th className="col-num">Speed</th>
+                        <th className="col-num">Tokens</th>
+                        <th className="col-num">Cost</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {modelRows.map((m) => {
+                        const speed = formatOutputSpeed(m.avgOutputTokPerSec);
+                        const basis = m.speedSource === 'generation' ? 'model gen time' : 'wall time';
+                        const count = `${m.speedRuns} ${m.speedRuns === 1 ? 'run' : 'runs'}`;
+                        return (
+                          <tr key={m.key}>
+                            <td className="mono col-nowrap" title={m.key}>
+                              {formatShortModel(m.runner, m.model, m.variant)}
+                            </td>
+                            <td className="col-num mono tabular-nums col-nowrap">{m.runs}</td>
+                            <td className="col-num mono tabular-nums col-nowrap">
+                              {m.runs > 0 ? `${Math.round((m.ok / m.runs) * 100)}%` : '—'}
+                            </td>
+                            <td
+                              className="col-num mono tabular-nums col-nowrap"
+                              title={speed ? `${count} (${basis})` : undefined}
+                            >
+                              {speed || '—'}
+                            </td>
+                            <td
+                              className="col-num mono tabular-nums col-nowrap"
+                              title={m.totalTokens > 0 ? formatStatsTooltip(m) : undefined}
+                            >
+                              {m.totalTokens > 0 ? formatTokens(m.totalTokens) : '—'}
+                            </td>
+                            <td className="col-num mono tabular-nums col-nowrap">
+                              {m.costUsd > 0 ? `$${m.costUsd.toFixed(4)}` : '—'}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            ) : null}
+
             {roleRows.length > 0 ? (
               <div className="surface">
                 <div className="table-wrap">

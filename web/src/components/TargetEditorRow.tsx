@@ -5,14 +5,17 @@ import { CSS } from '@dnd-kit/utilities';
 import {
   RUNNERS,
   VARIANTS,
+  type ModelLedgerStats,
   type ProviderStatus,
   type RunnerKind,
   type RunnerTarget,
   type VariantLevel,
 } from '../api/types';
 import { cx } from '../shared/lib/cn';
+import { lookupModelSpeed } from '../shared/lib/format';
 import {
   ModelPickerDialog,
+  ModelSpeedLabel,
   providerLabel,
   providerTone,
   splitModelId,
@@ -21,6 +24,7 @@ import { IconButton, Select, StatusText } from '../shared/ui/ui';
 
 export function TargetControlRow({
   target,
+  byModel,
   providers,
   onChange,
   leading,
@@ -37,6 +41,7 @@ export function TargetControlRow({
   dragHandleProps,
 }: {
   target: RunnerTarget;
+  byModel?: Record<string, ModelLedgerStats>;
   providers: ProviderStatus[];
   onChange: (next: RunnerTarget) => void;
   leading?: React.ReactNode;
@@ -68,6 +73,7 @@ export function TargetControlRow({
 
   const hasActions = Boolean(trailing || showReorder || onRemove);
   const parts = target.model ? splitModelId(target.model) : null;
+  const speed = lookupModelSpeed(byModel, target.runner, target.model, target.variant);
 
   return (
     <div
@@ -132,6 +138,7 @@ export function TargetControlRow({
             )}
           </span>
         </span>
+        {speed ? <ModelSpeedLabel speed={speed} badge /> : null}
         {hasIssue ? (
           <StatusText tone={statusTone}>{providerLabel(providerStatus)}</StatusText>
         ) : null}
@@ -188,6 +195,7 @@ export function TargetControlRow({
 
       <ModelPickerDialog
         open={pickerOpen}
+        byModel={byModel}
         onOpenChange={setPickerOpen}
         providers={providers}
         currentRunner={target.runner}
@@ -209,6 +217,7 @@ export function SortableChainRow({
   index,
   total,
   target,
+  byModel,
   providers,
   onChange,
   onMoveUp,
@@ -219,6 +228,7 @@ export function SortableChainRow({
   index: number;
   total: number;
   target: RunnerTarget;
+  byModel?: Record<string, ModelLedgerStats>;
   providers: ProviderStatus[];
   onChange: (next: RunnerTarget) => void;
   onMoveUp: () => void;
@@ -237,6 +247,7 @@ export function SortableChainRow({
       rowStyle={style}
       className={isDragging ? 'is-dragging' : undefined}
       target={target}
+      byModel={byModel}
       providers={providers}
       onChange={onChange}
       leading={

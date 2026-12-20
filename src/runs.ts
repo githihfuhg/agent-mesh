@@ -11,6 +11,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { basename, dirname, join } from "node:path";
+import { LiveRunMetricsTracker } from "./live-metrics.ts";
 import { activeRunsPath, chatRunsDir, runLogsDir } from "./paths.ts";
 import { hasErrorValue } from "./runners/shared.ts";
 import type {
@@ -177,7 +178,10 @@ function trimRunsForStorage(runs: LiveRunRecord[]): LiveRunRecord[] {
   }
   const keptIds = new Set(kept.map((r) => r.id));
   for (const run of runs) {
-    if (!keptIds.has(run.id)) stdoutLineBuffers.delete(run.id);
+    if (!keptIds.has(run.id)) {
+      stdoutLineBuffers.delete(run.id);
+      liveMetricsTrackers.delete(run.id);
+    }
   }
   return kept;
 }
@@ -236,6 +240,7 @@ function pruneOldChatFiles(chatsDir: string): void {
         }
         for (const run of fresh) {
           stdoutLineBuffers.delete(run.id);
+          liveMetricsTrackers.delete(run.id);
         }
         rmSync(old.full, { force: true });
       });
@@ -282,6 +287,7 @@ function pruneOldLogs(logsDir: string, activeIds: ReadonlySet<string>): void {
       .sort((a, b) => b.mtimeMs - a.mtimeMs);
     for (const old of inactive.slice(inactiveBudget)) {
       stdoutLineBuffers.delete(old.id);
+      liveMetricsTrackers.delete(old.id);
       rmSync(old.full, { force: true });
     }
   } catch {
@@ -619,21 +625,50 @@ export function updateLiveRun(
 }
 
 const stdoutLineBuffers = new Map<string, { runner: RunnerKind; text: string }>();
+const liveMetricsTrackers = new Map<string, LiveRunMetricsTracker>();
+
+export function getLiveRunMetrics(id: string): RunUsage | undefined {
+  return liveMetricsTrackers.get(id)?.getUsage();
+}
+
+function ingestLiveMetricsText(
+  id: string,
+  runner: RunnerKind,
+  text: string,
+): RunUsage | null {
+  if (!JSON_STREAMING_RUNNERS.has(runner) || !text) return null;
+  let tracker = liveMetricsTrackers.get(id);
+  if (!tracker) {
+    tracker = new LiveRunMetricsTracker(runner);
+    liveMetricsTrackers.set(id, tracker);
+  }
+  let latest: RunUsage | null = null;
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const updated = tracker.ingestLine(line);
+    if (updated) latest = updated;
+  }
+  return latest;
+}
 
 function commitFormattedLiveRunChunk(
   id: string,
   formatted: string,
   opts?: LiveRunsStoreOptions,
+  usage?: RunUsage | null,
 ): void {
-  if (!formatted) return;
+  if (!formatted && !usage) return;
 
-  const logsDir = opts?.logsDir ?? runLogsDir();
-  const logPath = join(logsDir, `${id}.log`);
-  try {
-    mkdirSync(logsDir, { recursive: true });
-    appendFileSync(logPath, formatted, "utf8");
-  } catch {
-    // Ignore log append error.
+  if (formatted) {
+    const logsDir = opts?.logsDir ?? runLogsDir();
+    const logPath = join(logsDir, `${id}.log`);
+    try {
+      mkdirSync(logsDir, { recursive: true });
+      appendFileSync(logPath, formatted, "utf8");
+    } catch {
+      // Ignore log append error.
+    }
   }
 
   const filePath = findOwningRunFilePath(id, opts);
@@ -645,7 +680,8 @@ function commitFormattedLiveRunChunk(
     const current = runs[idx]!;
     runs[idx] = {
       ...current,
-      logTail: appendTail(current.logTail ?? "", formatted),
+      ...(formatted ? { logTail: appendTail(current.logTail ?? "", formatted) } : {}),
+      ...(usage ? { usage } : {}),
       updatedAt: new Date().toISOString(),
     };
     writeRunsRaw(filePath, runs);
@@ -658,23 +694,58 @@ function capPendingStdoutLine(text: string): string {
     : text;
 }
 
+function takeBufferedStdoutLines(
+  id: string,
+): { runner: RunnerKind; text: string } | null {
+  const buffered = stdoutLineBuffers.get(id);
+  stdoutLineBuffers.delete(id);
+  if (!buffered || !buffered.text) return null;
+  return buffered;
+}
+
 export function resetLiveRunStdoutBuffer(
+  id: string,
+  opts?: {
+    flush?: boolean;
+    runner?: RunnerKind;
+    store?: LiveRunsStoreOptions;
+    clearUsage?: boolean;
+  },
+): void {
+  const buffered = takeBufferedStdoutLines(id);
+  if (opts?.flush && buffered && buffered.text) {
+    const runner = opts.runner ?? buffered.runner;
+    const liveUsage = ingestLiveMetricsText(id, runner, buffered.text);
+    const formatted = formatLiveChunk(runner, buffered.text, "stdout");
+    if (formatted || liveUsage) {
+      commitFormattedLiveRunChunk(id, formatted, opts.store, liveUsage);
+    }
+  }
+  liveMetricsTrackers.delete(id);
+  if (opts?.clearUsage) {
+    updateLiveRun(id, { usage: undefined }, opts.store);
+  }
+}
+
+export function clearLiveRunAttemptMetrics(
   id: string,
   opts?: { flush?: boolean; runner?: RunnerKind; store?: LiveRunsStoreOptions },
 ): void {
-  const buffered = stdoutLineBuffers.get(id);
-  stdoutLineBuffers.delete(id);
-  if (!opts?.flush || !buffered || !buffered.text) return;
-  const runner = opts.runner ?? buffered.runner;
-  const formatted = formatLiveChunk(runner, buffered.text, "stdout");
-  if (formatted) commitFormattedLiveRunChunk(id, formatted, opts.store);
+  resetLiveRunStdoutBuffer(id, { ...opts, clearUsage: true });
 }
 
 export function flushLiveRunStdoutBuffer(
   id: string,
   opts?: { runner?: RunnerKind; store?: LiveRunsStoreOptions },
 ): void {
-  resetLiveRunStdoutBuffer(id, { ...opts, flush: true });
+  const buffered = takeBufferedStdoutLines(id);
+  if (!buffered || !buffered.text) return;
+  const runner = opts?.runner ?? buffered.runner;
+  const liveUsage = ingestLiveMetricsText(id, runner, buffered.text);
+  const formatted = formatLiveChunk(runner, buffered.text, "stdout");
+  if (formatted || liveUsage) {
+    commitFormattedLiveRunChunk(id, formatted, opts?.store, liveUsage);
+  }
 }
 
 function flushBufferedStdoutLine(id: string, opts?: LiveRunsStoreOptions): void {
@@ -689,7 +760,9 @@ export function appendLiveRunChunk(
   opts?: LiveRunsStoreOptions,
 ): void {
   let chunkToFormat = rawChunk;
+  let trackLiveMetrics = false;
   if (stream === "stdout" && JSON_STREAMING_RUNNERS.has(runner)) {
+    trackLiveMetrics = true;
     const buffered = stdoutLineBuffers.get(id);
     const combined = (buffered?.text ?? "") + rawChunk;
     const lastNewline = combined.lastIndexOf("\n");
@@ -710,8 +783,11 @@ export function appendLiveRunChunk(
     }
   }
 
+  const liveUsage = trackLiveMetrics ? ingestLiveMetricsText(id, runner, chunkToFormat) : null;
   const formatted = formatLiveChunk(runner, chunkToFormat, stream);
-  commitFormattedLiveRunChunk(id, formatted, opts);
+  if (formatted || liveUsage) {
+    commitFormattedLiveRunChunk(id, formatted, opts, liveUsage);
+  }
 }
 
 export function finishLiveRun(
@@ -734,6 +810,7 @@ export function finishLiveRun(
   opts?: LiveRunsStoreOptions,
 ): LiveRunRecord | null {
   flushBufferedStdoutLine(id, opts);
+  liveMetricsTrackers.delete(id);
   const logsDir = opts?.logsDir ?? runLogsDir();
   const nowIso = new Date().toISOString();
   const logPath = join(logsDir, `${id}.log`);
@@ -767,7 +844,7 @@ export function finishLiveRun(
       ...(outcome.fallbackTrace && outcome.fallbackTrace.length > 0
         ? { fallbackTrace: outcome.fallbackTrace }
         : {}),
-      ...(outcome.usage ? { usage: outcome.usage } : {}),
+      usage: outcome.usage,
       ...(outcome.error ? { error: outcome.error } : {}),
       ...(outcome.errorKind ? { errorKind: outcome.errorKind } : {}),
       ...(outcome.worktreeBranch ? { worktreeBranch: outcome.worktreeBranch } : {}),
@@ -788,18 +865,18 @@ function isRunStale(run: LiveRunRecord, now: number): boolean {
   return Number.isFinite(updatedMs) && now - updatedMs > STALE_RUNNING_MS;
 }
 
-function loadAndNormalizeRunsFile(path: string, now: number): LiveRunRecord[] {
+function loadAndNormalizeRunsFile(path: string, now: number, readOnly = false): LiveRunRecord[] {
   const initial = readRunsRaw(path);
   if (!initial.some((run) => isRunStale(run, now))) {
     return initial;
   }
-  return withFileLock(path, () => {
-    const fresh = readRunsRaw(path);
+  function normalize(fresh: LiveRunRecord[]) {
     let mutated = false;
     const normalized = fresh.map((run) => {
       if (isRunStale(run, now)) {
         mutated = true;
         stdoutLineBuffers.delete(run.id);
+        liveMetricsTrackers.delete(run.id);
         return {
           ...run,
           status: "failed" as const,
@@ -810,11 +887,13 @@ function loadAndNormalizeRunsFile(path: string, now: number): LiveRunRecord[] {
       }
       return run;
     });
-    if (mutated) {
+    if (mutated && !readOnly) {
       writeRunsRaw(path, normalized);
     }
     return normalized;
-  });
+  }
+  if (readOnly) return normalize(initial);
+  return withFileLock(path, () => normalize(readRunsRaw(path)));
 }
 
 function sortRunsNewestFirst(runs: LiveRunRecord[]): LiveRunRecord[] {
@@ -826,9 +905,10 @@ function sortRunsNewestFirst(runs: LiveRunRecord[]): LiveRunRecord[] {
 }
 
 export function listLiveRuns(
-  opts?: LiveRunsStoreOptions & { now?: number; scope?: "chat" | "global" },
+  opts?: LiveRunsStoreOptions & { now?: number; scope?: "chat" | "global"; readOnly?: boolean },
 ): LiveRunRecord[] {
   const now = opts?.now ?? Date.now();
+  const load = (path: string) => loadAndNormalizeRunsFile(path, now, opts?.readOnly);
   const scope = opts?.scope;
   const chatId = normalizeChatId(opts?.chatId);
   const chatsDir = resolveChatsDir(opts);
@@ -836,13 +916,13 @@ export function listLiveRuns(
   if (scope === "chat") {
     if (!chatId) return [];
     const path = chatRunsFilePath(chatId, chatsDir);
-    const runs = loadAndNormalizeRunsFile(path, now).filter((r) => r.chatId === chatId);
+    const runs = load(path).filter((r) => r.chatId === chatId);
     return sortRunsNewestFirst(runs);
   }
 
   if (scope !== "global" && chatId) {
     const path = chatRunsFilePath(chatId, chatsDir);
-    const runs = loadAndNormalizeRunsFile(path, now).filter((r) => r.chatId === chatId);
+    const runs = load(path).filter((r) => r.chatId === chatId);
     return sortRunsNewestFirst(runs);
   }
 
@@ -850,7 +930,7 @@ export function listLiveRuns(
   const seen = new Set<string>();
   const merged: LiveRunRecord[] = [];
   for (const filePath of [...listChatFiles(chatsDir), legacyPath]) {
-    for (const run of loadAndNormalizeRunsFile(filePath, now)) {
+    for (const run of load(filePath)) {
       if (seen.has(run.id)) continue;
       seen.add(run.id);
       merged.push(run);

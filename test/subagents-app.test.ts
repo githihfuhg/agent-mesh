@@ -322,6 +322,36 @@ function makeState(overrides: Partial<SubagentsViewState> = {}): SubagentsViewSt
 }
 
 describe("Agent Mesh MCP App incremental DOM view", () => {
+  it("shows native children inline without Mesh-only controls", () => {
+    const { root, rawRoot, doc } = createFakeDoc();
+    const view = createSubagentsView(root, {
+      onSelectRun() {}, onSelectFilter() {}, onSelectTab() {}, onLoadFullLog() {},
+      onAttachRun() {}, onCloseDetail() {}, onOpenFile() {}, onRefresh() {}, onSwitchPreset() {},
+    }, doc);
+    const child = makeRun({ id: "native:codex:a", op: "native", nativeDepth: 2,
+      status: "unknown", role: "worker", resultPreview: "Result", logTail: "" });
+    view.sync(makeState({ runs: [child], selectedRunId: child.id, detailTab: "log" }));
+    const list = rawRoot.querySelector(".run-list")!;
+    expect(list.textContent).toContain("Native");
+    expect(list.textContent).toContain("↳ worker");
+    expect(list.textContent).toContain("Unknown");
+    expect(rawRoot.querySelector(".output-pre")!.textContent).toBe("Result");
+    expect(rawRoot.querySelector('[data-tab="log"]')!.hidden).toBe(true);
+    expect(rawRoot.querySelector('[data-attach-run="native:codex:a"]')).toBeNull();
+  });
+
+  it("preserves collapsed quota state across polls and hides empty sections", () => {
+    const panel = quotaPanel(createFakeDoc().doc);
+    const row = { name: "Codex", period: "7d", pct: 92, value: "92%", status: "Limited", detail: "", tone: "limited" };
+    panel.update([row]);
+    expect(panel.root.hidden).toBe(false);
+    panel.root.open = false;
+    panel.update([{ ...row, pct: 91, value: "91%" }]);
+    expect(panel.root.open).toBe(false);
+    panel.update([]);
+    expect(panel.root.hidden).toBe(true);
+  });
+
   it("preserves run-list, detail output, and preset select DOM nodes and scroll positions across live snapshot polls", () => {
     const { root, rawRoot, doc } = createFakeDoc();
     const view = createSubagentsView(
@@ -868,4 +898,261 @@ describe("Agent Mesh MCP App incremental DOM view", () => {
     expect(picked).toEqual(["chat-rust"]);
     expect(select.value).toBe("");
   });
+
+  it("shows generation output speed and model/end-to-end tooltip on completed run cards and detail header", () => {
+    const { root, rawRoot, doc } = createFakeDoc();
+    const view = createSubagentsView(
+      root,
+      {
+        onSelectRun: () => {},
+        onSelectFilter: () => {},
+        onSelectTab: () => {},
+        onLoadFullLog: () => {},
+        onAttachRun: () => {},
+        onCloseDetail: () => {},
+        onOpenFile: () => {},
+        onRefresh: () => {},
+        onSwitchPreset: () => {},
+      },
+      doc,
+    );
+    const run = makeRun({
+      id: "run_speed_done",
+      status: "ok",
+      durationMs: 65_000,
+      usage: { inputTokens: 100, outputTokens: 1200, generationMs: 14_800 },
+    });
+    view.sync(
+      makeState({ runs: [run], selectedRunId: run.id }),
+      Date.parse("2026-12-10T22:21:00.000Z"),
+    );
+
+    const rowSpeed = rawRoot.querySelector('[data-run-id="run_speed_done"]')!.querySelector(".run-speed")!;
+    expect(rowSpeed.hidden).toBe(false);
+    expect(rowSpeed.textContent).toBe("81 tok/s");
+    expect(rowSpeed.title).toBe(
+      "Model speed: 81 tok/s (1,200 out tok / 14.8s gen)\nEnd-to-end: 18 tok/s (1m 5s total)",
+    );
+
+    const detailSpeed = rawRoot.querySelector(".detail-speed")!;
+    expect(detailSpeed.hidden).toBe(false);
+    expect(detailSpeed.textContent).toBe("81 tok/s");
+    expect(detailSpeed.title).toBe(rowSpeed.title);
+  });
+
+  it("shows live generation speed while running when step usage includes generationMs", () => {
+    const { root, rawRoot, doc } = createFakeDoc();
+    const view = createSubagentsView(
+      root,
+      {
+        onSelectRun: () => {},
+        onSelectFilter: () => {},
+        onSelectTab: () => {},
+        onLoadFullLog: () => {},
+        onAttachRun: () => {},
+        onCloseDetail: () => {},
+        onOpenFile: () => {},
+        onRefresh: () => {},
+        onSwitchPreset: () => {},
+      },
+      doc,
+    );
+    const run = makeRun({
+      id: "run_speed_live",
+      status: "running",
+      startedAt: "2026-12-10T22:20:00.000Z",
+      durationMs: 20_000,
+      usage: { outputTokens: 840, generationMs: 10_000 },
+    });
+    view.sync(
+      makeState({ runs: [run], selectedRunId: run.id }),
+      Date.parse("2026-12-10T22:21:00.000Z"),
+    );
+
+    const rowSpeed = rawRoot.querySelector('[data-run-id="run_speed_live"]')!.querySelector(".run-speed")!;
+    expect(rowSpeed.hidden).toBe(false);
+    expect(rowSpeed.textContent).toBe("84 tok/s");
+    expect(rowSpeed.title).toBe("Model speed: 84 tok/s (840 out tok / 10.0s gen)");
+
+    const detailSpeed = rawRoot.querySelector(".detail-speed")!;
+    expect(detailSpeed.hidden).toBe(false);
+    expect(detailSpeed.textContent).toBe("84 tok/s");
+    expect(detailSpeed.title).toBe(rowSpeed.title);
+  });
+
+  it("uses normalized inclusive output tokens for legacy OpenCode run speed", () => {
+    const { root, rawRoot, doc } = createFakeDoc();
+    const view = createSubagentsView(
+      root,
+      {
+        onSelectRun: () => {},
+        onSelectFilter: () => {},
+        onSelectTab: () => {},
+        onLoadFullLog: () => {},
+        onAttachRun: () => {},
+        onCloseDetail: () => {},
+        onOpenFile: () => {},
+        onRefresh: () => {},
+        onSwitchPreset: () => {},
+      },
+      doc,
+    );
+    const run = makeRun({
+      id: "run_legacy_opencode",
+      status: "ok",
+      runner: "opencode",
+      durationMs: 100_000,
+      usage: {
+        inputTokens: 13_804,
+        outputTokens: 4381,
+        reasoningTokens: 1815,
+        totalTokens: 20_000,
+      },
+    });
+    view.sync(
+      makeState({ runs: [run], selectedRunId: run.id }),
+      Date.parse("2026-12-10T22:21:00.000Z"),
+    );
+
+    const rowSpeed = rawRoot
+      .querySelector('[data-run-id="run_legacy_opencode"]')!
+      .querySelector(".run-speed")!;
+    expect(rowSpeed.hidden).toBe(false);
+    expect(rowSpeed.textContent).toBe("62 tok/s");
+    expect(rowSpeed.title).toContain("6,196 out tok");
+    expect(rowSpeed.title).not.toContain("4,381 out tok");
+
+    const detailSpeed = rawRoot.querySelector(".detail-speed")!;
+    expect(detailSpeed.hidden).toBe(false);
+    expect(detailSpeed.textContent).toBe("62 tok/s");
+    expect(detailSpeed.title).toBe(rowSpeed.title);
+  });
+
+  it("hides speed on a running run without generationMs instead of using elapsed wall time", () => {
+    const { root, rawRoot, doc } = createFakeDoc();
+    const view = createSubagentsView(
+      root,
+      {
+        onSelectRun: () => {},
+        onSelectFilter: () => {},
+        onSelectTab: () => {},
+        onLoadFullLog: () => {},
+        onAttachRun: () => {},
+        onCloseDetail: () => {},
+        onOpenFile: () => {},
+        onRefresh: () => {},
+        onSwitchPreset: () => {},
+      },
+      doc,
+    );
+    const run = makeRun({
+      id: "run_speed_running_wall",
+      status: "running",
+      startedAt: "2026-12-10T22:20:00.000Z",
+      durationMs: 5_000,
+      usage: { outputTokens: 500 },
+    });
+    view.sync(
+      makeState({ runs: [run], selectedRunId: run.id }),
+      Date.parse("2026-12-10T22:21:00.000Z"),
+    );
+
+    const rowSpeed = rawRoot.querySelector('[data-run-id="run_speed_running_wall"]')!.querySelector(".run-speed")!;
+    expect(rowSpeed.hidden).toBe(true);
+    expect(rowSpeed.textContent).toBe("");
+
+    const detailSpeed = rawRoot.querySelector(".detail-speed")!;
+    expect(detailSpeed.hidden).toBe(true);
+    expect(detailSpeed.textContent).toBe("");
+  });
+
+  it("falls back to wall-clock duration for completed runs without generationMs", () => {
+    const { root, rawRoot, doc } = createFakeDoc();
+    const view = createSubagentsView(
+      root,
+      {
+        onSelectRun: () => {},
+        onSelectFilter: () => {},
+        onSelectTab: () => {},
+        onLoadFullLog: () => {},
+        onAttachRun: () => {},
+        onCloseDetail: () => {},
+        onOpenFile: () => {},
+        onRefresh: () => {},
+        onSwitchPreset: () => {},
+      },
+      doc,
+    );
+    const run = makeRun({
+      id: "run_speed_wall",
+      status: "ok",
+      durationMs: 10_000,
+      usage: { outputTokens: 250 },
+    });
+    view.sync(
+      makeState({ runs: [run], selectedRunId: run.id }),
+      Date.parse("2026-12-10T22:21:00.000Z"),
+    );
+
+    const rowSpeed = rawRoot.querySelector('[data-run-id="run_speed_wall"]')!.querySelector(".run-speed")!;
+    expect(rowSpeed.hidden).toBe(false);
+    expect(rowSpeed.textContent).toBe("25 tok/s");
+    expect(rowSpeed.title).toBe("Avg speed: 25 tok/s (250 out tok / 10.0s wall)");
+
+    const detailSpeed = rawRoot.querySelector(".detail-speed")!;
+    expect(detailSpeed.hidden).toBe(false);
+    expect(detailSpeed.textContent).toBe("25 tok/s");
+    expect(detailSpeed.title).toBe(rowSpeed.title);
+  });
+
+  it("hides speed for zero output tokens or missing usage", () => {
+    const { root, rawRoot, doc } = createFakeDoc();
+    const view = createSubagentsView(
+      root,
+      {
+        onSelectRun: () => {},
+        onSelectFilter: () => {},
+        onSelectTab: () => {},
+        onLoadFullLog: () => {},
+        onAttachRun: () => {},
+        onCloseDetail: () => {},
+        onOpenFile: () => {},
+        onRefresh: () => {},
+        onSwitchPreset: () => {},
+      },
+      doc,
+    );
+    const zeroOutput = makeRun({
+      id: "run_speed_zero",
+      status: "ok",
+      durationMs: 5_000,
+      usage: { outputTokens: 0, generationMs: 4_000 },
+    });
+    const noUsage = makeRun({
+      id: "run_speed_none",
+      status: "ok",
+      durationMs: 5_000,
+      usage: undefined,
+    });
+    view.sync(
+      makeState({ runs: [zeroOutput, noUsage], selectedRunId: zeroOutput.id }),
+      Date.parse("2026-12-10T22:21:00.000Z"),
+    );
+
+    expect(
+      rawRoot.querySelector('[data-run-id="run_speed_zero"]')!.querySelector(".run-speed")!.hidden,
+    ).toBe(true);
+    expect(
+      rawRoot.querySelector('[data-run-id="run_speed_none"]')!.querySelector(".run-speed")!.hidden,
+    ).toBe(true);
+    expect(rawRoot.querySelector(".detail-speed")!.hidden).toBe(true);
+
+    view.sync(
+      makeState({ runs: [zeroOutput, noUsage], selectedRunId: noUsage.id }),
+      Date.parse("2026-12-10T22:21:01.000Z"),
+    );
+    expect(rawRoot.querySelector(".detail-speed")!.hidden).toBe(true);
+    expect(rawRoot.querySelector(".detail-speed")!.textContent).toBe("");
+  });
 });
+import { quotaPanel } from "../src/mcp/app/quota-panel.ts";

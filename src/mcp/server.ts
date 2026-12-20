@@ -4,8 +4,10 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 import { resolveAttachments } from "../attachments.ts";
+import { localNativeRuns, mergeMonitorRows, nativeRows, type NativeChild } from "../native-monitor.ts";
 import {
   clearManualChatTitle,
+  listAntigravityConversations,
   setManualChatTitle,
   syncHostChatTitles,
   type SyncHostChatTitlesOptions,
@@ -24,6 +26,7 @@ import { applyPreset, deleteUserPreset, listPresets, saveUserPreset } from "../p
 import { discoverProviders } from "../providers.ts";
 import { isCoolingDown, loadQuotaState } from "../quota.ts";
 import { readQuotaBudget, refreshQuotaBudget, startQuotaMonitorPoller } from "../quota-monitor.ts";
+import { computeOutputSpeed, formatOutputSpeed, roundOutputSpeed } from "../speed.ts";
 import { executeWithFallback, type RunTargetFn } from "../runners/index.ts";
 import {
   findLiveRun,
@@ -95,9 +98,11 @@ function errorResponse(message: string) {
 }
 
 export const SUBAGENTS_APP_URI = "ui://agent-mesh/subagents.html";
+export const GLOBAL_APP_URI = "ui://agent-mesh/global.html";
 export const MCP_APP_MIME_TYPE = "text/html;profile=mcp-app";
 
 const MONITOR_PANE_META = {
+  "openai/ui": { entrypoints: [{ type: "thread" }] },
   ui: { resourceUri: SUBAGENTS_APP_URI },
   "com.google.antigravity/ui": {
     entrypoints: [{ type: "aux_pane", title: "Agent Mesh" }],
@@ -105,8 +110,9 @@ const MONITOR_PANE_META = {
 };
 
 const GLOBAL_MONITOR_META = {
+  "openai/ui": { entrypoints: [{ type: "global" }] },
   ui: {
-    resourceUri: SUBAGENTS_APP_URI,
+    resourceUri: GLOBAL_APP_URI,
     visibility: ["app"],
   },
   "com.google.antigravity/ui": {
@@ -133,6 +139,7 @@ export function extractChatIdFromExtra(extra: unknown): string | undefined {
     m["com.google.antigravity/conversationId"],
     m.chatId,
     m.threadId,
+    m["openai/threadId"],
     m["openai/conversationId"],
     m.sessionId,
   ];
@@ -189,12 +196,47 @@ function resolveTitlesPath(
   return chatTitlesPath();
 }
 
+// Only explicit host parent links establish ownership. Never infer it from cwd or title.
+export function antigravityRuns(conversations: unknown[], scope?: string) {
+  const children: NativeChild[] = [];
+  for (const raw of conversations) {
+    if (!raw || typeof raw !== "object") continue;
+    const c = raw as Record<string, unknown>;
+    const state = c.state as Record<string, unknown> | undefined;
+    const annotations = c.annotations as Record<string, unknown> | undefined;
+    const parent = c.parentConversationId ?? state?.parentConversationId;
+    if (typeof c.id !== "string" || !c.id || typeof parent !== "string" || !parent) continue;
+    const status = String(state?.status ?? c.status).toLowerCase();
+    const started = Date.parse(String(c.createTime ?? c.createdAt));
+    const updated = Date.parse(String(c.updateTime ?? c.updatedAt));
+    if (!Number.isFinite(started)) continue;
+    children.push({
+      id: c.id, parent, role: "agent", task: String(annotations?.title ?? state?.summary ?? "Subagent"),
+      started, updated: Number.isFinite(updated) ? updated : started,
+      status: status === "running" ? "running" : status === "completed" ? "ok" :
+        status === "failed" ? "failed" : "unknown",
+    });
+  }
+  return nativeRows("antigravity", children, scope);
+}
+
+async function monitorData(mesh: LiveRunRecord[], scope: string | undefined,
+  store?: LiveRunsStoreOptions, opts?: SyncHostChatTitlesOptions) {
+  if (opts?.disableHostDiscovery || (store && !opts?.homeDir)) return { runs: mesh, opts };
+  const conversations = await listAntigravityConversations(opts);
+  return {
+    runs: mergeMonitorRows(mesh, localNativeRuns(scope, opts?.homeDir), antigravityRuns(conversations, scope)),
+    opts: { ...opts, conversations },
+  };
+}
+
 async function buildChatMonitorSnapshot(
   chatId: string | undefined,
   focusedRunId?: string,
   runsStore?: LiveRunsStoreOptions,
   profilesPath?: string,
   titlesSyncOpts?: SyncHostChatTitlesOptions,
+  includeNative = true,
 ) {
   const { activePreset, presets } = readPresetsSummary(profilesPath);
   const normalizedChatId = normalizeChatId(chatId);
@@ -208,8 +250,11 @@ async function buildChatMonitorSnapshot(
       presets,
     };
   }
-  const runs = listLiveRuns({ ...runsStore, scope: "chat", chatId: normalizedChatId });
-  const { titles } = await syncHostChatTitles([normalizedChatId], titlesSyncOpts);
+  const mesh = listLiveRuns({ ...runsStore, scope: "chat", chatId: normalizedChatId });
+  const { runs, opts } = includeNative
+    ? await monitorData(mesh, normalizedChatId, runsStore, titlesSyncOpts)
+    : { runs: mesh, opts: titlesSyncOpts };
+  const { titles } = await syncHostChatTitles([normalizedChatId], opts);
   const titleEntry = titles[normalizedChatId];
   const latestCwd = runs[0]?.cwd;
   const chatLabel = formatChatLabel(normalizedChatId, latestCwd, titleEntry?.title);
@@ -240,9 +285,10 @@ async function buildGlobalMonitorSnapshot(
   titlesSyncOpts?: SyncHostChatTitlesOptions,
 ) {
   const { activePreset, presets } = readPresetsSummary(profilesPath);
-  const allRuns = listLiveRuns({ ...runsStore, scope: "global", chatId: undefined });
+  const mesh = listLiveRuns({ ...runsStore, scope: "global", chatId: undefined });
+  const { runs: allRuns, opts } = await monitorData(mesh, undefined, runsStore, titlesSyncOpts);
   const chatIds = allRuns.map((r) => r.chatId);
-  const { titles } = await syncHostChatTitles(chatIds, titlesSyncOpts);
+  const { titles } = await syncHostChatTitles(chatIds, opts);
   const chats: ChatSummary[] = summarizeChats(allRuns, titles);
   const normalizedSelected = normalizeChatId(selectedChatId) ?? null;
   const runs =
@@ -432,27 +478,31 @@ export function createAgentMeshServer(opts?: {
     version: "0.3.0",
   });
 
-  server.registerResource(
-    "agent_mesh_subagents_app",
-    SUBAGENTS_APP_URI,
-    {
-      title: "Agent Mesh Subagents",
-      description: "Live subagent execution monitor, streaming logs, and preset switcher.",
-      mimeType: MCP_APP_MIME_TYPE,
-      _meta: {
-        ui: { prefersBorder: false },
-      },
-    },
-    async () => ({
-      contents: [
-        {
-          uri: SUBAGENTS_APP_URI,
-          mimeType: MCP_APP_MIME_TYPE,
-          text: loadSubagentsAppHtml(),
+  function registerMonitor(name: string, uri: string, scope: "chat" | "global") {
+    server.registerResource(
+      name,
+      uri,
+      {
+        title: "Agent Mesh Subagents",
+        description: "Live subagent execution monitor, streaming logs, and preset switcher.",
+        mimeType: MCP_APP_MIME_TYPE,
+        _meta: {
+          ui: { prefersBorder: false },
         },
-      ],
-    }),
-  );
+      },
+      async () => ({
+        contents: [
+          {
+            uri,
+            mimeType: MCP_APP_MIME_TYPE,
+            text: loadSubagentsAppHtml().replace("<body>", `<body data-monitor-scope="${scope}">`),
+          },
+        ],
+      }),
+    );
+  }
+  registerMonitor("agent_mesh_subagents_app", SUBAGENTS_APP_URI, "chat");
+  registerMonitor("agent_mesh_global_app", GLOBAL_APP_URI, "global");
 
   server.registerTool(
     "mesh_list_models",
@@ -602,11 +652,14 @@ export function createAgentMeshServer(opts?: {
             const { result, fallbackUsed, attempts } = execResult;
             const resolvedRunId = execResult.runId ?? runId;
             const resolvedChatId = execResult.chatId ?? effectiveChatId;
+            const speed = computeOutputSpeed(result.usage, result.durationMs);
+            const outputTokPerSec = speed ? roundOutputSpeed(speed.tokensPerSec) : undefined;
             const meta = [
               `runner=${result.runner}`,
               result.model ? `model=${result.model}` : null,
               result.variant ? `variant=${result.variant}` : null,
               `durationMs=${result.durationMs}`,
+              speed ? `speed=${formatOutputSpeed(speed)}` : null,
               `fallbackUsed=${fallbackUsed}`,
               `attempts=${attempts.length}`,
             ]
@@ -632,6 +685,7 @@ export function createAgentMeshServer(opts?: {
                   runner: result.runner,
                   ...(result.model ? { model: result.model } : {}),
                   durationMs: result.durationMs,
+                  ...(outputTokPerSec !== undefined ? { outputTokPerSec } : {}),
                   error: result.error ?? "unknown error",
                 },
               };
@@ -653,6 +707,7 @@ export function createAgentMeshServer(opts?: {
                 runner: result.runner,
                 ...(result.model ? { model: result.model } : {}),
                 durationMs: result.durationMs,
+                ...(outputTokPerSec !== undefined ? { outputTokPerSec } : {}),
                 ...(result.usage ? { usage: result.usage } : {}),
               },
             };
@@ -823,6 +878,8 @@ export function createAgentMeshServer(opts?: {
               }
 
               const { result, fallbackUsed, attempts, judge } = execResult;
+              const speed = computeOutputSpeed(result.usage, result.durationMs);
+              const outputTokPerSec = speed ? roundOutputSpeed(speed.tokensPerSec) : undefined;
               const summary = {
                 status: result.ok ? ("done" as const) : ("failed" as const),
                 runId: resolvedRunId,
@@ -833,6 +890,7 @@ export function createAgentMeshServer(opts?: {
                 ...(result.model ? { model: result.model } : {}),
                 ...(result.variant ? { variant: result.variant } : {}),
                 durationMs: result.durationMs,
+                ...(outputTokPerSec !== undefined ? { outputTokPerSec } : {}),
                 fallbackUsed,
                 attempts: attempts.length,
                 ...(judge ? { judge } : {}),
@@ -858,6 +916,7 @@ export function createAgentMeshServer(opts?: {
                   runner: result.runner,
                   ...(result.model ? { model: result.model } : {}),
                   durationMs: result.durationMs,
+                  ...(outputTokPerSec !== undefined ? { outputTokPerSec } : {}),
                   ...(judge ? { judge } : {}),
                   ...(result.usage ? { usage: result.usage } : {}),
                 },
@@ -988,6 +1047,8 @@ export function createAgentMeshServer(opts?: {
         }
 
         const ok = persisted.status === "ok";
+        const speed = computeOutputSpeed(persisted.usage, persisted.durationMs);
+        const outputTokPerSec = speed ? roundOutputSpeed(speed.tokensPerSec) : undefined;
         const summary = {
           status: ok ? ("done" as const) : ("failed" as const),
           runId: persisted.id,
@@ -998,6 +1059,7 @@ export function createAgentMeshServer(opts?: {
           ...(persisted.model ? { model: persisted.model } : {}),
           ...(persisted.variant ? { variant: persisted.variant } : {}),
           ...(persisted.durationMs !== undefined ? { durationMs: persisted.durationMs } : {}),
+          ...(outputTokPerSec !== undefined ? { outputTokPerSec } : {}),
           fallbackUsed: persisted.fallbackUsed,
           ...(persisted.judge ? { judge: persisted.judge } : {}),
           ...(persisted.usage ? { usage: persisted.usage } : {}),
@@ -1018,6 +1080,7 @@ export function createAgentMeshServer(opts?: {
             runner: persisted.runner,
             ...(persisted.model ? { model: persisted.model } : {}),
             ...(persisted.durationMs !== undefined ? { durationMs: persisted.durationMs } : {}),
+            ...(outputTokPerSec !== undefined ? { outputTokPerSec } : {}),
             ...(persisted.usage ? { usage: persisted.usage } : {}),
           },
         };
@@ -1048,6 +1111,7 @@ export function createAgentMeshServer(opts?: {
         runsStore,
         profilesPath,
         titlesSyncOpts,
+        false, // Native conversation contents are restricted to app-only snapshot calls.
       );
       const running = snapshot.runs.filter((r) => r.status === "running").length;
       const chatTitle = "chatTitle" in snapshot ? snapshot.chatTitle : undefined;
@@ -1150,23 +1214,26 @@ export function createAgentMeshServer(opts?: {
       _meta: APP_ONLY_META,
     },
     async (_, extra) => {
-      const allRuns = listLiveRuns({ ...runsStore, scope: "global", chatId: undefined });
+      const mesh = listLiveRuns({ ...runsStore, scope: "global", chatId: undefined });
+      const { runs: allRuns, opts: syncOpts } = await monitorData(mesh, undefined, runsStore, titlesSyncOpts);
       const currentChatId = extractChatIdFromExtra(extra);
       mergeRecentActivity();
       // The pane and the worker may use different stdio processes. Only run
       // starts are binding signals. Log updates and completion are not.
       const starts = new Map<string, number>();
-      for (const run of allRuns) {
+      const meshCounts = new Map<string, number>();
+      for (const run of mesh) {
+        if (run.chatId) meshCounts.set(run.chatId, (meshCounts.get(run.chatId) ?? 0) + 1);
         if (run.chatId) starts.set(run.chatId, Math.max(starts.get(run.chatId) ?? 0, Date.parse(run.startedAt) || 0));
       }
       const chatIds = [
         ...allRuns.map((r) => r.chatId),
         ...mcpActivityByChatId.keys(),
       ];
-      const { titles } = await syncHostChatTitles(chatIds, titlesSyncOpts);
+      const { titles } = await syncHostChatTitles(chatIds, syncOpts);
       const seenChatIds = new Set<string>();
       const chats: Array<
-        ChatSummary & { chatId: string; mcpActivitySeq?: number; mcpActivityAt?: number }
+        ChatSummary & { chatId: string; meshCount?: number; mcpActivitySeq?: number; mcpActivityAt?: number }
       > = [];
       for (const c of summarizeChats(allRuns, titles)) {
         const id = normalizeChatId(c.chatId ?? undefined);
@@ -1176,6 +1243,8 @@ export function createAgentMeshServer(opts?: {
         chats.push({
           ...c,
           chatId: id,
+          // Native activity may populate the picker but must never trigger automatic binding.
+          meshCount: meshCounts.get(id) ?? 0,
           mcpActivityAt: Math.max(starts.get(id) ?? 0, activity?.at ?? 0),
           ...(activity
             ? { mcpActivitySeq: activity.seq }

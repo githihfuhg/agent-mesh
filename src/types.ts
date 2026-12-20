@@ -275,6 +275,7 @@ export interface RunRequest {
   attachments?: ResolvedAttachment[];
   mcpServers?: DiscoveredMcpServer[];
   onOutputChunk?: (chunk: string, stream: "stdout" | "stderr") => void;
+  onAttemptReset?: () => void;
 }
 
 export interface RunUsage {
@@ -291,6 +292,8 @@ export interface RunUsage {
   /** Total tokens processed (= inputTokens + outputTokens). */
   totalTokens?: number;
   costUsd?: number;
+  /** Pure model/API generation time in ms, excluding queue wait and local tool execution. */
+  generationMs?: number;
 }
 
 export interface RunResult {
@@ -382,8 +385,9 @@ export interface HarnessQuotaSnapshot {
 
 export interface LiveRunRecord {
   id: string;
-  status: "running" | "ok" | "failed";
-  op: "research" | "delegate";
+  status: "running" | "ok" | "failed" | "unknown";
+  op: "research" | "delegate" | "native";
+  nativeDepth?: number;
   role: string;
   runner: RunnerKind;
   model?: string;

@@ -174,7 +174,10 @@ interface AgyEventAnalysis {
   deltaText?: string;
   usage?: RunUsage;
   hasAuthoritativeUsage: boolean;
+  stepIndex?: number | string;
   stepUsage?: RunUsage;
+  agentResponseDurationSec?: number;
+  agentResponseStepIndex?: number | string;
 }
 
 function analyzeAgyEvent(obj: Record<string, unknown>): AgyEventAnalysis {
@@ -216,6 +219,24 @@ function analyzeAgyEvent(obj: Record<string, unknown>): AgyEventAnalysis {
   const stepUsage = stepUpdate
     ? buildAgyUsage(asObj(stepUpdate.usage), finiteNonNeg(stepUpdate.total_cost_usd))
     : undefined;
+  const isDoneAgentResponse =
+    stepUpdate?.step_type === "agent_response" && stepUpdate?.state === "DONE";
+  const agentResponseDurationSec =
+    isDoneAgentResponse &&
+    typeof stepUpdate?.duration_seconds === "number" &&
+    Number.isFinite(stepUpdate.duration_seconds) &&
+    stepUpdate.duration_seconds > 0
+      ? stepUpdate.duration_seconds
+      : undefined;
+  const rawStepIndex = stepUpdate?.step_index;
+  const stepIndex =
+    typeof rawStepIndex === "number" && Number.isFinite(rawStepIndex)
+      ? rawStepIndex
+      : typeof rawStepIndex === "string" && rawStepIndex.trim().length > 0
+        ? rawStepIndex.trim()
+        : undefined;
+  const agentResponseStepIndex =
+    agentResponseDurationSec !== undefined ? stepIndex : undefined;
 
   return {
     obj,
@@ -227,7 +248,10 @@ function analyzeAgyEvent(obj: Record<string, unknown>): AgyEventAnalysis {
     ...(deltaText !== undefined ? { deltaText } : {}),
     ...(usage ? { usage } : {}),
     hasAuthoritativeUsage,
+    ...(stepIndex !== undefined ? { stepIndex } : {}),
     ...(stepUsage ? { stepUsage } : {}),
+    ...(agentResponseDurationSec !== undefined ? { agentResponseDurationSec } : {}),
+    ...(agentResponseStepIndex !== undefined ? { agentResponseStepIndex } : {}),
   };
 }
 
@@ -254,8 +278,11 @@ function aggregateAgyAnalyses(analyses: AgyEventAnalysis[]): {
   const errors: string[] = [];
   let isError = false;
   let lastUsage: RunUsage | undefined;
-  let stepUsage: RunUsage | undefined;
+  let unindexedStepUsage: RunUsage | undefined;
+  const indexedStepUsage = new Map<number | string, RunUsage>();
   let sawAuthoritativeUsage = false;
+  const indexedGenSec = new Map<number | string, number>();
+  let unindexedGenSec = 0;
 
   for (const analysis of analyses) {
     if (analysis.isError) {
@@ -270,8 +297,25 @@ function aggregateAgyAnalyses(analyses: AgyEventAnalysis[]): {
       lastUsage = lastUsage ? { ...lastUsage, ...analysis.usage } : analysis.usage;
     }
     if (analysis.stepUsage) {
-      stepUsage = addRunUsage(stepUsage, analysis.stepUsage);
+      if (analysis.stepIndex !== undefined) {
+        // Replace prior usage for the same step so duplicate DONE events never double-count.
+        indexedStepUsage.set(analysis.stepIndex, analysis.stepUsage);
+      } else {
+        unindexedStepUsage = addRunUsage(unindexedStepUsage, analysis.stepUsage);
+      }
     }
+    if (analysis.agentResponseDurationSec !== undefined) {
+      if (analysis.agentResponseStepIndex !== undefined) {
+        indexedGenSec.set(analysis.agentResponseStepIndex, analysis.agentResponseDurationSec);
+      } else {
+        unindexedGenSec += analysis.agentResponseDurationSec;
+      }
+    }
+  }
+
+  let stepUsage = unindexedStepUsage;
+  for (const usage of indexedStepUsage.values()) {
+    stepUsage = addRunUsage(stepUsage, usage);
   }
 
   // Join before trimming so spacing between streamed deltas is preserved.
@@ -290,6 +334,15 @@ function aggregateAgyAnalyses(analyses: AgyEventAnalysis[]): {
     usage = lastUsage ? { ...stepUsage, ...lastUsage } : stepUsage;
   } else {
     usage = lastUsage;
+  }
+
+  let totalGenSec = unindexedGenSec;
+  for (const sec of indexedGenSec.values()) {
+    totalGenSec += sec;
+  }
+  const generationMs = totalGenSec > 0 ? Math.round(totalGenSec * 1000) : 0;
+  if (usage && (usage.outputTokens ?? 0) > 0 && generationMs > 0) {
+    usage = { ...usage, generationMs };
   }
 
   return {

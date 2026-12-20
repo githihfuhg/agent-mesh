@@ -13,6 +13,8 @@
     "tui": "bun src/cli.ts tui",
     "build:ui": "cd web && ./node_modules/.bin/tsc --noEmit && ./node_modules/.bin/vite build",
     "build:mcp-app": "bun scripts/build-mcp-app.ts",
+    "build:opencode-monitor": "bun scripts/opencode-monitor.ts",
+    "install:opencode-monitor": "bun scripts/opencode-monitor.ts --install",
     "test": "bun test",
     "typecheck": "tsc --noEmit"
   },

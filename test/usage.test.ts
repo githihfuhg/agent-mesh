@@ -349,6 +349,49 @@ describe("harness quotas and per-task token telemetry", () => {
     });
   });
 
+  it("extracts Claude duration_api_ms into usage.generationMs when outputTokens > 0", () => {
+    const withApiMs = parseClaudeJson(
+      JSON.stringify({
+        result: "Done",
+        is_error: false,
+        duration_ms: 18_500,
+        duration_api_ms: 6_420.6,
+        total_cost_usd: 0.02,
+        usage: {
+          input_tokens: 1_000,
+          output_tokens: 320,
+        },
+      }),
+    );
+    expect(withApiMs.usage).toEqual({
+      inputTokens: 1_000,
+      outputTokens: 320,
+      totalTokens: 1_320,
+      costUsd: 0.02,
+      generationMs: 6_421,
+    });
+
+    const zeroOutput = parseClaudeJson(
+      JSON.stringify({
+        result: "",
+        is_error: false,
+        duration_api_ms: 2_000,
+        usage: { input_tokens: 500, output_tokens: 0 },
+      }),
+    );
+    expect(zeroOutput.usage?.generationMs).toBeUndefined();
+
+    const nonPositiveApiMs = parseClaudeJson(
+      JSON.stringify({
+        result: "Ok",
+        is_error: false,
+        duration_api_ms: 0,
+        usage: { input_tokens: 500, output_tokens: 40 },
+      }),
+    );
+    expect(nonPositiveApiMs.usage?.generationMs).toBeUndefined();
+  });
+
   it("does not double-count Antigravity thinking/cache tokens when total_tokens is absent and parses nested NDJSON usage", () => {
     const noTotal = JSON.stringify({
       result: "OK",

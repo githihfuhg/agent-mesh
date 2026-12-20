@@ -1,6 +1,6 @@
 import { appendAttachmentsToPrompt } from "../attachments.ts";
 import { resolveBinary, resolveOpenCodeGoogleModel } from "../providers.ts";
-import { resetLiveRunStdoutBuffer } from "../runs.ts";
+import { clearLiveRunAttemptMetrics } from "../runs.ts";
 import type { RunRequest, RunResult, RunUsage } from "../types.ts";
 import { classifyRunResult, detectCliEarlyAbort, runSubprocess } from "./shared.ts";
 
@@ -55,6 +55,50 @@ function createTokenAccumulator(): OpenCodeTokenAccumulator {
 
 function finiteNonNeg(value: unknown): number | undefined {
   return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined;
+}
+
+function finitePos(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : undefined;
+}
+
+function normalizeTimestampMs(ts: number): number {
+  return ts >= 1e9 && ts < 1e11 ? ts * 1000 : ts;
+}
+
+function mergeIntervalsDurationMs(intervals: Array<[number, number]>): number {
+  if (intervals.length === 0) return 0;
+  const sorted = [...intervals].sort((a, b) => a[0] - b[0]);
+  let total = 0;
+  let [curStart, curEnd] = sorted[0]!;
+  for (let i = 1; i < sorted.length; i++) {
+    const [start, end] = sorted[i]!;
+    if (start <= curEnd) {
+      if (end > curEnd) curEnd = end;
+    } else {
+      total += curEnd - curStart;
+      curStart = start;
+      curEnd = end;
+    }
+  }
+  total += curEnd - curStart;
+  return total;
+}
+
+function clipIntervalsToRange(
+  intervals: Array<[number, number]>,
+  rangeStart: number,
+  rangeEnd: number,
+): Array<[number, number]> {
+  const clipped: Array<[number, number]> = [];
+  for (const [start, end] of intervals) {
+    if (!Number.isFinite(start) || !Number.isFinite(end)) continue;
+    const clampedStart = Math.max(rangeStart, start);
+    const clampedEnd = Math.min(rangeEnd, end);
+    if (clampedEnd > clampedStart) {
+      clipped.push([clampedStart, clampedEnd]);
+    }
+  }
+  return clipped;
 }
 
 function accumulateOpenCodeTokens(
@@ -167,6 +211,10 @@ export function parseOpenCodeJsonEvents(stdout: string): ParsedOpenCodeEvents {
   let fallbackCostUsd = 0;
   let sawStepCost = false;
   let sawFallbackCost = false;
+  let currentStepStartMs: number | undefined;
+  let currentStepToolIntervals: Array<[number, number]> = [];
+  let totalGenerationMs = 0;
+  let allOutputStepsTimed = true;
 
   const lines = stdout.split(/\r?\n/);
   for (const rawLine of lines) {
@@ -213,10 +261,55 @@ export function parseOpenCodeJsonEvents(stdout: string): ParsedOpenCodeEvents {
       if (extracted) textChunks.push(extracted);
     }
 
+    if (ev.type === "step_start") {
+      const ts = finitePos(ev.timestamp);
+      currentStepStartMs = ts !== undefined ? normalizeTimestampMs(ts) : undefined;
+      currentStepToolIntervals = [];
+    } else if (ev.type === "tool_use") {
+      const state = asRecord(part?.state);
+      const time = asRecord(state?.time);
+      const rawStart = finitePos(time?.start);
+      const rawEnd = finitePos(time?.end);
+      if (rawStart !== undefined && rawEnd !== undefined && rawEnd > rawStart) {
+        currentStepToolIntervals.push([
+          normalizeTimestampMs(rawStart),
+          normalizeTimestampMs(rawEnd),
+        ]);
+      }
+    }
+
     if (ev.type === "step_finish") {
+      const rawFinishTs = finitePos(ev.timestamp);
+      let stepTimed = false;
+      if (currentStepStartMs !== undefined && rawFinishTs !== undefined) {
+        const stepFinishMs = normalizeTimestampMs(rawFinishTs);
+        if (
+          stepFinishMs > currentStepStartMs &&
+          (rawFinishTs >= 1e9 || stepFinishMs - currentStepStartMs >= 1)
+        ) {
+          stepTimed = true;
+          const stepDurationMs = stepFinishMs - currentStepStartMs;
+          const clippedToolIntervals = clipIntervalsToRange(
+            currentStepToolIntervals,
+            currentStepStartMs,
+            stepFinishMs,
+          );
+          const toolDurationMs = mergeIntervalsDurationMs(clippedToolIntervals);
+          totalGenerationMs += Math.max(0, stepDurationMs - toolDurationMs);
+        }
+      }
+      currentStepStartMs = undefined;
+      currentStepToolIntervals = [];
+
       const stepTokens = asRecord(part?.tokens) ?? asRecord(ev.tokens) ?? asRecord(ev.usage);
+      let stepOutputTokensAdded = 0;
       if (stepTokens) {
+        const outputTokensBefore = stepAcc.outputTokens;
         accumulateOpenCodeTokens(stepAcc, stepTokens);
+        stepOutputTokensAdded = stepAcc.outputTokens - outputTokensBefore;
+      }
+      if (stepOutputTokensAdded > 0 && !stepTimed) {
+        allOutputStepsTimed = false;
       }
       const rawStepCost = finiteNonNeg(part?.cost) ?? finiteNonNeg(ev.cost);
       if (rawStepCost !== undefined) {
@@ -251,6 +344,10 @@ export function parseOpenCodeJsonEvents(stdout: string): ParsedOpenCodeEvents {
     sawStepCost && (stepCostUsd > 0 || !sawFallbackCost) ? stepCostUsd : fallbackCostUsd;
   const totalTokens = active.inputTokens + active.outputTokens + active.reportedTotalOnly;
   const hasInOut = active.inputTokens > 0 || active.outputTokens > 0 || active.reportedTotalOnly === 0;
+  const generationMs =
+    active.sawUsage && active.outputTokens > 0 && totalGenerationMs > 0 && allOutputStepsTimed
+      ? Math.round(totalGenerationMs)
+      : undefined;
 
   const usage: RunUsage | undefined =
     active.sawUsage || sawCost
@@ -264,6 +361,7 @@ export function parseOpenCodeJsonEvents(stdout: string): ParsedOpenCodeEvents {
                   ? { cacheWriteTokens: active.cacheWriteTokens }
                   : {}),
                 ...(totalTokens > 0 ? { totalTokens } : {}),
+                ...(generationMs !== undefined && generationMs > 0 ? { generationMs } : {}),
               }
             : {}),
           ...(sawCost ? { costUsd } : {}),
@@ -355,8 +453,10 @@ export async function runOpenCode(req: RunRequest): Promise<RunResult> {
   const timeoutMs = req.timeoutMs ?? req.target.timeoutMs ?? 900_000;
   const args = buildOpenCodeRunArgs(binary, req, true);
   const resetAttemptOutputBuffer = () => {
-    if (req.onOutputChunk && req.runId) {
-      resetLiveRunStdoutBuffer(req.runId);
+    if (req.onAttemptReset) {
+      req.onAttemptReset();
+    } else if (req.runId) {
+      clearLiveRunAttemptMetrics(req.runId);
     }
   };
 

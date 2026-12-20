@@ -97,7 +97,10 @@ async function fetchUnboundChats() {
     if (Array.isArray(data?.chats)) {
       const chats = data.chats as ChatSummary[];
       state.chats = chats;
-      const autoChatId = normalizeChatId(data.currentChatId) ?? detectAutoBindChatId(unboundBaseline, chats);
+      // Other Codex threads can be active while this tab is waiting for its own ID.
+      const legacyPane = /antigravity/i.test(app.getHostVersion()?.name ?? "");
+      const autoChatId = normalizeChatId(data.currentChatId)
+        ?? (legacyPane ? detectAutoBindChatId(unboundBaseline, chats) : null);
       if (autoChatId && bindChatManually(state, autoChatId)) {
         unboundBaseline = null;
         clearUnboundPollTimer();
@@ -576,7 +579,10 @@ async function init() {
   state.canUpdateContext = Boolean(caps?.updateModelContext);
   state.canSendMessage = Boolean(caps?.message);
   if (!state.scopeLocked) {
-    const nextScope = detectInitialScope(caps);
+    // Thread and global entrypoints can advertise identical capabilities.
+    const declaredScope = document.body.dataset.monitorScope;
+    const nextScope = declaredScope === "global" || declaredScope === "chat"
+      ? declaredScope : detectInitialScope(caps);
     if (nextScope !== state.scope) {
       state.scope = nextScope;
       state.scopeGeneration += 1;

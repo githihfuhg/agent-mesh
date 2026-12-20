@@ -258,6 +258,12 @@ html, body {
   font-size: 11px;
   color: var(--color-text-tertiary, #7f8694);
 }
+.run-speed, .detail-speed {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-variant-numeric: tabular-nums;
+  color: var(--color-text-secondary, #9ea4b0);
+  white-space: nowrap;
+}
 .chat-badge {
   display: inline-flex;
   align-items: center;

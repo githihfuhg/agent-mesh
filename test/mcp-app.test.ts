@@ -8,8 +8,10 @@ import {
   loadSubagentsAppHtml,
   MCP_APP_MIME_TYPE,
   SUBAGENTS_APP_URI,
+  GLOBAL_APP_URI,
 } from "../src/mcp/server.ts";
 import { appendLiveRunChunk, createLiveRun, type LiveRunsStoreOptions } from "../src/runs.ts";
+import { exampleProfilesPath } from "../src/paths.ts";
 import type { ChatSummary, LiveRunRecord } from "../src/types.ts";
 import {
   applySnapshotIfCurrent,
@@ -89,6 +91,8 @@ describe("MCP App native harness integration", () => {
     expect(html).toContain("data-elapsed-start");
     expect(html).toContain("[hidden] { display: none !important; }");
     expect(html).toContain(".workspace.detail-hidden");
+    expect(html).toContain(".run-speed");
+    expect(html).toContain(".detail-speed");
     expect(html).toContain("clamp(260px, 28vw, 420px)");
     expect(html).toContain('html[data-surface="inline"]');
     expect(html).toContain("repeat(auto-fill, minmax(300px, 1fr))");
@@ -125,7 +129,11 @@ describe("MCP App native harness integration", () => {
       ui?: { resourceUri?: string; visibility?: string[] };
       "com.google.antigravity/ui"?: { entrypoints?: Array<{ type: string; title?: string }> };
     };
-    expect(globalMonitorMeta?.ui?.resourceUri).toBe(SUBAGENTS_APP_URI);
+    expect(globalMonitorMeta?.ui?.resourceUri).toBe(GLOBAL_APP_URI);
+    expect(server._registeredResources[GLOBAL_APP_URI]?.metadata?.mimeType).toBe(MCP_APP_MIME_TYPE);
+    expect(monitorMeta).toMatchObject({ "openai/ui": { entrypoints: [{ type: "thread" }] } });
+    expect(globalMonitorMeta).toMatchObject({ "openai/ui": { entrypoints: [{ type: "global" }] } });
+    expect(extractChatIdFromExtra({ _meta: { "openai/threadId": "thread-1" } })).toBe("thread-1");
     expect(globalMonitorMeta?.ui?.visibility).toEqual(["app"]);
     expect(globalMonitorMeta?.["com.google.antigravity/ui"]?.entrypoints).toEqual([
       { type: "global", title: "Agent Mesh" },
@@ -426,6 +434,53 @@ describe("MCP server per-chat isolation and global dashboard", () => {
       }),
     ).toBe("ag-2");
     expect(extractChatIdFromExtra({ _meta: { sessionId: "sess-3" } })).toBe("sess-3");
+  });
+
+  it("includes outputTokPerSec in finished structuredContent for research, delegate, and wait", async () => {
+    const srv = createAgentMeshServer({
+      runsStore,
+      profilesPath: exampleProfilesPath(),
+      quotaPath: join(tempDir, "quota.json"),
+      ledgerFilePath: join(tempDir, "ledger.jsonl"),
+      waitWindowMs: 5000,
+      runTargetFn: async (req) => ({
+        ok: true,
+        runner: req.target.runner,
+        ...(req.target.model ? { model: req.target.model } : {}),
+        output: "Done",
+        durationMs: 10_000,
+        exitCode: 0,
+        rateLimited: false,
+        errorKind: "none",
+        usage: { outputTokens: 100, generationMs: 5000, totalTokens: 100 },
+      }),
+    }) as unknown as InspectableMcpServer;
+
+    const research = await callTool(srv, "mesh_research", {
+      query: "Measure speed",
+      cwd: tempDir,
+      runner: "codex",
+      model: "gpt-5.4",
+      inheritContext: false,
+    });
+    expect(research.isError).toBeFalsy();
+    expect(research.structuredContent?.outputTokPerSec).toBe(20);
+
+    const delegate = await callTool(srv, "mesh_delegate", {
+      task: "Measure speed",
+      cwd: tempDir,
+      role: "coder_routine",
+      runner: "codex",
+      model: "gpt-5.4",
+      inheritContext: false,
+    });
+    expect(delegate.isError).toBeFalsy();
+    expect(delegate.structuredContent?.outputTokPerSec).toBe(20);
+
+    const waited = await callTool(srv, "mesh_wait", {
+      runId: research.structuredContent?.runId as string,
+    });
+    expect(waited.structuredContent?.outputTokPerSec).toBe(20);
   });
 
   it("exposes optional chatId on mesh_research and mesh_delegate input schemas", () => {

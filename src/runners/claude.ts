@@ -95,6 +95,19 @@ export function parseClaudeJson(stdout: string): {
       inputTokens !== undefined || outputTokens !== undefined
         ? (inputTokens ?? 0) + (outputTokens ?? 0)
         : undefined;
+    const rawDurationApiMs =
+      typeof parsed.duration_api_ms === "number" &&
+      Number.isFinite(parsed.duration_api_ms) &&
+      parsed.duration_api_ms > 0
+        ? Math.round(parsed.duration_api_ms)
+        : undefined;
+    const generationMs =
+      outputTokens !== undefined &&
+      outputTokens > 0 &&
+      rawDurationApiMs !== undefined &&
+      rawDurationApiMs > 0
+        ? rawDurationApiMs
+        : undefined;
 
     const usage: RunUsage | undefined =
       inputTokens !== undefined || outputTokens !== undefined || costUsd !== undefined
@@ -105,6 +118,7 @@ export function parseClaudeJson(stdout: string): {
             ...(cacheWriteTokens !== undefined && cacheWriteTokens > 0 ? { cacheWriteTokens } : {}),
             ...(totalTokens !== undefined && totalTokens > 0 ? { totalTokens } : {}),
             ...(costUsd !== undefined ? { costUsd } : {}),
+            ...(generationMs !== undefined ? { generationMs } : {}),
           }
         : undefined;
 

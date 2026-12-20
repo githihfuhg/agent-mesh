@@ -1,5 +1,6 @@
 import { Box, Text } from "ink";
-import type { LedgerSummary } from "../ledger.ts";
+import { normalizeRunUsage, type LedgerSummary } from "../ledger.ts";
+import { computeOutputSpeed, formatOutputSpeed } from "../speed.ts";
 
 interface LedgerTabProps {
   summary: LedgerSummary;
@@ -70,23 +71,33 @@ export function LedgerTab({ summary, ledgerFile }: LedgerTabProps) {
         {summary.recent.length === 0 ? (
           <Text dimColor>No ledger entries yet. Run `mesh_research` or `mesh_delegate` to record runs.</Text>
         ) : (
-          summary.recent.slice(0, 12).map((row, idx) => (
-            <Box key={`${row.ts}-${idx}`} flexDirection="row" gap={1}>
-              <Text dimColor>{formatTime(row.ts)}</Text>
-              <Text color={row.ok ? "green" : row.rateLimited ? "yellow" : "red"}>
-                {row.ok ? "OK  " : row.rateLimited ? "429 " : "FAIL"}
-              </Text>
-              <Text>
-                {row.op}:{row.role}
-              </Text>
-              <Text color="cyan">
-                {row.runner}:{row.model ?? "default"}
-                {row.variant ? `#${row.variant}` : ""}
-              </Text>
-              <Text dimColor>{row.durationMs}ms</Text>
-              {row.fallbackUsed ? <Text color="yellow">[FB]</Text> : null}
-            </Box>
-          ))
+          summary.recent.slice(0, 12).map((row, idx) => {
+            const norm = normalizeRunUsage(row.usage, row.runner);
+            const speed = computeOutputSpeed(
+              { outputTokens: norm.outputTokens, generationMs: row.usage?.generationMs },
+              row.durationMs,
+            );
+            return (
+              <Box key={`${row.ts}-${idx}`} flexDirection="row" gap={1}>
+                <Text dimColor>{formatTime(row.ts)}</Text>
+                <Text color={row.ok ? "green" : row.rateLimited ? "yellow" : "red"}>
+                  {row.ok ? "OK  " : row.rateLimited ? "429 " : "FAIL"}
+                </Text>
+                <Text>
+                  {row.op}:{row.role}
+                </Text>
+                <Text color="cyan">
+                  {row.runner}:{row.model ?? "default"}
+                  {row.variant ? `#${row.variant}` : ""}
+                </Text>
+                <Text dimColor>
+                  {row.durationMs}ms
+                  {speed ? ` ${formatOutputSpeed(speed)}` : ""}
+                </Text>
+                {row.fallbackUsed ? <Text color="yellow">[FB]</Text> : null}
+              </Box>
+            );
+          })
         )}
       </Box>
     </Box>

@@ -1,4 +1,11 @@
+import { quotaPanel } from "./quota-panel.ts";
 import { formatPoolShortLabel, poolIdForTarget } from "../../quota-pools.ts";
+import { quotaRows } from "../../quota-display.ts";
+import {
+  computeOutputSpeed,
+  formatOutputSpeed,
+  formatOutputSpeedTooltip,
+} from "../../speed.ts";
 import type { QuotaPoolId, RunnerKind } from "../../types.ts";
 import {
   buildSnapshotArgs,
@@ -150,6 +157,17 @@ function normalizeUsageForDisplay(usage?: RunUsage, runner?: string) {
   };
 }
 
+function speedUsageForDisplay(
+  usage?: RunUsage,
+  runner?: string,
+): { outputTokens: number; generationMs?: number } {
+  const norm = normalizeUsageForDisplay(usage, runner);
+  return {
+    outputTokens: norm.outputTokens,
+    ...(usage?.generationMs !== undefined ? { generationMs: usage.generationMs } : {}),
+  };
+}
+
 export function formatTokens(usage?: RunUsage, runner?: string): string {
   const norm = normalizeUsageForDisplay(usage, runner);
   const total = norm.totalTokens;
@@ -274,6 +292,7 @@ export function formatFallbackBadge(run: LiveRunRecord): string {
 export function statusLabel(status: LiveRunRecord["status"]): string {
   if (status === "running") return "Running";
   if (status === "ok") return "Done";
+  if (status === "unknown") return "Unknown";
   return "Failed";
 }
 
@@ -300,6 +319,7 @@ interface RowRefs {
   metaDiv: HTMLDivElement;
   chatBadgeSpan: HTMLSpanElement;
   tokSpan: HTMLSpanElement;
+  speedSpan: HTMLSpanElement;
   branchSpan: HTMLSpanElement;
   fallbackSpan: HTMLSpanElement;
   lastStatus: string;
@@ -313,6 +333,8 @@ interface RowRefs {
   lastChatBadge: string;
   lastTok: string;
   lastTokTitle: string;
+  lastSpeed: string;
+  lastSpeedTitle: string;
   lastBranch: string;
   lastFallback: string;
 }
@@ -364,14 +386,7 @@ export function createSubagentsView(
   topbar.appendChild(topbarLeft);
   topbar.appendChild(topbarRight);
 
-  const quotaBar = el("div", "quota-strip");
-  quotaBar.hidden = true;
-  quotaBar.style.display = "flex";
-  quotaBar.style.flexWrap = "wrap";
-  quotaBar.style.gap = "6px";
-  quotaBar.style.padding = "4px 12px 6px";
-  quotaBar.style.fontSize = "11px";
-  quotaBar.style.borderBottom = "1px solid var(--border, rgba(255,255,255,0.08))";
+  const quotas = quotaPanel(doc);
 
   const noticeEl = el("div", "notice");
   noticeEl.hidden = true;
@@ -491,12 +506,15 @@ export function createSubagentsView(
   const detailRunnerModel = el("span");
   const detailElapsed = el("span", "detail-elapsed");
   const detailTokens = el("span");
+  const detailSpeed = el("span", "detail-speed");
+  detailSpeed.hidden = true;
   const detailBranch = el("span");
   detailSub.appendChild(detailStatus);
   detailSub.appendChild(detailChatBadge);
   detailSub.appendChild(detailRunnerModel);
   detailSub.appendChild(detailElapsed);
   detailSub.appendChild(detailTokens);
+  detailSub.appendChild(detailSpeed);
   detailSub.appendChild(detailBranch);
   detailTitleWrap.appendChild(detailTitle);
   detailTitleWrap.appendChild(detailSub);
@@ -562,7 +580,7 @@ export function createSubagentsView(
   workspace.appendChild(detailPane);
 
   shell.appendChild(topbar);
-  shell.appendChild(quotaBar);
+  shell.appendChild(quotas.root);
   shell.appendChild(noticeEl);
   shell.appendChild(pendingBanner);
   shell.appendChild(unboundCard);
@@ -579,7 +597,6 @@ export function createSubagentsView(
   let currentSelectedChatFilter: string | null = null;
   let editingChatId: string | null = null;
   let lastPresetsKey = "";
-  let lastQuotaBarKey = "";
   let lastChatFilterKey = "";
   let lastFilesKey = "";
   let lastOutputKey = "";
@@ -738,12 +755,15 @@ export function createSubagentsView(
     chatBadgeSpan.hidden = true;
     const tokSpan = el("span");
     tokSpan.hidden = true;
+    const speedSpan = el("span", "run-speed");
+    speedSpan.hidden = true;
     const branchSpan = el("span");
     branchSpan.hidden = true;
     const fallbackSpan = el("span");
     fallbackSpan.hidden = true;
     metaDiv.appendChild(chatBadgeSpan);
     metaDiv.appendChild(tokSpan);
+    metaDiv.appendChild(speedSpan);
     metaDiv.appendChild(branchSpan);
     metaDiv.appendChild(fallbackSpan);
 
@@ -764,6 +784,7 @@ export function createSubagentsView(
       metaDiv,
       chatBadgeSpan,
       tokSpan,
+      speedSpan,
       branchSpan,
       fallbackSpan,
       lastStatus: "",
@@ -777,6 +798,8 @@ export function createSubagentsView(
       lastChatBadge: "",
       lastTok: "",
       lastTokTitle: "",
+      lastSpeed: "",
+      lastSpeedTitle: "",
       lastBranch: "",
       lastFallback: "",
     };
@@ -796,18 +819,19 @@ export function createSubagentsView(
     }
 
     if (row.lastStatus !== run.status) {
-      row.statusSpan.className = `status status-${statusClass(run.status)}`;
+      row.statusSpan.className = run.status === "unknown" ? "status" : `status status-${statusClass(run.status)}`;
       row.spinnerSpan.hidden = run.status !== "running";
       setText(row.statusTextSpan, statusLabel(run.status));
       row.lastStatus = run.status;
     }
 
-    if (row.lastRole !== run.role) {
-      setText(row.roleSpan, run.role);
-      row.lastRole = run.role;
+    const role = "↳ ".repeat(Math.max(0, (run.nativeDepth ?? 1) - 1)) + run.role;
+    if (row.lastRole !== role) {
+      setText(row.roleSpan, role);
+      row.lastRole = role;
     }
 
-    const scoreText =
+    const scoreText = run.op === "native" ? "Native" :
       run.judge && run.judge.effectiveScore ? `S${run.judge.effectiveScore}` : "";
     if (row.lastScore !== scoreText) {
       row.scoreSpan.hidden = !scoreText;
@@ -848,6 +872,13 @@ export function createSubagentsView(
     const chatBadgeText = showChatBadge ? formatChatBadge(run.chatId, chats) : "";
     const tokText = formatTokens(run.usage, run.runner);
     const tokTitle = tokText ? formatTokensTooltip(run.usage, run.runner) : "";
+    // While streaming, only surface speed once a completed step/turn provides generationMs.
+    const speedDurationMs = run.status === "running" ? undefined : run.durationMs;
+    const speedUsage = speedUsageForDisplay(run.usage, run.runner);
+    const speedText = formatOutputSpeed(computeOutputSpeed(speedUsage, speedDurationMs));
+    const speedTitle = speedText
+      ? formatOutputSpeedTooltip(speedUsage, speedDurationMs)
+      : "";
     const branchText = run.worktreeBranch ? `branch ${run.worktreeBranch}` : "";
     const fallbackText = formatFallbackBadge(run);
 
@@ -855,10 +886,12 @@ export function createSubagentsView(
       row.lastChatBadge !== chatBadgeText ||
       row.lastTok !== tokText ||
       row.lastTokTitle !== tokTitle ||
+      row.lastSpeed !== speedText ||
+      row.lastSpeedTitle !== speedTitle ||
       row.lastBranch !== branchText ||
       row.lastFallback !== fallbackText
     ) {
-      const hasMeta = Boolean(chatBadgeText || tokText || branchText || fallbackText);
+      const hasMeta = Boolean(chatBadgeText || tokText || speedText || branchText || fallbackText);
       row.metaDiv.hidden = !hasMeta;
       row.chatBadgeSpan.hidden = !chatBadgeText;
       if (chatBadgeText) {
@@ -870,6 +903,14 @@ export function createSubagentsView(
         setText(row.tokSpan, tokText);
         row.tokSpan.title = tokTitle;
       }
+      row.speedSpan.hidden = !speedText;
+      if (speedText) {
+        setText(row.speedSpan, speedText);
+        row.speedSpan.title = speedTitle;
+      } else {
+        setText(row.speedSpan, "");
+        row.speedSpan.title = "";
+      }
       row.branchSpan.hidden = !branchText;
       if (branchText) setText(row.branchSpan, branchText);
       row.fallbackSpan.hidden = !fallbackText;
@@ -877,63 +918,11 @@ export function createSubagentsView(
       row.lastChatBadge = chatBadgeText;
       row.lastTok = tokText;
       row.lastTokTitle = tokTitle;
+      row.lastSpeed = speedText;
+      row.lastSpeedTitle = speedTitle;
       row.lastBranch = branchText;
       row.lastFallback = fallbackText;
     }
-  }
-
-  function syncQuotaBar(budgets: PoolBudgetView[] | undefined) {
-    const items = (budgets ?? []).filter(
-      (b) =>
-        b.remainingPct !== null ||
-        b.state === "cooldown" ||
-        b.state === "auth_error" ||
-        b.activeSlots > 0,
-    );
-    if (items.length === 0) {
-      quotaBar.hidden = true;
-      lastQuotaBarKey = "";
-      return;
-    }
-    const key = items
-      .map(
-        (b) =>
-          `${b.poolId}:${b.remainingPct}:${b.burnRatePctPerHour}:${b.activeSlots}/${b.allowedConcurrency}:${b.state}:${b.cooldownUntil ?? 0}`,
-      )
-      .join("|");
-    if (key === lastQuotaBarKey) return;
-    lastQuotaBarKey = key;
-    quotaBar.hidden = false;
-
-    const now = Date.now();
-    const frag = document.createDocumentFragment();
-    for (const b of items) {
-      const pill = el("span", "chip");
-      const label = formatFallbackPoolShort(b.poolId);
-      let detail: string;
-      if (b.state === "cooldown" && b.cooldownUntil && b.cooldownUntil > now) {
-        const mins = Math.max(1, Math.ceil((b.cooldownUntil - now) / 60_000));
-        const dur = mins >= 60 ? `${Math.floor(mins / 60)}h${mins % 60}m` : `${mins}m`;
-        detail = `CD ${dur}`;
-      } else if (b.state === "auth_error") {
-        detail = "AUTH";
-      } else if (b.remainingPct !== null) {
-        const burn = b.burnRatePctPerHour ? ` · ${b.burnRatePctPerHour}%/h` : "";
-        detail = `${Math.round(b.remainingPct)}% · ${b.activeSlots}/${b.allowedConcurrency}${burn}`;
-      } else {
-        detail = `${b.activeSlots}/${b.allowedConcurrency}`;
-      }
-      pill.textContent = `${label} ${detail}`;
-      pill.title = b.reason ? `${b.poolId}: ${b.reason}` : `${b.poolId} (${b.state})`;
-      if (b.state === "cooldown" || b.state === "exhausted" || b.state === "auth_error") {
-        pill.style.opacity = "0.75";
-        pill.style.borderColor = "var(--danger, #e5534b)";
-      } else if (b.state === "throttled") {
-        pill.style.borderColor = "var(--warn, #d29922)";
-      }
-      frag.appendChild(pill);
-    }
-    quotaBar.replaceChildren(frag);
   }
 
   function syncPresets(state: SubagentsViewState) {
@@ -1098,7 +1087,7 @@ export function createSubagentsView(
     setText(countPill, countText);
 
     syncPresets(state);
-    syncQuotaBar(state.quotaBudgets);
+    quotas.update(quotaRows(state.quotaBudgets ?? []));
 
     if (state.statusMessage) {
       noticeEl.hidden = false;
@@ -1274,13 +1263,14 @@ export function createSubagentsView(
 
     detailPane.hidden = false;
 
-    const activeTab: DetailTab =
+    tabLogBtn.hidden = selected.op === "native" && !selected.logTail;
+    const activeTab: DetailTab = tabLogBtn.hidden ? "result" :
       selected.status === "running" && state.detailTab === "result" && !selected.resultPreview
         ? "log"
         : state.detailTab;
 
     setText(detailTitle, selected.task);
-    detailStatus.className = `status status-${statusClass(selected.status)}`;
+    detailStatus.className = selected.status === "unknown" ? "status" : `status status-${statusClass(selected.status)}`;
     setText(detailStatus, statusLabel(selected.status));
 
     if (state.scope === "global") {
@@ -1291,7 +1281,7 @@ export function createSubagentsView(
       detailChatBadge.hidden = true;
     }
 
-    setText(detailRunnerModel, `${selected.runner} / ${shortModel(selected)}`);
+    setText(detailRunnerModel, `${selected.op === "native" ? "Native · " : ""}${selected.runner} / ${shortModel(selected)}`);
     if (selected.status === "running") {
       detailElapsed.setAttribute("data-elapsed-start", selected.startedAt);
     } else {
@@ -1311,6 +1301,24 @@ export function createSubagentsView(
       detailTokens.title = formatTokensTooltip(selected.usage, selected.runner);
     }
 
+    const detailSpeedDurationMs =
+      selected.status === "running" ? undefined : selected.durationMs;
+    const detailSpeedUsage = speedUsageForDisplay(selected.usage, selected.runner);
+    const detailSpeedText = formatOutputSpeed(
+      computeOutputSpeed(detailSpeedUsage, detailSpeedDurationMs),
+    );
+    detailSpeed.hidden = !detailSpeedText;
+    if (detailSpeedText) {
+      setText(detailSpeed, detailSpeedText);
+      detailSpeed.title = formatOutputSpeedTooltip(
+        detailSpeedUsage,
+        detailSpeedDurationMs,
+      );
+    } else {
+      setText(detailSpeed, "");
+      detailSpeed.title = "";
+    }
+
     const branchText = selected.worktreeBranch ?? "";
     detailBranch.hidden = !branchText;
     if (branchText) setText(detailBranch, branchText);
@@ -1320,13 +1328,13 @@ export function createSubagentsView(
         scope: state.scope ?? "chat",
         canUpdateContext: state.canUpdateContext,
         manualChatBinding: state.manualChatBinding,
-      }) && selected.status !== "running";
+      }) && selected.op !== "native" && selected.status !== "running";
     attachBtn.hidden = !showAttach;
     if (!attachBtn.hidden) {
       attachBtn.setAttribute("data-attach-run", selected.id);
     }
 
-    loadLogBtn.hidden = activeTab !== "log";
+    loadLogBtn.hidden = activeTab !== "log" || selected.op === "native";
     if (!loadLogBtn.hidden) {
       loadLogBtn.setAttribute("data-load-log", selected.id);
       loadLogBtn.disabled = state.loadingLog;
@@ -1353,7 +1361,7 @@ export function createSubagentsView(
     tabLogBtn.classList.toggle("active", activeTab === "log");
 
     const fullLog = state.fullLogs[selected.id];
-    const logContent = fullLog ?? (selected.logTail || "Waiting for output…");
+    const logContent = fullLog ?? (selected.logTail || (selected.op === "native" ? "No native log available." : "Waiting for output…"));
     const resultContent =
       selected.resultPreview ||
       selected.error ||
