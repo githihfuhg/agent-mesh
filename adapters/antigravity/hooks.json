@@ -9,7 +9,7 @@
     ],
     "PreToolUse": [
       {
-        "matcher": "call_mcp_tool|mcp_tool|.*mesh_(research|delegate|monitor|wait|global_monitor|app_.*)",
+        "matcher": "call_mcp_tool|mcp_tool|.*mesh_(research|delegate|monitor|wait|list_models|presets|global_monitor|app_.*)|edit_file|write_file|invoke_subagent",
         "hooks": [
           {
             "type": "command",

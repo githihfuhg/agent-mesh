@@ -22,7 +22,7 @@ import { listVendoredSuperpowers, superpowersDir } from "./superpowers.ts";
 
 const MANAGED_MARKER = ".agent-mesh-managed.json";
 const ANTIGRAVITY_PRE_TOOL_MATCHER =
-  "call_mcp_tool|mcp_tool|.*mesh_(research|delegate|monitor|wait|list_models|presets|global_monitor|app_.*)";
+  "call_mcp_tool|mcp_tool|.*mesh_(research|delegate|monitor|wait|list_models|presets|global_monitor|app_.*)|edit_file|write_file|invoke_subagent";
 const MCP_PRE_TOOL_MATCHER =
   "(?:mcp__.*agent[-_]mesh.*__|^)mesh_(research|delegate|monitor|wait|list_models|presets|global_monitor|app_.*)";
 

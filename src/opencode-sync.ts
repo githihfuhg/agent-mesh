@@ -161,6 +161,10 @@ function renderOpenCodeInstructions(
   agents: GeneratedOpenCodeAgent[],
 ): string {
   const presetLabel = config.activePreset ?? "custom";
+  const nativeSubagents =
+    config.roles.manual_tester?.chain?.length
+      ? "`mesh-research`, `mesh-coder-s2..s5`, `mesh-ui`, `mesh-checker`, `mesh-tester`"
+      : "`mesh-research`, `mesh-coder-s2..s5`, `mesh-ui`, `mesh-checker`";
   const rows = agents
     .map((a) => {
       const targetNote = a.model
@@ -183,18 +187,21 @@ function renderOpenCodeInstructions(
     rows,
     "",
     "## Routing Rules",
-    "- **Research & Exploration:** Use native `task` with `subagent_type: \"mesh-research\"` instead of loading large files into the primary context.",
+    "- **Thin Orchestrator Discipline:** Stay a thin orchestrator — clarify intent, plan, split work into focused subagents, and synthesize concise results. Never read dozens of source files or implement multi-file fixes/features/debugging/builds inline in the primary context; even after inspecting 1–2 files or writing a plan, delegate edits and test runs to subagents, keeping only trivial 1–2 line single-file tweaks or plan/report artifacts inline.",
+    "- **Research & Exploration:** Split broad exploration into narrow parallel `task` calls with `subagent_type: \"mesh-research\"` (one focused area/bug per worker, scaled to available provider slots) instead of sending one monolithic query or loading large files into the primary context.",
     "- **Scoped Coding (by complexity score 2..5):** Use native `task` with `subagent_type: \"mesh-coder-s2\"` (small edits/tests), `\"mesh-coder-s3\"` (routine features), `\"mesh-coder-s4\"` (multi-file logic), or `\"mesh-coder-s5\"` (architecture/security).",
     "- **UI / Visual Design:** Use native `task` with `subagent_type: \"mesh-ui\"`.",
     config.roles.checker?.chain[0]?.runner === "opencode"
       ? "- **Code Review & Audits:** Use native `task` with `subagent_type: \"mesh-checker\"`."
-      : "- **Code Review & Audits:** Call MCP `mesh_delegate` with `role: \"checker\"`. Omit runner, model and variant to use the current profile.",
+      : "- **Code Review & Audits:** The checker role's primary model is hosted on an external harness, so call MCP `mesh_delegate` with `role: \"checker\"`. Omit runner, model and variant to use the current profile.",
     ...(config.roles.manual_tester?.chain?.length
       ? [
-          "- **Manual QA & Test Environments (`mesh-tester`):** Use native `task` with `subagent_type: \"mesh-tester\"` for manual/interactive testing, Playwright or Chrome DevTools browser verification, spinning up local servers, and seeding fixtures; pass relevant screenshots/traces via `attachments` when delegating cross-harness with `role: \"manual_tester\"`.",
+          "- **Manual QA & Test Environments (`mesh-tester`):** Use native `task` with `subagent_type: \"mesh-tester\"` for manual/interactive testing, Playwright or Chrome DevTools browser verification, spinning up local servers, and seeding fixtures; pass relevant screenshots/traces via `attachments` when using MCP `mesh_delegate` (`role: \"manual_tester\"`) for an external harness or `worktree: true`.",
         ]
       : []),
-    "- **Cross-Harness Delegation & Worktrees:** Use MCP `mesh_delegate` only when delegating to an external CLI harness outside OpenCode (Codex, Antigravity, Claude Code) or when isolated `worktree: true` branch execution is needed.",
+    "- **Delegation Routing:** Stay a thin orchestrator: use OpenCode's native `task` subagents (" +
+      nativeSubagents +
+      ") for OpenCode-hosted models, and use MCP `mesh_delegate` when a role's primary model is hosted on an external harness (such as Codex/Antigravity) or when `worktree: true` is needed. Never abandon a detached `mesh_research` or `mesh_delegate` run as \"deadlocked\" — check `logTail` for active tool progress and keep calling `mesh_wait` until completion instead of falling back to inline reading/editing.",
     "- **Presets:** Call MCP `mesh_presets` (`apply` / `list` / `save`) to switch between `opencode-ultra`, `antigravity-20`, `antigravity-100`, or custom presets; switching automatically updates all `@mesh-*` subagents for both CLI and Desktop.",
     "",
   ].join("\n");

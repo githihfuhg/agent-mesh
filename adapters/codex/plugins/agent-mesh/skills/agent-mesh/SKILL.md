@@ -5,10 +5,11 @@ description: Use when the user requests Agent Mesh delegation, independent revie
 
 # Agent Mesh
 
-Use the configured agent-mesh MCP server and the current conversation ID from the routing hook. Pass that ID as `chatId` to scoped tools. Use `mesh_monitor` to open the current chat monitor.
+Act as a **thin orchestrator**: clarify intent, plan, split work into focused subagents, and synthesize concise results to keep the main context clean. Use the configured agent-mesh MCP server and the current conversation ID from the routing hook. Pass that ID as `chatId` to scoped tools. Use `mesh_monitor` to open the current chat monitor.
 
-- Use `mesh_research` for read-only exploration and `mesh_delegate` with `autoRoute: true` for implementation. Use isolated worktrees for parallel edits.
+- **Thin Orchestrator Discipline:** Never read dozens of source files or implement multi-file fixes/features/debugging/builds inline in the main context. Even after inspecting 1–2 files or writing a plan, delegate actual implementation (`edit_file`/`write_file`/test runs) to `mesh_delegate` (`autoRoute: true`, `role: "coder_routine"`, or `role: "ui_design"`) — reserve inline edits for trivial 1–2 line single-file tweaks or plan/report artifacts.
+- **Parallel narrow research & isolated edits:** Split broad exploration into narrow parallel `mesh_research` calls (one focused area/bug per worker, scaled to available provider slots) instead of one monolithic 5+ minute query. Use isolated `worktree: true` branches for parallel `mesh_delegate` edits.
 - For independent review pass only `role: "checker"` and the task, working directory and chat ID. Omit model, runner and variant so the live profile selects the chain. Set `overrideRole: true` only for an explicit user request to override it.
 - Use `role: "manual_tester"` for interactive QA. Pass relevant user-provided files in `attachments`.
-- Continue detached runs with `mesh_wait` using the returned run ID and the same chat ID.
+- Continue detached runs with `mesh_wait` using the returned run ID and the same `chatId`. Never abandon a running `mesh_research` or `mesh_delegate` as "deadlocked" — check `logTail` for active tool progress and keep calling `mesh_wait` until completion instead of falling back to inline reading/editing.
 - Use `mesh_list_models` to check the current profile and quota. Report unavailable targets and fallback reasons.

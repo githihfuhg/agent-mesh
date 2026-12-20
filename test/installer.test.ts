@@ -98,8 +98,21 @@ describe("installer & vendored superpowers", () => {
     };
     const agyPreTool = agyHooks["agent-mesh-router"].PreToolUse;
     expect(agyPreTool).toHaveLength(1);
-    expect(agyPreTool[0]?.matcher).toBe(
-      "call_mcp_tool|mcp_tool|.*mesh_(research|delegate|monitor|wait|list_models|presets|global_monitor|app_.*)",
+    const expectedAntigravityPreToolMatcher =
+      "call_mcp_tool|mcp_tool|.*mesh_(research|delegate|monitor|wait|list_models|presets|global_monitor|app_.*)|edit_file|write_file|invoke_subagent";
+    expect(agyPreTool[0]?.matcher).toBe(expectedAntigravityPreToolMatcher);
+    const repoAdapterHooks = JSON.parse(
+      readFileSync(
+        join(import.meta.dir, "..", "adapters", "antigravity", "hooks.json"),
+        "utf8",
+      ),
+    ) as {
+      "agent-mesh-router": {
+        PreToolUse: Array<{ matcher: string }>;
+      };
+    };
+    expect(repoAdapterHooks["agent-mesh-router"].PreToolUse[0]?.matcher).toBe(
+      expectedAntigravityPreToolMatcher,
     );
     expect(agyPreTool[0]?.hooks).toEqual([
       {
@@ -115,8 +128,13 @@ describe("installer & vendored superpowers", () => {
       "mesh_delegate",
       "mesh_monitor",
       "mesh_wait",
+      "mesh_list_models",
+      "mesh_presets",
       "mesh_global_monitor",
       "mesh_app_snapshot",
+      "edit_file",
+      "write_file",
+      "invoke_subagent",
     ]) {
       expect(agyMatcherRe.test(sample)).toBe(true);
     }

@@ -7,6 +7,7 @@ import {
   readSync,
   renameSync,
   statSync,
+  unlinkSync,
   writeFileSync,
 } from "node:fs";
 import { dirname, join } from "node:path";
@@ -72,7 +73,27 @@ interface HookTurnStateEntry {
   lastUserStepIndex: number;
   lastPromptKey: string;
   updatedAt: number;
+  optedOut?: boolean;
+  explorationNudged?: boolean;
+  editNudged?: boolean;
+  editGateTriggered?: boolean;
+  inlineReads?: number;
+  inlineEdits?: number;
+  delegations?: number;
 }
+
+const TURN_GUARDRAIL_DEFAULTS = {
+  optedOut: false,
+  explorationNudged: false,
+  editNudged: false,
+  editGateTriggered: false,
+  inlineReads: 0,
+  inlineEdits: 0,
+  delegations: 0,
+} satisfies Omit<
+  HookTurnStateEntry,
+  "lastUserStepIndex" | "lastPromptKey" | "updatedAt"
+>;
 
 export function readLastUserInputStepIndex(transcriptPath: string): number | null {
   try {
@@ -131,40 +152,683 @@ export function readLastUserInputStepIndex(transcriptPath: string): number | nul
   return null;
 }
 
+const HOOK_TURN_STATE_LOCK_TIMEOUT_MS = 300;
+const HOOK_TURN_STATE_LOCK_STALE_MS = 2_000;
+const HOOK_TURN_STATE_LOCK_BACKOFF_MS = 8;
+
+function normalizeNonNegativeCount(value: unknown): number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0
+    ? Math.floor(value)
+    : 0;
+}
+
+function normalizeHookTurnStateEntry(raw: unknown): HookTurnStateEntry | null {
+  if (!isPlainObject(raw)) return null;
+  const rawStep = raw.lastUserStepIndex;
+  if (typeof rawStep !== "number" || !Number.isFinite(rawStep) || rawStep < 0) {
+    return null;
+  }
+  return {
+    lastUserStepIndex: Math.floor(rawStep),
+    lastPromptKey: typeof raw.lastPromptKey === "string" ? raw.lastPromptKey : "",
+    updatedAt:
+      typeof raw.updatedAt === "number" && Number.isFinite(raw.updatedAt) && raw.updatedAt >= 0
+        ? raw.updatedAt
+        : 0,
+    optedOut: raw.optedOut === true,
+    explorationNudged: raw.explorationNudged === true,
+    editNudged: raw.editNudged === true,
+    editGateTriggered: raw.editGateTriggered === true,
+    inlineReads: normalizeNonNegativeCount(raw.inlineReads),
+    inlineEdits: normalizeNonNegativeCount(raw.inlineEdits),
+    delegations: normalizeNonNegativeCount(raw.delegations),
+  };
+}
+
 function loadHookTurnState(filePath: string): Record<string, HookTurnStateEntry> {
   if (!existsSync(filePath)) return {};
   try {
     const raw = JSON.parse(readFileSync(filePath, "utf8")) as unknown;
-    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
-    return raw as Record<string, HookTurnStateEntry>;
+    if (!isPlainObject(raw)) return {};
+    const normalized: Record<string, HookTurnStateEntry> = {};
+    for (const [chatId, value] of Object.entries(raw)) {
+      if (!chatId) continue;
+      const entry = normalizeHookTurnStateEntry(value);
+      if (entry) normalized[chatId] = entry;
+    }
+    return normalized;
   } catch {
     return {};
   }
+}
+
+function sleepSyncMs(ms: number): void {
+  if (ms <= 0) return;
+  try {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+  } catch {
+    const end = Date.now() + ms;
+    while (Date.now() < end) {
+      // Busy-wait fallback when Atomics.wait is unavailable.
+    }
+  }
+}
+
+// Cross-process lockfile protecting read-modify-write cycles on hook-turn-state.json.
+// Returns undefined when the lock cannot be acquired in time so callers fail open.
+export function withHookTurnStateLock<T>(filePath: string, fn: () => T): T | undefined {
+  const lockPath = `${filePath}.lock`;
+  const ownerToken = `${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+  let acquired = false;
+  let lockFd: number | null = null;
+  let backoffMs = HOOK_TURN_STATE_LOCK_BACKOFF_MS;
+  try {
+    mkdirSync(dirname(filePath), { recursive: true });
+  } catch {
+    // Best effort; openSync below will fail open if the directory is unavailable.
+  }
+  const deadline = Date.now() + HOOK_TURN_STATE_LOCK_TIMEOUT_MS;
+  for (;;) {
+    try {
+      lockFd = openSync(lockPath, "wx");
+      try {
+        writeFileSync(lockFd, `${ownerToken}\n`, "utf8");
+      } catch {
+        // Lock ownership is encoded by existence; metadata is best-effort.
+      }
+      acquired = true;
+      break;
+    } catch (error) {
+      if (lockFd !== null) {
+        try {
+          closeSync(lockFd);
+        } catch {
+          // Ignore close failure while retrying.
+        }
+        lockFd = null;
+      }
+      const code = (error as NodeJS.ErrnoException | undefined)?.code;
+      if (code !== "EEXIST") break;
+      let evictedStaleLock = false;
+      try {
+        const stats = statSync(lockPath);
+        if (Date.now() - stats.mtimeMs > HOOK_TURN_STATE_LOCK_STALE_MS) {
+          try {
+            unlinkSync(lockPath);
+            evictedStaleLock = true;
+          } catch {
+            // Lock could not be evicted (e.g. permissions); retry until deadline.
+          }
+        }
+      } catch {
+        // Lock disappeared between openSync and statSync; retry shortly.
+      }
+      if (evictedStaleLock) continue;
+      const remainingMs = deadline - Date.now();
+      if (remainingMs <= 0) break;
+      sleepSyncMs(Math.min(backoffMs, remainingMs));
+      backoffMs = Math.min(40, Math.max(HOOK_TURN_STATE_LOCK_BACKOFF_MS, backoffMs * 2));
+    }
+  }
+  if (!acquired) return undefined;
+  try {
+    return fn();
+  } finally {
+    if (lockFd !== null) {
+      try {
+        closeSync(lockFd);
+      } catch {
+        // Ignore close failure while cleaning up the lock.
+      }
+    }
+    try {
+      // Only remove the lockfile if it still holds our owner token: a slow process whose lock
+      // was evicted as stale must never unlink another process's newly acquired lock.
+      if (readFileSync(lockPath, "utf8").trim() === ownerToken) {
+        unlinkSync(lockPath);
+      }
+    } catch {
+      // Lock was already removed or replaced by another process.
+    }
+  }
+}
+
+function mergeHookTurnStateEntry(
+  prev: HookTurnStateEntry | undefined,
+  next: HookTurnStateEntry,
+): HookTurnStateEntry {
+  const normalized = normalizeHookTurnStateEntry(next);
+  if (!normalized) {
+    return (
+      prev ?? {
+        lastUserStepIndex: 0,
+        lastPromptKey: "",
+        updatedAt: 0,
+        ...TURN_GUARDRAIL_DEFAULTS,
+      }
+    );
+  }
+  if (!prev || normalized.lastUserStepIndex > prev.lastUserStepIndex) {
+    return normalized;
+  }
+  if (normalized.lastUserStepIndex < prev.lastUserStepIndex) {
+    return prev;
+  }
+  // Same user turn: never let a stale/same-step writer regress counters or clear flags.
+  // Booleans only transition false -> true; counters are monotonic within the turn.
+  return {
+    lastUserStepIndex: prev.lastUserStepIndex,
+    lastPromptKey:
+      normalized.lastPromptKey.length > 0 ? normalized.lastPromptKey : prev.lastPromptKey,
+    updatedAt: Math.max(prev.updatedAt, normalized.updatedAt),
+    optedOut: prev.optedOut === true || normalized.optedOut === true,
+    explorationNudged: prev.explorationNudged === true || normalized.explorationNudged === true,
+    editNudged: prev.editNudged === true || normalized.editNudged === true,
+    editGateTriggered: prev.editGateTriggered === true || normalized.editGateTriggered === true,
+    inlineReads: Math.max(prev.inlineReads ?? 0, normalized.inlineReads ?? 0),
+    inlineEdits: Math.max(prev.inlineEdits ?? 0, normalized.inlineEdits ?? 0),
+    delegations: Math.max(prev.delegations ?? 0, normalized.delegations ?? 0),
+  };
+}
+
+function persistHookTurnStateMap(
+  filePath: string,
+  current: Record<string, HookTurnStateEntry>,
+): boolean {
+  try {
+    const entries = Object.entries(current)
+      .sort((a, b) => (b[1]?.updatedAt ?? 0) - (a[1]?.updatedAt ?? 0))
+      .slice(0, MAX_TURN_STATE_ENTRIES);
+    const trimmed = Object.fromEntries(entries);
+    mkdirSync(dirname(filePath), { recursive: true });
+    const tmpPath = `${filePath}.${process.pid}.${Date.now().toString(36)}.${Math.random()
+      .toString(36)
+      .slice(2, 10)}.tmp`;
+    writeFileSync(tmpPath, `${JSON.stringify(trimmed, null, 2)}\n`, "utf8");
+    renameSync(tmpPath, filePath);
+    return true;
+  } catch {
+    // Non-fatal state write failure.
+    return false;
+  }
+}
+
+interface HookTurnStateMutationResult<T> {
+  entry: HookTurnStateEntry | null;
+  result?: T;
+}
+
+// Atomic load -> mutate -> save under the cross-process lock. Returns applied: false when the
+// lock could not be acquired, the mutator declined, a stale step tried to regress, or saving
+// failed, so callers can fail open.
+function mutateHookTurnState<T = undefined>(
+  filePath: string,
+  chatId: string,
+  mutator: (prev: HookTurnStateEntry | undefined) => HookTurnStateMutationResult<T>,
+): { applied: boolean; entry?: HookTurnStateEntry; result?: T } {
+  const outcome = withHookTurnStateLock(filePath, () => {
+    try {
+      const current = loadHookTurnState(filePath);
+      const prev = current[chatId];
+      const mutation = mutator(prev);
+      if (!mutation.entry) {
+        return {
+          applied: false,
+          ...(prev ? { entry: prev } : {}),
+          ...(mutation.result !== undefined ? { result: mutation.result } : {}),
+        };
+      }
+      if (prev && prev.lastUserStepIndex > mutation.entry.lastUserStepIndex) {
+        return {
+          applied: false,
+          ...(prev ? { entry: prev } : {}),
+          ...(mutation.result !== undefined ? { result: mutation.result } : {}),
+        };
+      }
+      const merged = mergeHookTurnStateEntry(prev, mutation.entry);
+      current[chatId] = merged;
+      if (!persistHookTurnStateMap(filePath, current)) {
+        return {
+          applied: false,
+          ...(prev ? { entry: prev } : {}),
+          ...(mutation.result !== undefined ? { result: mutation.result } : {}),
+        };
+      }
+      return {
+        applied: true,
+        entry: merged,
+        ...(mutation.result !== undefined ? { result: mutation.result } : {}),
+      };
+    } catch {
+      return { applied: false };
+    }
+  });
+  return outcome ?? { applied: false };
 }
 
 function upsertHookTurnState(
   chatId: string,
   entry: HookTurnStateEntry,
   filePath: string,
+): boolean {
+  const result = mutateHookTurnState(filePath, chatId, () => ({ entry }));
+  return result.applied;
+}
+
+const ANTIGRAVITY_INTERNAL_PATH_RE =
+  /(?:^|\/)\.gemini\/(?:antigravity|config\/plugins)(?:\/|$)/i;
+const SKILLS_INTERNAL_PATH_RE = /(?:^|\/)\.agents\/skills(?:\/|$)/i;
+const ANTIGRAVITY_BRAIN_ARTIFACT_PATH_RE =
+  /(?:^|\/)\.gemini\/antigravity\/brain(?:\/|$)/i;
+const INLINE_EDIT_GATE_REASON =
+  '[agent-mesh guardrail] You have attempted 4+ direct inline code edits in this turn without delegating to an executor subagent. Keep the main orchestrator context clean: delegate the remaining implementation via `mesh_delegate` (`autoRoute: true` / `role: "coder_routine"` / `role: "ui_design"`) or `invoke_subagent`. (If this single edit genuinely must be done inline, retrying once is permitted.)';
+
+function normalizeHookPath(value: string | undefined): string {
+  return value ? value.replace(/\\/g, "/") : "";
+}
+
+function isAntigravityInternalReadPath(value: string | undefined): boolean {
+  const normalized = normalizeHookPath(value);
+  if (!normalized) return false;
+  return (
+    ANTIGRAVITY_INTERNAL_PATH_RE.test(normalized) ||
+    SKILLS_INTERNAL_PATH_RE.test(normalized)
+  );
+}
+
+function isAntigravityBrainArtifactPath(value: string | undefined): boolean {
+  const normalized = normalizeHookPath(value);
+  return Boolean(normalized) && ANTIGRAVITY_BRAIN_ARTIFACT_PATH_RE.test(normalized);
+}
+
+// Real Antigravity transcript JSONL stores tool-call args as JSON-encoded strings
+// (e.g. "\"/repo/file.ts\"" or "\"mesh_delegate\""), while unit fixtures often use plain values.
+function unwrapTranscriptArgString(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  let current = value;
+  for (let i = 0; i < 3; i += 1) {
+    const trimmed = current.trim();
+    if (trimmed.length < 2 || !trimmed.startsWith('"') || !trimmed.endsWith('"')) break;
+    try {
+      const parsed: unknown = JSON.parse(trimmed);
+      if (typeof parsed !== "string") break;
+      current = parsed;
+    } catch {
+      break;
+    }
+  }
+  return current;
+}
+
+function isTruthyArtifactMetadataValue(value: unknown, depth = 0): boolean {
+  if (depth > 4) {
+    if (typeof value === "string") {
+      const trimmed = value.trim();
+      return trimmed.length > 0 && trimmed !== "null" && trimmed !== "false" && trimmed !== "0";
+    }
+    return Boolean(value);
+  }
+  if (value === undefined || value === null || value === false || value === 0) return false;
+  if (value === true) return true;
+  if (typeof value === "number") return Number.isFinite(value) && value !== 0;
+  if (typeof value === "boolean") return value;
+  if (typeof value === "object") {
+    if (Array.isArray(value)) return value.length > 0;
+    return Object.keys(value as Record<string, unknown>).length > 0;
+  }
+  if (typeof value !== "string") return Boolean(value);
+  const trimmed = value.trim();
+  if (!trimmed) return false;
+  if (trimmed === "null" || trimmed === "false" || trimmed === "0") return false;
+  if (trimmed === "true") return true;
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    return isTruthyArtifactMetadataValue(parsed, depth + 1);
+  } catch {
+    return true;
+  }
+}
+
+function hasArtifactMetadataValue(args: Record<string, unknown>): boolean {
+  for (const key of ["ArtifactMetadata", "artifactMetadata", "artifact_metadata"]) {
+    if (key in args && isTruthyArtifactMetadataValue(args[key])) return true;
+  }
+  return false;
+}
+
+function parseLooseArgs(raw: unknown): Record<string, unknown> {
+  let current = raw;
+  for (let i = 0; i < 2 && typeof current === "string"; i += 1) {
+    const trimmed = current.trim();
+    if (!trimmed) return {};
+    try {
+      const parsed: unknown = JSON.parse(trimmed);
+      if (isPlainObject(parsed)) return parsed;
+      if (typeof parsed === "string") {
+        current = parsed;
+        continue;
+      }
+      return {};
+    } catch {
+      return {};
+    }
+  }
+  return isPlainObject(current) ? current : {};
+}
+
+function getStringArg(args: Record<string, unknown>, keys: string[]): string | undefined {
+  for (const key of keys) {
+    if (!(key in args)) continue;
+    const unwrapped = unwrapTranscriptArgString(args[key]);
+    if (unwrapped !== undefined) return unwrapped.trim();
+  }
+  return undefined;
+}
+
+interface TranscriptToolCall {
+  name: string;
+  args: Record<string, unknown>;
+}
+
+function extractToolCallsFromArray(value: unknown): TranscriptToolCall[] {
+  if (!Array.isArray(value)) return [];
+  const out: TranscriptToolCall[] = [];
+  for (const item of value) {
+    if (!isPlainObject(item)) continue;
+    const name = unwrapTranscriptArgString(item.name ?? item.tool_name ?? item.toolName)?.trim();
+    if (!name) continue;
+    const args = parseLooseArgs(item.args ?? item.arguments ?? item.input);
+    out.push({ name, args });
+  }
+  return out;
+}
+
+function collectToolCallsFromRecord(record: Record<string, unknown>): TranscriptToolCall[] {
+  const topLevel = [
+    ...extractToolCallsFromArray(record.tool_calls),
+    ...extractToolCallsFromArray(record.toolCalls),
+  ];
+  if (topLevel.length > 0) return topLevel;
+
+  for (const nestedKey of ["planner_response", "plannerResponse", "response"]) {
+    const nested = record[nestedKey];
+    if (!isPlainObject(nested)) continue;
+    const nestedCalls = [
+      ...extractToolCallsFromArray(nested.tool_calls),
+      ...extractToolCallsFromArray(nested.toolCalls),
+    ];
+    if (nestedCalls.length > 0) return nestedCalls;
+  }
+
+  const single = record.toolCall ?? record.tool_call;
+  if (isPlainObject(single)) return extractToolCallsFromArray([single]);
+  return [];
+}
+
+function isDelegationToolCall(name: string, args: Record<string, unknown>): boolean {
+  const normalized = (unwrapTranscriptArgString(name) ?? name).trim();
+  if (normalized === "invoke_subagent") return true;
+  if (normalized === "mesh_delegate" || extractTargetToolName(normalized) === "mesh_delegate") {
+    return true;
+  }
+  if (normalized === "call_mcp_tool" || normalized === "mcp_tool") {
+    const rawServerName = args.ServerName ?? args.serverName ?? args.server_name;
+    const serverName =
+      rawServerName !== undefined && rawServerName !== null
+        ? unwrapTranscriptArgString(rawServerName)
+        : undefined;
+    // Missing/empty/non-mesh ServerName must never count as an agent-mesh delegation.
+    if (!serverName || !isAgentMeshServer(serverName)) return false;
+    const toolName = getStringArg(args, ["ToolName", "toolName", "tool_name"]);
+    const normalizedTool = toolName
+      ? (unwrapTranscriptArgString(toolName) ?? toolName).trim()
+      : "";
+    return normalizedTool === "mesh_delegate";
+  }
+  return false;
+}
+
+function readTranscriptTail(transcriptPath: string): string | null {
+  try {
+    if (!transcriptPath || !existsSync(transcriptPath)) return null;
+    const stats = statSync(transcriptPath);
+    if (!stats.isFile() || stats.size === 0) return null;
+    if (stats.size <= TRANSCRIPT_TAIL_BYTES) {
+      return readFileSync(transcriptPath, "utf8");
+    }
+    const start = Math.max(0, stats.size - TRANSCRIPT_TAIL_BYTES);
+    const len = stats.size - start;
+    const fd = openSync(transcriptPath, "r");
+    try {
+      const buf = Buffer.allocUnsafe(len);
+      const bytesRead = readSync(fd, buf, 0, len, start);
+      if (bytesRead <= 0) return null;
+      let chunk = buf.subarray(0, bytesRead).toString("utf8");
+      // Drop a partial leading line when starting mid-file.
+      if (start > 0) {
+        const newline = chunk.indexOf("\n");
+        if (newline >= 0) chunk = chunk.slice(newline + 1);
+      }
+      return chunk;
+    } finally {
+      closeSync(fd);
+    }
+  } catch {
+    return null;
+  }
+}
+
+interface AntigravityTranscriptToolCounts {
+  inlineReads: number;
+  inlineEdits: number;
+  delegations: number;
+}
+
+function scanAntigravityTranscriptToolCalls(
+  transcriptPath: string,
+  afterStepIndex: number,
+): AntigravityTranscriptToolCounts {
+  const counts: AntigravityTranscriptToolCounts = {
+    inlineReads: 0,
+    inlineEdits: 0,
+    delegations: 0,
+  };
+  const text = readTranscriptTail(transcriptPath);
+  if (!text) return counts;
+
+  for (const line of text.split(/\r?\n/)) {
+    if (!line.trim()) continue;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    if (!isPlainObject(parsed)) continue;
+
+    const stepIndex = parsed.step_index;
+    if (
+      typeof stepIndex !== "number" ||
+      !Number.isFinite(stepIndex) ||
+      stepIndex <= afterStepIndex
+    ) {
+      continue;
+    }
+
+    for (const call of collectToolCallsFromRecord(parsed)) {
+      if (call.name === "read_file") {
+        const path = getStringArg(call.args, ["Path", "path"]);
+        if (!path || !isAntigravityInternalReadPath(path)) {
+          counts.inlineReads += 1;
+        }
+        continue;
+      }
+      if (call.name === "edit_file" || call.name === "write_file") {
+        const path = getStringArg(call.args, ["Path", "path"]);
+        const hasArtifactMetadata = hasArtifactMetadataValue(call.args);
+        const isBrainArtifact = isAntigravityBrainArtifactPath(path);
+        if (!isBrainArtifact && !hasArtifactMetadata) {
+          counts.inlineEdits += 1;
+        }
+        continue;
+      }
+      if (isDelegationToolCall(call.name, call.args)) {
+        counts.delegations += 1;
+      }
+    }
+  }
+  return counts;
+}
+
+function antigravitySystemMessageResult(message: string): Record<string, unknown> {
+  return {
+    injectSteps: [
+      {
+        systemMessage: {
+          systemMessage: message,
+        },
+      },
+    ],
+  };
+}
+
+function incrementTurnDelegations(
+  chatId: string | undefined,
+  turnStatePath: string,
 ): void {
   try {
-    const current = loadHookTurnState(filePath);
-    const prev = current[chatId];
-    // Never let an older/slower hook invocation regress a newer step index.
-    if (prev && prev.lastUserStepIndex > entry.lastUserStepIndex) {
-      return;
-    }
-    current[chatId] = entry;
-    const entries = Object.entries(current)
-      .sort((a, b) => (b[1]?.updatedAt ?? 0) - (a[1]?.updatedAt ?? 0))
-      .slice(0, MAX_TURN_STATE_ENTRIES);
-    const trimmed = Object.fromEntries(entries);
-    mkdirSync(dirname(filePath), { recursive: true });
-    const tmpPath = `${filePath}.${process.pid}.${Date.now().toString(36)}.tmp`;
-    writeFileSync(tmpPath, `${JSON.stringify(trimmed, null, 2)}\n`, "utf8");
-    renameSync(tmpPath, filePath);
+    if (!chatId) return;
+    mutateHookTurnState(turnStatePath, chatId, (prev) => {
+      if (!prev) return { entry: null };
+      return {
+        entry: {
+          ...prev,
+          delegations: (prev.delegations ?? 0) + 1,
+          updatedAt: Date.now(),
+        },
+      };
+    });
   } catch {
-    // Non-fatal state write failure.
+    // Best-effort guardrail tracking.
+  }
+}
+
+function evaluateAntigravityMidTurnGuardrail(
+  payload: Record<string, unknown>,
+  chatId: string | undefined,
+  turnStatePath: string,
+  now: number,
+): Record<string, unknown> {
+  if (!chatId) return {};
+  const state = loadHookTurnState(turnStatePath);
+  const entry = state[chatId];
+  if (!entry || entry.optedOut === true) return {};
+
+  const transcriptPath =
+    typeof payload.transcriptPath === "string" ? payload.transcriptPath.trim() : "";
+  const scanned =
+    transcriptPath.length > 0
+      ? scanAntigravityTranscriptToolCalls(transcriptPath, entry.lastUserStepIndex)
+      : { inlineReads: 0, inlineEdits: 0, delegations: 0 };
+
+  const outcome = mutateHookTurnState<
+    { kind: "edit"; count: number } | { kind: "read"; count: number } | null
+  >(turnStatePath, chatId, (prev) => {
+    if (!prev || prev.optedOut === true || prev.lastUserStepIndex !== entry.lastUserStepIndex) {
+      return { entry: null, result: null };
+    }
+    const effectiveDelegations = Math.max(prev.delegations ?? 0, scanned.delegations);
+    const effectiveInlineEdits = Math.max(prev.inlineEdits ?? 0, scanned.inlineEdits);
+    const effectiveInlineReads = Math.max(prev.inlineReads ?? 0, scanned.inlineReads);
+    const countsChanged =
+      effectiveInlineReads !== (prev.inlineReads ?? 0) ||
+      effectiveInlineEdits !== (prev.inlineEdits ?? 0) ||
+      effectiveDelegations !== (prev.delegations ?? 0);
+    const baseEntry: HookTurnStateEntry = {
+      ...prev,
+      inlineReads: effectiveInlineReads,
+      inlineEdits: effectiveInlineEdits,
+      delegations: effectiveDelegations,
+      updatedAt: now,
+    };
+
+    if (effectiveDelegations > 0) {
+      return { entry: countsChanged ? baseEntry : null, result: null };
+    }
+    if (effectiveInlineEdits >= 2 && !prev.editNudged) {
+      return {
+        entry: { ...baseEntry, editNudged: true },
+        result: { kind: "edit", count: effectiveInlineEdits },
+      };
+    }
+    if (effectiveInlineReads >= 6 && !prev.explorationNudged) {
+      return {
+        entry: { ...baseEntry, explorationNudged: true },
+        result: { kind: "read", count: effectiveInlineReads },
+      };
+    }
+    return { entry: countsChanged ? baseEntry : null, result: null };
+  });
+
+  if (!outcome.applied || !outcome.result) return {};
+  if (outcome.result.kind === "edit") {
+    return antigravitySystemMessageResult(
+      "[agent-mesh guardrail] You have already made " +
+        outcome.result.count +
+        ' direct code edits inline in this turn without delegating. STOP editing code inline and keep the main orchestrator context clean — delegate the remaining implementation to `mesh_delegate` (`autoRoute: true`, `role: "coder_routine"`, or `role: "ui_design"`) or native `invoke_subagent` (only if the subtask target matches your active model), and delegate review to `role: "checker"`.',
+    );
+  }
+  return antigravitySystemMessageResult(
+    "[agent-mesh guardrail] You have already read " +
+      outcome.result.count +
+      ' source files directly into the main context in this turn without delegating. STOP reading files inline — split codebase exploration into narrow parallel `mesh_research` calls (never abandon running workers; wait via `mesh_wait`) and delegate code edits to `mesh_delegate`.',
+  );
+}
+
+function evaluateAntigravityInlineEditGate(
+  toolCall: Record<string, unknown>,
+  chatId: string | undefined,
+  turnStatePath: string,
+): Record<string, unknown> {
+  try {
+    const args = parseLooseArgs(toolCall.args ?? toolCall.arguments);
+    const path = getStringArg(args, ["Path", "path"]);
+    if (isAntigravityBrainArtifactPath(path) || hasArtifactMetadataValue(args)) {
+      return { decision: "allow" };
+    }
+    if (!chatId) return { decision: "allow" };
+
+    const outcome = mutateHookTurnState<boolean>(turnStatePath, chatId, (prev) => {
+      if (!prev || prev.optedOut === true || (prev.delegations ?? 0) > 0) {
+        return { entry: null, result: false };
+      }
+      const inlineEdits = (prev.inlineEdits ?? 0) + 1;
+      if (inlineEdits >= 4 && !prev.editGateTriggered) {
+        return {
+          entry: {
+            ...prev,
+            inlineEdits,
+            editGateTriggered: true,
+            updatedAt: Date.now(),
+          },
+          result: true,
+        };
+      }
+      return {
+        entry: {
+          ...prev,
+          inlineEdits,
+          updatedAt: Date.now(),
+        },
+        result: false,
+      };
+    });
+    if (!outcome.applied) return { decision: "allow" };
+    return outcome.result === true
+      ? { decision: "deny", reason: INLINE_EDIT_GATE_REASON }
+      : { decision: "allow" };
+  } catch {
+    return { decision: "allow" };
   }
 }
 
@@ -376,6 +1040,7 @@ export function evaluatePreToolUseHook(
   rawPayload: unknown,
   opts?: {
     env?: Record<string, string | undefined>;
+    turnStatePath?: string;
   },
 ): Record<string, unknown> {
   const env = opts?.env ?? process.env;
@@ -385,28 +1050,47 @@ export function evaluatePreToolUseHook(
 
   const payload = isPlainObject(rawPayload) ? rawPayload : {};
   const chatId = extractChatIdFromPayload(harness, payload);
+  const turnStatePath = opts?.turnStatePath ?? hookTurnStatePath();
 
   if (harness === "antigravity") {
     const toolCall = isPlainObject(payload.toolCall) ? payload.toolCall : null;
-    const toolName = typeof toolCall?.name === "string" ? toolCall.name.trim() : "";
+    const rawToolName = typeof toolCall?.name === "string" ? toolCall.name.trim() : "";
+    const toolName = unwrapTranscriptArgString(rawToolName)?.trim() ?? rawToolName;
     if (!toolCall || !toolName) {
       return { decision: "allow" };
     }
 
+    if (toolName === "invoke_subagent") {
+      incrementTurnDelegations(chatId, turnStatePath);
+      return { decision: "allow" };
+    }
+
+    if (toolName === "edit_file" || toolName === "write_file") {
+      return evaluateAntigravityInlineEditGate(toolCall, chatId, turnStatePath);
+    }
+
     if (toolName === "call_mcp_tool" || toolName === "mcp_tool") {
-      const callArgs = isPlainObject(toolCall.args) ? toolCall.args : null;
-      if (!callArgs) return { decision: "allow" };
-      const serverName = callArgs.ServerName ?? callArgs.serverName;
+      const callArgs = parseLooseArgs(toolCall.args ?? toolCall.arguments);
+      if (Object.keys(callArgs).length === 0) return { decision: "allow" };
+      const serverNameRaw = callArgs.ServerName ?? callArgs.serverName;
+      const serverName = unwrapTranscriptArgString(serverNameRaw);
       if (!isAgentMeshServer(serverName)) {
         return { decision: "allow" };
       }
-      const mcpToolName = callArgs.ToolName ?? callArgs.toolName;
+      const rawMcpToolName = callArgs.ToolName ?? callArgs.toolName;
+      const mcpToolName =
+        typeof rawMcpToolName === "string"
+          ? (unwrapTranscriptArgString(rawMcpToolName) ?? rawMcpToolName)
+          : rawMcpToolName;
       const kind = classifyMeshTool(mcpToolName);
       if (!kind) {
         return { decision: "allow" };
       }
       if (kind === "blocked") {
         return { decision: "deny", reason: BLOCKED_PRE_TOOL_REASON };
+      }
+      if (extractTargetToolName(mcpToolName) === "mesh_delegate") {
+        incrementTurnDelegations(chatId, turnStatePath);
       }
       if (!chatId) {
         return {};
@@ -427,6 +1111,9 @@ export function evaluatePreToolUseHook(
       };
     }
 
+    if (extractTargetToolName(toolName) === "mesh_delegate") {
+      incrementTurnDelegations(chatId, turnStatePath);
+    }
     const kind = classifyMeshTool(toolName);
     if (!kind) {
       return { decision: "allow" };
@@ -437,7 +1124,7 @@ export function evaluatePreToolUseHook(
     if (!chatId) {
       return {};
     }
-    const parsedArgs = parseArgumentsObject(toolCall.args);
+    const parsedArgs = parseArgumentsObject(toolCall.args ?? toolCall.arguments);
     if (!parsedArgs.ok) {
       return { decision: "allow" };
     }
@@ -627,6 +1314,9 @@ export function selectHookJudgeChain(config: ProfilesConfig): RunnerTarget[] {
 export function selectHookJudgeTarget(config: ProfilesConfig): RunnerTarget {
   return selectHookJudgeChain(config)[0]!;
 }
+
+const THIN_ORCHESTRATOR_GUARD =
+  "Stay a thin orchestrator — do not read many files or implement multi-file edits inline;";
 
 function nativeSubagentHintForHarness(harness?: HookHarness): string {
   if (harness === "antigravity") return "Antigravity's native subagent (`invoke_subagent`)";
@@ -834,7 +1524,7 @@ export function buildHookAdviceFromVerdict(
         recommendedRole: subagent,
         preferNativeSubagent: true,
         verdict,
-        directive: `[agent-mesh judge | ${presetTag} | ${scoreTag}] UI/design task detected.${reasonNote} Use OpenCode's native \`task\` tool with \`subagent_type: "${subagent}"\` (pinned to ${uiTarget}) for native child-session execution in CLI & Desktop.${statusNote}`,
+        directive: `[agent-mesh judge | ${presetTag} | ${scoreTag}] UI/design task detected.${reasonNote} ${THIN_ORCHESTRATOR_GUARD} Use OpenCode's native \`task\` tool with \`subagent_type: "${subagent}"\` (pinned to ${uiTarget}) for native child-session execution in CLI & Desktop.${statusNote}`,
       };
     }
     if (isSameExecutorModel(harness, callerModel, uiTargetObj)) {
@@ -843,7 +1533,7 @@ export function buildHookAdviceFromVerdict(
         recommendedRole: "ui_design",
         preferNativeSubagent: true,
         verdict,
-        directive: `[agent-mesh judge | ${presetTag} | ${scoreTag}] UI/design task detected.${reasonNote} Target ${uiTarget} matches your current executor model (${callerModel}). Prefer ${nativeHint} instead of spawning a redundant MCP subprocess; use \`mesh_delegate\` only when you need isolated git \`worktree: true\` or a different model/provider.${statusNote}`,
+        directive: `[agent-mesh judge | ${presetTag} | ${scoreTag}] UI/design task detected.${reasonNote} ${THIN_ORCHESTRATOR_GUARD} Target ${uiTarget} matches your current executor model (${callerModel}). Prefer ${nativeHint} instead of spawning a redundant MCP subprocess; use \`mesh_delegate\` only when you need isolated git \`worktree: true\` or a different model/provider.${statusNote}`,
       };
     }
     const selfCheckNote =
@@ -855,7 +1545,7 @@ export function buildHookAdviceFromVerdict(
       recommendedTool: "mesh_delegate",
       recommendedRole: "ui_design",
       verdict,
-      directive: `[agent-mesh judge | ${presetTag} | ${scoreTag}] UI/design task detected.${reasonNote} Delegate visual/UI work via \`mesh_delegate\` with \`role: "ui_design"\` (primary: ${uiTarget}) or \`autoRoute: true\` — pass any user screenshots/mockups/files via \`attachments: [...]\` and \`worktree: true\` for isolated edits.${selfCheckNote}${statusNote}`,
+      directive: `[agent-mesh judge | ${presetTag} | ${scoreTag}] UI/design task detected.${reasonNote} ${THIN_ORCHESTRATOR_GUARD} Delegate visual/UI work via \`mesh_delegate\` with \`role: "ui_design"\` (primary: ${uiTarget}) or \`autoRoute: true\` — pass any user screenshots/mockups/files via \`attachments: [...]\` and \`worktree: true\` for isolated edits.${selfCheckNote}${statusNote}`,
     };
   }
 
@@ -897,13 +1587,16 @@ export function buildHookAdviceFromVerdict(
     const qaNote = hasManualTester
       ? 'manual QA/test-environment work to `mesh_delegate` (`role: "manual_tester"`/`mesh-tester`), and'
       : "and";
+    const openCodeMcpRouteExamples = hasManualTester
+      ? '`autoRoute: true`, `role: "coder_routine"`, `role: "ui_design"`, `role: "manual_tester"`, or `role: "checker"`'
+      : '`autoRoute: true`, `role: "coder_routine"`, `role: "ui_design"`, or `role: "checker"`';
     if (isOpenCodeHost) {
       return {
         intent: "general",
         recommendedRole: "mesh-coder",
         preferNativeSubagent: true,
         verdict,
-        directive: `[agent-mesh judge | ${presetTag}] Active OpenCode routing: prefer OpenCode's native \`task\` subagents ${openCodeSubagents} for OpenCode-hosted models; use MCP \`mesh_delegate\` only for external harnesses or isolated worktrees.${statusNote}`,
+        directive: `[agent-mesh judge | ${presetTag}] Active OpenCode routing: ${THIN_ORCHESTRATOR_GUARD} split broad exploration into narrow parallel \`mesh_research\` calls (never abandon running ones — wait via \`mesh_wait\`) or native \`task\` with \`subagent_type: "mesh-research"\`. For OpenCode-hosted models, use OpenCode's native \`task\` subagents ${openCodeSubagents} for implementation, UI, reviews, and QA/test-environment work. Use MCP \`mesh_delegate\` (${openCodeMcpRouteExamples}) when a role's primary model is hosted on an external harness (such as Codex/Antigravity) or when \`worktree: true\` is needed.${statusNote}`,
       };
     }
     return {
@@ -911,7 +1604,7 @@ export function buildHookAdviceFromVerdict(
       recommendedTool: "mesh_delegate",
       recommendedRole: router.enabled ? "auto" : "coder_routine",
       verdict,
-      directive: `[agent-mesh judge | ${presetTag}] Active global routing: offload exploration to \`mesh_research\` (${researchPrimary}), implementation to \`mesh_delegate\` (${router.enabled ? "autoRoute: true" : 'role: "coder_routine"'}; pass \`attachments: [...]\` for images/files; prefer ${nativeHint} if the target matches your own active model), ${qaNote} reviews to \`role: "checker"\`.${statusNote}`,
+      directive: `[agent-mesh judge | ${presetTag}] Active global routing: ${THIN_ORCHESTRATOR_GUARD} split broad exploration into narrow parallel \`mesh_research\` calls (${researchPrimary}; never abandon running ones — wait via \`mesh_wait\`), delegate implementation to \`mesh_delegate\` (\`autoRoute: true\`, \`role: "coder_routine"\`, or \`role: "ui_design"\`; pass \`attachments: [...]\` for images/files; prefer ${nativeHint} if the target matches your own active model), ${qaNote} reviews to \`role: "checker"\`.${statusNote}`,
     };
   }
 
@@ -922,7 +1615,7 @@ export function buildHookAdviceFromVerdict(
       recommendedRole: subagent,
       preferNativeSubagent: true,
       verdict,
-      directive: `[agent-mesh judge | ${presetTag} | ${effectiveScoreTag} -> ${tierTarget}] Engineering task detected.${reasonNote} Use OpenCode's native \`task\` tool with \`subagent_type: "${subagent}"\` (pinned to ${tierTarget}) and \`mesh-research\` for exploration — native OpenCode child sessions in CLI & Desktop.${statusNote}`,
+      directive: `[agent-mesh judge | ${presetTag} | ${effectiveScoreTag} -> ${tierTarget}] Engineering task detected.${reasonNote} ${THIN_ORCHESTRATOR_GUARD} Use OpenCode's native \`task\` tool with \`subagent_type: "${subagent}"\` (pinned to ${tierTarget}) and \`mesh-research\` for exploration — native OpenCode child sessions in CLI & Desktop.${statusNote}`,
     };
   }
 
@@ -951,7 +1644,7 @@ export function buildHookAdviceFromVerdict(
       recommendedRole: router.enabled ? "auto" : "coder_routine",
       preferNativeSubagent: true,
       verdict,
-      directive: `[agent-mesh judge | ${presetTag} | ${effectiveScoreTag} -> ${tierTarget}] Engineering task detected.${reasonNote} Top-level target ${tierTarget} matches your current executor model (${callerModel}), but the same-model rule applies per subtask, not to the whole session: offload multi-file/diff/log exploration to \`mesh_research\` (${researchPrimary}) instead of reading many files inline.${routineDelegationHint} Delegate independent code/spec reviews to \`mesh_delegate\` (\`role: "checker"\`, primary: ${checkerPrimary}).${statusNote}`,
+      directive: `[agent-mesh judge | ${presetTag} | ${effectiveScoreTag} -> ${tierTarget}] Engineering task detected.${reasonNote} ${THIN_ORCHESTRATOR_GUARD} Top-level target ${tierTarget} matches your current executor model (${callerModel}), but the same-model rule applies per subtask, not to the whole session: offload multi-file/diff/log exploration to \`mesh_research\` (${researchPrimary}) instead of reading many files inline.${routineDelegationHint} Delegate independent code/spec reviews to \`mesh_delegate\` (\`role: "checker"\`, primary: ${checkerPrimary}).${statusNote}`,
     };
   }
 
@@ -964,7 +1657,7 @@ export function buildHookAdviceFromVerdict(
     recommendedTool: "mesh_delegate",
     recommendedRole: router.enabled ? "auto" : "coder_routine",
     verdict,
-    directive: `[agent-mesh judge | ${presetTag} | ${effectiveScoreTag} -> ${tierTarget}] Engineering task detected.${reasonNote} Offload codebase exploration to \`mesh_research\` (${researchPrimary}) and delegate implementation to \`mesh_delegate\` (${router.enabled ? "autoRoute: true" : 'role: "coder_routine"'}; pass \`attachments: [...]\` for screenshots/files and \`worktree: true\` for parallel isolation) — including for \`subagent-driven-development\` tasks instead of ${nativeHint} because ${tierTarget} differs from your executor model.${selfCheckNote}${statusNote}`,
+    directive: `[agent-mesh judge | ${presetTag} | ${effectiveScoreTag} -> ${tierTarget}] Engineering task detected.${reasonNote} ${THIN_ORCHESTRATOR_GUARD} Offload codebase exploration to \`mesh_research\` (${researchPrimary}) and delegate implementation to \`mesh_delegate\` (${router.enabled ? "autoRoute: true" : 'role: "coder_routine"'}; pass \`attachments: [...]\` for screenshots/files and \`worktree: true\` for parallel isolation) — including for \`subagent-driven-development\` tasks instead of ${nativeHint} because ${tierTarget} differs from your executor model.${selfCheckNote}${statusNote}`,
   };
 }
 
@@ -1018,6 +1711,54 @@ function formatHarnessHookOutput(
   };
 }
 
+type AntigravityTurnClaim =
+  | { kind: "transcript"; step: number; promptKey: string }
+  | { kind: "missing-transcript"; promptKey: string };
+
+// Atomically claims an Antigravity PreInvocation user turn under the turn-state lock.
+// Returns the persisted entry when this process won the claim (so it should run the judge),
+// or null when another process already handled the turn or the claim could not be persisted.
+function claimAntigravityTurnState(
+  filePath: string,
+  chatId: string,
+  claim: AntigravityTurnClaim,
+  now: number,
+  resetGuardrailsOnNewTurn: boolean,
+): HookTurnStateEntry | null {
+  const outcome = mutateHookTurnState<boolean>(filePath, chatId, (prev) => {
+    let step: number;
+    if (claim.kind === "transcript") {
+      if (
+        prev &&
+        prev.lastUserStepIndex === claim.step &&
+        prev.lastPromptKey === claim.promptKey
+      ) {
+        return { entry: null, result: false };
+      }
+      step = claim.step;
+    } else {
+      // Missing/unreadable transcriptPath on invocationNum === 0 for an already-recorded prompt:
+      // never synthesize a new turn or reset existing guardrail counters/flags.
+      if (prev && prev.lastPromptKey === claim.promptKey) {
+        return { entry: null, result: false };
+      }
+      step = prev ? prev.lastUserStepIndex + 1 : 0;
+    }
+    const isNewTurn = resetGuardrailsOnNewTurn && (!prev || step > prev.lastUserStepIndex);
+    return {
+      entry: {
+        lastUserStepIndex: step,
+        lastPromptKey: claim.promptKey,
+        updatedAt: now,
+        ...(isNewTurn ? { ...TURN_GUARDRAIL_DEFAULTS } : {}),
+      },
+      result: true,
+    };
+  });
+  if (!outcome.applied || outcome.result !== true || !outcome.entry) return null;
+  return outcome.entry;
+}
+
 export async function evaluateHookPayloadAsync(
   harness: HookHarness,
   rawPayload: unknown,
@@ -1045,18 +1786,6 @@ export async function evaluateHookPayloadAsync(
       ? (rawPayload as Record<string, unknown>)
       : {};
 
-  // Antigravity PreInvocation fires before EVERY model call in a turn.
-  // Gate strictly on invocationNum === 0 so the judge runs at most once per user turn.
-  if (harness === "antigravity") {
-    const inv = payload.invocationNum;
-    if (typeof inv === "number" && inv !== 0) {
-      return {};
-    }
-  }
-
-  const prompt = extractPromptFromPayload(harness, payload);
-  const chatId = extractChatIdFromPayload(harness, payload);
-  const callerModel = extractModelFromPayload(harness, payload);
   const effectiveTitlesPath =
     opts?.titlesPath ??
     (opts?.cachePath ? join(dirname(opts.cachePath), "chat-titles.json") : chatTitlesPath());
@@ -1065,53 +1794,99 @@ export async function evaluateHookPayloadAsync(
     (opts?.cachePath ? join(dirname(opts.cachePath), "hook-turn-state.json") : hookTurnStatePath());
   const now = opts?.now ?? Date.now();
 
-  // Antigravity resets invocationNum to 0 on background-task wakeups while keeping lastUserInput
-  // unchanged. Suppress duplicate judge calls and banner spam when the latest USER_INPUT step in
-  // transcriptPath and prompt hash match the turn we already evaluated for this conversation.
-  let antigravityTurnDedup:
-    | { chatId: string; lastUserStepIndex: number; lastPromptKey: string }
-    | null = null;
-  if (
-    harness === "antigravity" &&
-    chatId &&
-    prompt &&
-    typeof payload.transcriptPath === "string" &&
-    payload.transcriptPath.trim().length > 0
-  ) {
-    const lastUserStepIndex = readLastUserInputStepIndex(payload.transcriptPath.trim());
-    if (lastUserStepIndex !== null) {
-      const lastPromptKey = judgeCacheKey(prompt);
-      const turnState = loadHookTurnState(effectiveTurnStatePath);
-      const prev = turnState[chatId];
-      if (
-        prev &&
-        prev.lastUserStepIndex === lastUserStepIndex &&
-        prev.lastPromptKey === lastPromptKey
-      ) {
-        return {};
-      }
-      antigravityTurnDedup = { chatId, lastUserStepIndex, lastPromptKey };
+  // Antigravity PreInvocation fires before EVERY model call in a turn.
+  // invocationNum === 0 starts a new user turn and runs the judge at most once;
+  // invocationNum > 0 gets a 0ms local inline-work guardrail check (never the LLM judge).
+  if (harness === "antigravity") {
+    const inv = payload.invocationNum;
+    if (typeof inv === "number" && inv > 0) {
+      return evaluateAntigravityMidTurnGuardrail(
+        payload,
+        extractChatIdFromPayload(harness, payload),
+        effectiveTurnStatePath,
+        now,
+      );
+    }
+    if (typeof inv === "number" && inv !== 0) {
+      return {};
     }
   }
 
-  const recordHandledTurn = () => {
-    if (!antigravityTurnDedup) return;
+  const prompt = extractPromptFromPayload(harness, payload);
+  const chatId = extractChatIdFromPayload(harness, payload);
+  const callerModel = extractModelFromPayload(harness, payload);
+
+  const isAntigravityTurnStart =
+    harness === "antigravity" && payload.invocationNum === 0;
+
+  // Antigravity resets invocationNum to 0 on background-task wakeups while keeping lastUserInput
+  // unchanged. Dedup + claim happen atomically under the state lock so overlapping PreInvocation
+  // processes for the same user turn cannot both invoke the judge. Reset per-turn guardrail
+  // counters/flags ONLY when there is no previous entry or the lastUserStepIndex strictly
+  // advances on a new turn start.
+  const antigravityTranscriptPath =
+    typeof payload.transcriptPath === "string" ? payload.transcriptPath.trim() : "";
+  const antigravityTranscriptStep =
+    harness === "antigravity" && antigravityTranscriptPath
+      ? readLastUserInputStepIndex(antigravityTranscriptPath)
+      : null;
+  const antigravityPromptKey = prompt ? judgeCacheKey(prompt) : "";
+
+  let antigravityTurnIdentity:
+    | { chatId: string; lastUserStepIndex: number; lastPromptKey: string }
+    | null = null;
+  if (harness === "antigravity" && chatId) {
+    let claim: AntigravityTurnClaim | null = null;
+    if (antigravityTranscriptStep !== null) {
+      if (prompt || isAntigravityTurnStart) {
+        claim = {
+          kind: "transcript",
+          step: antigravityTranscriptStep,
+          promptKey: antigravityPromptKey,
+        };
+      }
+    } else if (isAntigravityTurnStart) {
+      // Missing/unreadable transcriptPath on invocationNum === 0 with an empty/blank prompt must
+      // never synthesize a new turn or reset existing turn state/guardrails.
+      if (prompt.trim().length === 0) {
+        return {};
+      }
+      claim = { kind: "missing-transcript", promptKey: antigravityPromptKey };
+    }
+    if (claim) {
+      const claimedEntry = claimAntigravityTurnState(
+        effectiveTurnStatePath,
+        chatId,
+        claim,
+        now,
+        isAntigravityTurnStart,
+      );
+      if (!claimedEntry) return {};
+      antigravityTurnIdentity = {
+        chatId,
+        lastUserStepIndex: claimedEntry.lastUserStepIndex,
+        lastPromptKey: claimedEntry.lastPromptKey,
+      };
+    }
+  }
+
+  const recordHandledTurn = (extra?: Partial<HookTurnStateEntry>) => {
+    if (!antigravityTurnIdentity) return;
     upsertHookTurnState(
-      antigravityTurnDedup.chatId,
+      antigravityTurnIdentity.chatId,
       {
-        lastUserStepIndex: antigravityTurnDedup.lastUserStepIndex,
-        lastPromptKey: antigravityTurnDedup.lastPromptKey,
+        lastUserStepIndex: antigravityTurnIdentity.lastUserStepIndex,
+        lastPromptKey: antigravityTurnIdentity.lastPromptKey,
         updatedAt: now,
+        ...(extra ?? {}),
       },
       effectiveTurnStatePath,
     );
   };
 
-  // Record immediately once claimed so overlapping hook processes for the same user turn
-  // do not race and invoke the LLM judge twice.
-  if (antigravityTurnDedup) {
-    recordHandledTurn();
-  }
+  const recordTurnOptedOut = () => {
+    recordHandledTurn({ optedOut: true });
+  };
 
   // Record an immediate prompt-derived fallback title if this chat has no title yet.
   if (chatId && prompt) {
@@ -1145,7 +1920,7 @@ export async function evaluateHookPayloadAsync(
 
   if (!prompt || isDeterministicSkip(prompt)) {
     await persistHostTitle();
-    recordHandledTurn();
+    recordTurnOptedOut();
     return {};
   }
 
@@ -1173,7 +1948,6 @@ export async function evaluateHookPayloadAsync(
       });
     }
     await persistHostTitle();
-    recordHandledTurn();
     const cachedVerdict: HookJudgeVerdict = {
       delegate: cached.delegate ?? cached.intent !== "skip",
       intent: VALID_INTENTS.has(cached.intent as HookIntent)
@@ -1187,6 +1961,11 @@ export async function evaluateHookPayloadAsync(
       ...(cached.title ? { title: cached.title } : {}),
       source: "cache",
     };
+    if (cachedVerdict.delegate === false || cachedVerdict.intent === "skip") {
+      recordTurnOptedOut();
+    } else {
+      recordHandledTurn();
+    }
     const advice = buildHookAdviceFromVerdict(cachedVerdict, config, quota, now, harness, callerModel);
     return formatHarnessHookOutput(harness, advice, chatId);
   }
@@ -1201,16 +1980,38 @@ export async function evaluateHookPayloadAsync(
   // even when shipped presets configure router.judge.timeoutMs = 25_000.
   const totalTimeoutMs = timeoutMs;
   // Reserve budget for fallback candidates: a non-last judge may only spend a slice of the
-  // total, otherwise a hanging primary would consume the whole host hook budget. With 3+
-  // candidates every non-last attempt is capped so no single one can starve the last fallback.
+  // total, otherwise a hanging primary would consume the whole host hook budget. The fast
+  // primary keeps 55% even in 3+ candidate chains; middle fallbacks split the remaining 45%
+  // evenly so no single candidate can starve the final fallback.
+  const minJudgeSliceMs = Math.min(
+    100,
+    Math.max(1, Math.floor(totalTimeoutMs / Math.max(1, judgeChain.length))),
+  );
+  const rawPrimaryJudgeCapMs = Math.max(
+    minJudgeSliceMs,
+    Math.floor(totalTimeoutMs * 0.55),
+  );
+  // Always leave at least 1ms for every middle candidate plus the final uncapped fallback so
+  // tiny hook budgets (e.g. 200ms) can never starve the last candidate.
+  const maxPrimaryJudgeCapMs = Math.max(
+    1,
+    totalTimeoutMs - Math.max(0, judgeChain.length - 2) - 1,
+  );
+  const primaryJudgeCapMs = Math.min(rawPrimaryJudgeCapMs, maxPrimaryJudgeCapMs);
+  const middleJudgeCapMs =
+    judgeChain.length >= 3
+      ? Math.max(
+          1,
+          Math.floor(
+            (totalTimeoutMs - primaryJudgeCapMs) / (judgeChain.length - 1),
+          ),
+        )
+      : primaryJudgeCapMs;
   const hookJudgeChain =
     judgeChain.length > 1
       ? judgeChain.map((target, idx) => {
           if (idx >= judgeChain.length - 1) return target;
-          const capMs =
-            judgeChain.length === 2
-              ? Math.max(100, Math.floor(totalTimeoutMs * 0.55))
-              : Math.max(100, Math.floor(totalTimeoutMs / judgeChain.length));
+          const capMs = idx === 0 ? primaryJudgeCapMs : middleJudgeCapMs;
           const configured = target.timeoutMs ?? totalTimeoutMs;
           return { ...target, timeoutMs: Math.min(configured, capMs) };
         })
@@ -1247,7 +2048,11 @@ export async function evaluateHookPayloadAsync(
       });
     }
     await persistHostTitle();
-    recordHandledTurn();
+    if (verdict.delegate === false || verdict.intent === "skip") {
+      recordTurnOptedOut();
+    } else {
+      recordHandledTurn();
+    }
     const parsedForCache: ParsedJudge = {
       score: verdict.score,
       category: verdict.category,
