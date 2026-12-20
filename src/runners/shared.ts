@@ -25,8 +25,96 @@ export interface SubprocessOutput {
 }
 
 const STREAM_TAIL_LIMIT = 4096;
+const STREAM_LINE_LIMIT = 64 * 1024;
 
 const CODEX_RECONNECT_RE = /\breconnecting\b/i;
+
+/**
+ * Returns true only when a parsed error field actually carries error information.
+ * Null, undefined, false, blank strings, zero, and empty objects/arrays are not errors.
+ */
+export function hasErrorValue(value: unknown): boolean {
+  if (value === undefined || value === null || value === false) return false;
+  if (typeof value === "string") return value.trim().length > 0;
+  if (typeof value === "number") return Number.isFinite(value) && value !== 0;
+  if (typeof value === "bigint") return value !== 0n;
+  if (Array.isArray(value)) return value.some((item) => hasErrorValue(item));
+  if (typeof value === "object") {
+    return Object.values(value as Record<string, unknown>).some((item) => hasErrorValue(item));
+  }
+  return true;
+}
+
+const EARLY_ABORT_ERROR_KEYS = [
+  "error",
+  "message",
+  "status",
+  "code",
+  "error_code",
+  "errorCode",
+  "reason",
+  "detail",
+  "data",
+] as const;
+
+const EARLY_ABORT_RESULT_ERROR_KEYS = [
+  "error",
+  "status",
+  "message",
+  "code",
+  "error_code",
+  "errorCode",
+  "reason",
+  "detail",
+] as const;
+
+const EARLY_ABORT_FAILURE_STATUSES = new Set([
+  "ERROR",
+  "FAILED",
+  "FAILURE",
+  "CANCELLED",
+  "CANCELED",
+  "INTERRUPTED",
+  "RESOURCE_EXHAUSTED",
+  "UNAUTHENTICATED",
+  "PERMISSION_DENIED",
+]);
+
+function isEarlyAbortFailureStatus(status: unknown): boolean {
+  return (
+    typeof status === "string" && EARLY_ABORT_FAILURE_STATUSES.has(status.trim().toUpperCase())
+  );
+}
+
+/**
+ * Builds a JSON blob containing ONLY error-specific fields from a structured envelope.
+ * Assistant prose in response/text/text_delta is deliberately excluded.
+ */
+function buildStructuredErrorBlob(obj: Record<string, unknown>): string {
+  const payload: Record<string, unknown> = {};
+  for (const key of EARLY_ABORT_ERROR_KEYS) {
+    if (obj[key] !== undefined) payload[key] = obj[key];
+  }
+  const resultRaw = obj.result;
+  if (resultRaw && typeof resultRaw === "object" && !Array.isArray(resultRaw)) {
+    const resultObj = resultRaw as Record<string, unknown>;
+    const resultPayload: Record<string, unknown> = {};
+    for (const key of EARLY_ABORT_RESULT_ERROR_KEYS) {
+      if (resultObj[key] !== undefined) resultPayload[key] = resultObj[key];
+    }
+    if (Object.keys(resultPayload).length > 0) payload.result = resultPayload;
+  }
+  const stepRaw = obj.step_update;
+  if (stepRaw && typeof stepRaw === "object" && !Array.isArray(stepRaw)) {
+    const stepObj = stepRaw as Record<string, unknown>;
+    const stepPayload: Record<string, unknown> = {};
+    for (const key of EARLY_ABORT_RESULT_ERROR_KEYS) {
+      if (stepObj[key] !== undefined) stepPayload[key] = stepObj[key];
+    }
+    if (Object.keys(stepPayload).length > 0) payload.step_update = stepPayload;
+  }
+  return JSON.stringify(payload);
+}
 
 /**
  * Inspect streaming CLI output for deterministic rate-limit / quota / auth errors.
@@ -92,10 +180,19 @@ export function detectCliEarlyAbort(
     if (line.startsWith("AGY_ERROR:")) {
       const jsonPart = line.slice("AGY_ERROR:".length).trim();
       if (jsonPart.startsWith("{") && jsonPart.endsWith("}")) {
-        if (isRateLimitError(jsonPart)) {
+        let scanText = jsonPart;
+        try {
+          const parsed = JSON.parse(jsonPart) as unknown;
+          if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+            scanText = buildStructuredErrorBlob(parsed as Record<string, unknown>);
+          }
+        } catch {
+          // Keep raw AGY_ERROR JSON text when it is not parseable.
+        }
+        if (isRateLimitError(scanText)) {
           return { errorKind: "rate_limited", rateLimited: true, reason: line.slice(0, 1500) };
         }
-        if (isAuthError(jsonPart)) {
+        if (isAuthError(scanText)) {
           return {
             errorKind: "auth_error",
             rateLimited: false,
@@ -110,16 +207,31 @@ export function detectCliEarlyAbort(
     if (line.startsWith("{") && line.endsWith("}")) {
       try {
         const obj = JSON.parse(line) as Record<string, unknown>;
+        const resultObj =
+          obj.result && typeof obj.result === "object" && !Array.isArray(obj.result)
+            ? (obj.result as Record<string, unknown>)
+            : undefined;
+        const stepUpdate =
+          obj.step_update && typeof obj.step_update === "object" && !Array.isArray(obj.step_update)
+            ? (obj.step_update as Record<string, unknown>)
+            : undefined;
         const isStructuredErr =
           obj.type === "error" ||
           obj.type === "turn.failed" ||
+          obj.event === "error" ||
           obj.is_error === true ||
-          obj.status === "RESOURCE_EXHAUSTED" ||
-          obj.status === "UNAUTHENTICATED" ||
-          obj.status === "PERMISSION_DENIED";
+          hasErrorValue(obj.error) ||
+          isEarlyAbortFailureStatus(obj.status) ||
+          resultObj?.is_error === true ||
+          hasErrorValue(resultObj?.error) ||
+          isEarlyAbortFailureStatus(resultObj?.status) ||
+          stepUpdate?.is_error === true ||
+          hasErrorValue(stepUpdate?.error) ||
+          isEarlyAbortFailureStatus(stepUpdate?.status);
         if (!isStructuredErr) continue;
 
-        const errBlob = JSON.stringify(obj);
+        // Scan ONLY error-specific fields (never assistant prose in response/text/text_delta).
+        const errBlob = buildStructuredErrorBlob(obj);
         if (runner === "codex" && CODEX_RECONNECT_RE.test(errBlob)) {
           continue;
         }
@@ -222,7 +334,7 @@ export async function runSubprocess(
   let stallKind: "startup" | "inactivity" | undefined;
   let earlyAbort: EarlyAbortMatch | undefined;
   let sawAnyOutput = false;
-  let stdoutTail = "";
+  let stdoutLineBuffer = "";
   let stderrTail = "";
   let abortScheduled = false;
   let graceTimer: ReturnType<typeof setTimeout> | undefined;
@@ -294,8 +406,23 @@ export async function runSubprocess(
     }
     resetInactivityTimer();
 
+    let completedStdoutLines = "";
     if (stream === "stdout") {
-      stdoutTail = (stdoutTail + chunk).slice(-STREAM_TAIL_LIMIT);
+      const combined = stdoutLineBuffer + chunk;
+      const lastNewline = combined.lastIndexOf("\n");
+      if (lastNewline === -1) {
+        stdoutLineBuffer =
+          combined.length > STREAM_LINE_LIMIT
+            ? combined.slice(-STREAM_LINE_LIMIT)
+            : combined;
+      } else {
+        completedStdoutLines = combined.slice(0, lastNewline + 1);
+        const remainder = combined.slice(lastNewline + 1);
+        stdoutLineBuffer =
+          remainder.length > STREAM_LINE_LIMIT
+            ? remainder.slice(-STREAM_LINE_LIMIT)
+            : remainder;
+      }
       opts.onStdoutChunk?.(chunk);
     } else {
       stderrTail = (stderrTail + chunk).slice(-STREAM_TAIL_LIMIT);
@@ -303,8 +430,12 @@ export async function runSubprocess(
     }
 
     if (!abortScheduled && opts.detectEarlyAbort) {
-      const recent = stream === "stdout" ? stdoutTail : stderrTail;
-      const match = opts.detectEarlyAbort(stream, chunk, recent);
+      // For stdout, scan complete lines from the bounded incremental line buffer so large
+      // JSON envelopes (>4KB) retain their opening brace and error fields. Stderr keeps
+      // its existing recent-tail behavior.
+      const scanText =
+        stream === "stdout" ? `${completedStdoutLines}${stdoutLineBuffer}` : stderrTail;
+      const match = opts.detectEarlyAbort(stream, chunk, scanText);
       if (match) {
         abortScheduled = true;
         earlyAbort = match;

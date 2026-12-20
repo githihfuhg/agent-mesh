@@ -1,7 +1,7 @@
 import { appendAttachmentsToPrompt, collectExternalAttachmentDirs } from "../attachments.ts";
 import { resolveBinary } from "../providers.ts";
 import type { RunRequest, RunResult, RunUsage } from "../types.ts";
-import { classifyRunResult, detectCliEarlyAbort, runSubprocess } from "./shared.ts";
+import { classifyRunResult, detectCliEarlyAbort, hasErrorValue, runSubprocess } from "./shared.ts";
 
 const ANSI_RE = /\x1B\[[0-9;]*[A-Za-z]/g;
 
@@ -40,9 +40,10 @@ function asObj(value: unknown): Record<string, unknown> | undefined {
     : undefined;
 }
 
-function extractAgyUsage(parsed: Record<string, unknown>): RunUsage | undefined {
-  const resultObj = asObj(parsed.result);
-  const rawUsage = asObj(parsed.usage) ?? asObj(resultObj?.usage);
+function buildAgyUsage(
+  rawUsage: Record<string, unknown> | undefined,
+  costUsd?: number,
+): RunUsage | undefined {
   const inputTokens = finiteNonNeg(rawUsage?.input_tokens) ?? finiteNonNeg(rawUsage?.inputTokens);
   const outputTokens =
     finiteNonNeg(rawUsage?.output_tokens) ?? finiteNonNeg(rawUsage?.outputTokens);
@@ -60,7 +61,6 @@ function extractAgyUsage(parsed: Record<string, unknown>): RunUsage | undefined 
     finiteNonNeg(rawUsage?.cache_creation_input_tokens);
   const totalTokensRaw =
     finiteNonNeg(rawUsage?.total_tokens) ?? finiteNonNeg(rawUsage?.totalTokens);
-  const costUsd = finiteNonNeg(parsed.total_cost_usd) ?? finiteNonNeg(resultObj?.total_cost_usd);
 
   // agy reports thinking_tokens inside output_tokens and cache_read inside input_tokens,
   // so fallback total must not re-add reasoningTokens or cacheReadTokens.
@@ -82,13 +82,43 @@ function extractAgyUsage(parsed: Record<string, unknown>): RunUsage | undefined 
     return undefined;
   }
 
-  return {
+  const usage: RunUsage = {
     ...(inputTokens !== undefined ? { inputTokens } : {}),
     ...(outputTokens !== undefined ? { outputTokens } : {}),
     ...(reasoningTokens !== undefined && reasoningTokens > 0 ? { reasoningTokens } : {}),
     ...(cacheReadTokens !== undefined && cacheReadTokens > 0 ? { cacheReadTokens } : {}),
     ...(cacheWriteTokens !== undefined && cacheWriteTokens > 0 ? { cacheWriteTokens } : {}),
     ...(computedTotal !== undefined && computedTotal > 0 ? { totalTokens: computedTotal } : {}),
+    ...(costUsd !== undefined ? { costUsd } : {}),
+  };
+  return Object.keys(usage).length > 0 ? usage : undefined;
+}
+
+export function extractAgyUsage(parsed: Record<string, unknown>): RunUsage | undefined {
+  const resultObj = asObj(parsed.result);
+  const rawUsage = asObj(parsed.usage) ?? asObj(resultObj?.usage);
+  const costUsd = finiteNonNeg(parsed.total_cost_usd) ?? finiteNonNeg(resultObj?.total_cost_usd);
+  return buildAgyUsage(rawUsage, costUsd);
+}
+
+function addRunUsage(acc: RunUsage | undefined, addition: RunUsage): RunUsage {
+  if (!acc) return addition;
+  const sumField = (a?: number, b?: number): number | undefined =>
+    a === undefined && b === undefined ? undefined : (a ?? 0) + (b ?? 0);
+  const inputTokens = sumField(acc.inputTokens, addition.inputTokens);
+  const outputTokens = sumField(acc.outputTokens, addition.outputTokens);
+  const reasoningTokens = sumField(acc.reasoningTokens, addition.reasoningTokens);
+  const cacheReadTokens = sumField(acc.cacheReadTokens, addition.cacheReadTokens);
+  const cacheWriteTokens = sumField(acc.cacheWriteTokens, addition.cacheWriteTokens);
+  const totalTokens = sumField(acc.totalTokens, addition.totalTokens);
+  const costUsd = sumField(acc.costUsd, addition.costUsd);
+  return {
+    ...(inputTokens !== undefined ? { inputTokens } : {}),
+    ...(outputTokens !== undefined ? { outputTokens } : {}),
+    ...(reasoningTokens !== undefined && reasoningTokens > 0 ? { reasoningTokens } : {}),
+    ...(cacheReadTokens !== undefined && cacheReadTokens > 0 ? { cacheReadTokens } : {}),
+    ...(cacheWriteTokens !== undefined && cacheWriteTokens > 0 ? { cacheWriteTokens } : {}),
+    ...(totalTokens !== undefined && totalTokens > 0 ? { totalTokens } : {}),
     ...(costUsd !== undefined ? { costUsd } : {}),
   };
 }
@@ -108,6 +138,168 @@ function isAgyFailureStatus(status: unknown): boolean {
   return typeof status === "string" && status.trim().length > 0 && !/^success$/i.test(status.trim());
 }
 
+function extractAgyEventErrorDetail(
+  obj: Record<string, unknown>,
+  resultObj: Record<string, unknown> | undefined,
+  stepUpdate: Record<string, unknown> | undefined,
+): string | undefined {
+  const direct =
+    extractAgyErrorDetail(obj) ??
+    extractAgyErrorDetail(resultObj) ??
+    extractAgyErrorDetail(stepUpdate);
+  if (direct) return direct;
+  if (obj.event === "error" && typeof obj.message === "string" && obj.message.trim()) {
+    return obj.message.trim();
+  }
+  if (
+    (obj.event === "error" || obj.type === "error") &&
+    typeof obj.message === "string" &&
+    obj.message.trim()
+  ) {
+    return obj.message.trim();
+  }
+  if (isAgyFailureStatus(obj.status)) return `agy status: ${String(obj.status)}`;
+  if (isAgyFailureStatus(resultObj?.status)) return `agy status: ${String(resultObj?.status)}`;
+  if (isAgyFailureStatus(stepUpdate?.status)) return `agy status: ${String(stepUpdate?.status)}`;
+  return undefined;
+}
+
+interface AgyEventAnalysis {
+  obj: Record<string, unknown>;
+  resultObj: Record<string, unknown> | undefined;
+  stepUpdate: Record<string, unknown> | undefined;
+  isError: boolean;
+  errorDetail?: string;
+  primaryText?: string;
+  deltaText?: string;
+  usage?: RunUsage;
+  hasAuthoritativeUsage: boolean;
+  stepUsage?: RunUsage;
+}
+
+function analyzeAgyEvent(obj: Record<string, unknown>): AgyEventAnalysis {
+  const resultObj = asObj(obj.result);
+  const stepUpdate = asObj(obj.step_update);
+  const isError =
+    obj.is_error === true ||
+    obj.type === "error" ||
+    obj.event === "error" ||
+    hasErrorValue(obj.error) ||
+    isAgyFailureStatus(obj.status) ||
+    resultObj?.is_error === true ||
+    hasErrorValue(resultObj?.error) ||
+    isAgyFailureStatus(resultObj?.status) ||
+    stepUpdate?.is_error === true ||
+    hasErrorValue(stepUpdate?.error) ||
+    isAgyFailureStatus(stepUpdate?.status);
+  const errorDetail = isError ? extractAgyEventErrorDetail(obj, resultObj, stepUpdate) : undefined;
+
+  let primaryText: string | undefined;
+  if (typeof obj.result === "string") {
+    primaryText = obj.result;
+  } else if (typeof resultObj?.response === "string") {
+    primaryText = resultObj.response;
+  } else if (typeof resultObj?.text === "string") {
+    primaryText = resultObj.text;
+  } else if (typeof obj.text === "string") {
+    primaryText = obj.text;
+  } else if (typeof obj.response === "string") {
+    primaryText = obj.response;
+  }
+  const deltaText =
+    typeof stepUpdate?.text_delta === "string" ? stepUpdate.text_delta : undefined;
+
+  const rawUsage = asObj(obj.usage) ?? asObj(resultObj?.usage);
+  const hasAuthoritativeUsage = rawUsage !== undefined;
+  const costUsd = finiteNonNeg(obj.total_cost_usd) ?? finiteNonNeg(resultObj?.total_cost_usd);
+  const usage = buildAgyUsage(rawUsage, costUsd);
+  const stepUsage = stepUpdate
+    ? buildAgyUsage(asObj(stepUpdate.usage), finiteNonNeg(stepUpdate.total_cost_usd))
+    : undefined;
+
+  return {
+    obj,
+    resultObj,
+    stepUpdate,
+    isError,
+    ...(errorDetail ? { errorDetail } : {}),
+    ...(primaryText !== undefined ? { primaryText } : {}),
+    ...(deltaText !== undefined ? { deltaText } : {}),
+    ...(usage ? { usage } : {}),
+    hasAuthoritativeUsage,
+    ...(stepUsage ? { stepUsage } : {}),
+  };
+}
+
+function usageHasTokenFields(usage: RunUsage | undefined): boolean {
+  return Boolean(
+    usage &&
+      (usage.inputTokens !== undefined ||
+        usage.outputTokens !== undefined ||
+        usage.reasoningTokens !== undefined ||
+        usage.cacheReadTokens !== undefined ||
+        usage.cacheWriteTokens !== undefined ||
+        usage.totalTokens !== undefined),
+  );
+}
+
+function aggregateAgyAnalyses(analyses: AgyEventAnalysis[]): {
+  text: string;
+  usage?: RunUsage;
+  isError: boolean;
+  errorText?: string;
+} {
+  const primaryChunks: string[] = [];
+  const deltaChunks: string[] = [];
+  const errors: string[] = [];
+  let isError = false;
+  let lastUsage: RunUsage | undefined;
+  let stepUsage: RunUsage | undefined;
+  let sawAuthoritativeUsage = false;
+
+  for (const analysis of analyses) {
+    if (analysis.isError) {
+      isError = true;
+      if (analysis.errorDetail) errors.push(analysis.errorDetail);
+    }
+    if (analysis.primaryText !== undefined) primaryChunks.push(analysis.primaryText);
+    if (analysis.deltaText !== undefined) deltaChunks.push(analysis.deltaText);
+    if (analysis.hasAuthoritativeUsage) sawAuthoritativeUsage = true;
+    if (analysis.usage) {
+      // Merge so a cost-only trailing event cannot erase earlier token fields.
+      lastUsage = lastUsage ? { ...lastUsage, ...analysis.usage } : analysis.usage;
+    }
+    if (analysis.stepUsage) {
+      stepUsage = addRunUsage(stepUsage, analysis.stepUsage);
+    }
+  }
+
+  // Join before trimming so spacing between streamed deltas is preserved.
+  const primaryText = primaryChunks.join("").trim();
+  const deltaText = deltaChunks.join("").trim();
+  const text = primaryText || deltaText;
+
+  let usage: RunUsage | undefined;
+  if (sawAuthoritativeUsage && lastUsage) {
+    usage = usageHasTokenFields(lastUsage)
+      ? lastUsage
+      : stepUsage
+        ? { ...stepUsage, ...lastUsage }
+        : lastUsage;
+  } else if (stepUsage) {
+    usage = lastUsage ? { ...stepUsage, ...lastUsage } : stepUsage;
+  } else {
+    usage = lastUsage;
+  }
+
+  return {
+    text,
+    ...(usage ? { usage } : {}),
+    isError,
+    ...(errors.length > 0 ? { errorText: errors.join("\n") } : {}),
+  };
+}
+
 export function parseAgyJsonOutput(stdout: string): {
   text: string;
   usage?: RunUsage;
@@ -120,94 +312,42 @@ export function parseAgyJsonOutput(stdout: string): {
   if (!trimmed) return { text: "", isError: false };
 
   try {
-    const parsed = JSON.parse(trimmed) as Record<string, unknown>;
-    const resultObj = asObj(parsed.result);
-    const text =
-      typeof parsed.result === "string"
-        ? parsed.result
-        : typeof resultObj?.response === "string"
-          ? resultObj.response
-          : typeof resultObj?.text === "string"
-            ? resultObj.text
-            : typeof parsed.text === "string"
-              ? parsed.text
-              : typeof parsed.response === "string"
-                ? parsed.response
-                : "";
-    const isError =
-      parsed.is_error === true ||
-      parsed.error !== undefined ||
-      isAgyFailureStatus(parsed.status) ||
-      resultObj?.is_error === true ||
-      resultObj?.error !== undefined ||
-      isAgyFailureStatus(resultObj?.status);
-    const errorText =
-      extractAgyErrorDetail(parsed) ??
-      extractAgyErrorDetail(resultObj) ??
-      (isError && typeof parsed.status === "string" ? `agy status: ${parsed.status}` : undefined);
-    const usage = extractAgyUsage(parsed);
-
+    const rawParsed: unknown = JSON.parse(trimmed);
+    const parsed = asObj(rawParsed);
+    if (!parsed) {
+      return { text: "", isError: false, sawJson: true, raw: rawParsed };
+    }
+    const aggregated = aggregateAgyAnalyses([analyzeAgyEvent(parsed)]);
     return {
-      text,
-      ...(usage ? { usage } : {}),
-      isError,
-      ...(errorText ? { errorText } : {}),
+      text: aggregated.text,
+      ...(aggregated.usage ? { usage: aggregated.usage } : {}),
+      isError: aggregated.isError,
+      ...(aggregated.errorText ? { errorText: aggregated.errorText } : {}),
       sawJson: true,
-      raw: parsed,
+      raw: rawParsed,
     };
   } catch {
     // Support stream-json NDJSON fallback
     const lines = trimmed.split(/\r?\n/);
-    const chunks: string[] = [];
-    const errors: string[] = [];
     const events: unknown[] = [];
-    let isError = false;
-    let lastUsage: RunUsage | undefined;
+    const analyses: AgyEventAnalysis[] = [];
     for (const line of lines) {
       try {
-        const obj = JSON.parse(line) as Record<string, unknown>;
-        events.push(obj);
-        const resultObj = asObj(obj.result);
-        const eventError =
-          obj.is_error === true ||
-          obj.type === "error" ||
-          obj.error !== undefined ||
-          isAgyFailureStatus(obj.status) ||
-          resultObj?.is_error === true ||
-          resultObj?.error !== undefined ||
-          isAgyFailureStatus(resultObj?.status);
-        if (eventError) {
-          isError = true;
-          const detail =
-            extractAgyErrorDetail(obj) ??
-            extractAgyErrorDetail(resultObj) ??
-            (isAgyFailureStatus(obj.status)
-              ? `agy status: ${String(obj.status)}`
-              : isAgyFailureStatus(resultObj?.status)
-                ? `agy status: ${String(resultObj?.status)}`
-                : undefined);
-          if (detail) errors.push(detail);
-        }
-        if (typeof obj.result === "string") chunks.push(obj.result);
-        else if (typeof resultObj?.response === "string") chunks.push(resultObj.response);
-        else if (typeof resultObj?.text === "string") chunks.push(resultObj.text);
-        else if (typeof obj.response === "string") chunks.push(obj.response);
-        else if (typeof obj.text === "string") chunks.push(obj.text);
-        const u = extractAgyUsage(obj);
-        if (u) {
-          // Merge so a cost-only trailing event cannot erase an earlier token breakdown.
-          lastUsage = lastUsage ? { ...lastUsage, ...u } : u;
-        }
+        const parsedLine: unknown = JSON.parse(line);
+        events.push(parsedLine);
+        const obj = asObj(parsedLine);
+        if (obj) analyses.push(analyzeAgyEvent(obj));
       } catch {
         // Ignore non-JSON lines.
       }
     }
     if (events.length > 0) {
+      const aggregated = aggregateAgyAnalyses(analyses);
       return {
-        text: chunks.join("").trim(),
-        ...(lastUsage ? { usage: lastUsage } : {}),
-        isError,
-        ...(errors.length > 0 ? { errorText: errors.join("\n") } : {}),
+        text: aggregated.text,
+        ...(aggregated.usage ? { usage: aggregated.usage } : {}),
+        isError: aggregated.isError,
+        ...(aggregated.errorText ? { errorText: aggregated.errorText } : {}),
         sawJson: true,
         raw: events,
       };
@@ -246,7 +386,7 @@ export function buildAntigravityRunArgs(
   req: Pick<RunRequest, "prompt" | "cwd" | "target" | "readOnly" | "attachments">,
 ): string[] {
   const finalPrompt = appendAttachmentsToPrompt(req.prompt, req.attachments);
-  const args = [binary, "-p", finalPrompt, "--output-format", "json"];
+  const args = [binary, "-p", finalPrompt, "--output-format", "stream-json"];
 
   if (req.target.model) {
     args.push("--model", req.target.model);

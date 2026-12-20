@@ -183,7 +183,7 @@ describe("MCP server per-chat isolation and global dashboard", () => {
       },
       runsStore,
     );
-    appendLiveRunChunk(chatARun.id, "codex", "Chat A secret log output", "stdout", runsStore);
+    appendLiveRunChunk(chatARun.id, "codex", "Chat A secret log output\n", "stdout", runsStore);
 
     chatBRun = createLiveRun(
       {
@@ -198,7 +198,7 @@ describe("MCP server per-chat isolation and global dashboard", () => {
       },
       runsStore,
     );
-    appendLiveRunChunk(chatBRun.id, "opencode", "Chat B secret log output", "stdout", runsStore);
+    appendLiveRunChunk(chatBRun.id, "opencode", "Chat B secret log output\n", "stdout", runsStore);
 
     unassignedRun = createLiveRun(
       {

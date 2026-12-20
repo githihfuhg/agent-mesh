@@ -192,11 +192,12 @@ export async function runClaude(req: RunRequest): Promise<RunResult> {
   const args = buildClaudeRunArgs(binary, req, tempMcpPath);
 
   try {
+    // claude uses non-streaming `--output-format json`, which buffers all stdout until the
+    // entire turn finishes. A startup/inactivity stall watchdog would falsely kill normal
+    // long-running Claude tasks, so rely on the overall timeoutMs instead.
     const res = await runSubprocess(args, {
       cwd: req.cwd,
       timeoutMs,
-      ...(req.startupTimeoutMs ? { startupTimeoutMs: req.startupTimeoutMs } : {}),
-      ...(req.inactivityTimeoutMs ? { inactivityTimeoutMs: req.inactivityTimeoutMs } : {}),
       detectEarlyAbort: (stream, chunk, recent) =>
         detectCliEarlyAbort("claude", stream, chunk, recent),
       ...(req.onOutputChunk
@@ -235,11 +236,7 @@ export async function runClaude(req: RunRequest): Promise<RunResult> {
     const error = res.earlyAbort
       ? combinedErrors || res.earlyAbort.reason
       : res.timedOut
-        ? res.stallKind === "startup"
-          ? `claude produced no output within ${Math.round((req.startupTimeoutMs ?? timeoutMs) / 1000)}s (startup stall)`
-          : res.stallKind === "inactivity"
-            ? `claude stalled with no output for ${Math.round((req.inactivityTimeoutMs ?? timeoutMs) / 1000)}s`
-            : `claude timed out after ${timeoutMs}ms`
+        ? `claude timed out after ${timeoutMs}ms`
         : !classified.ok
           ? combinedErrors || (parsed.isError ? parsed.text : `claude exited with code ${res.exitCode}`)
           : undefined;

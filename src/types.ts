@@ -267,6 +267,7 @@ export interface RunRequest {
   prompt: string;
   cwd: string;
   target: RunnerTarget;
+  runId?: string;
   readOnly?: boolean;
   timeoutMs?: number;
   startupTimeoutMs?: number;

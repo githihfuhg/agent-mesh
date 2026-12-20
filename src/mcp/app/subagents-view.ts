@@ -1,3 +1,5 @@
+import { formatPoolShortLabel, poolIdForTarget } from "../../quota-pools.ts";
+import type { QuotaPoolId, RunnerKind } from "../../types.ts";
 import {
   buildSnapshotArgs,
   canAttachRunToChat,
@@ -184,6 +186,89 @@ export function formatTokensTooltip(usage?: RunUsage, runner?: string): string {
 export function shortModel(run: Pick<LiveRunRecord, "runner" | "model" | "variant">): string {
   const model = run.model ? run.model.replace(/^[^/]+\//, "") : run.runner;
   return run.variant ? `${model}#${run.variant}` : model;
+}
+
+type FallbackTraceItem = NonNullable<LiveRunRecord["fallbackTrace"]>[number];
+
+function formatFallbackPoolShort(poolId: string): string {
+  return formatPoolShortLabel(poolId as QuotaPoolId);
+}
+
+function fallbackErrorTag(entry: FallbackTraceItem): string {
+  return entry.errorKind === "rate_limited" ? "429" : entry.errorKind || "err";
+}
+
+export function formatFallbackBadge(run: LiveRunRecord): string {
+  if (!run.fallbackUsed) return "";
+  const trace = run.fallbackTrace;
+  if (!trace || trace.length === 0) {
+    return `fallback #${run.attempt}`;
+  }
+  const spillover = trace.find((t) => t.outcome === "spillover");
+  const okEntry = trace.find((t) => t.outcome === "ok");
+
+  // A terminal run with no successful attempt exhausted the fallback chain: never reuse the
+  // last failed/skipped hop as a fake "→ destination".
+  if (run.status !== "running" && !okEntry) {
+    const failedCount = trace.filter((t) => t.outcome === "failed").length;
+    const skippedCount = trace.filter((t) => t.outcome === "skipped").length;
+    const counts = `${failedCount} failed${skippedCount > 0 ? `, ${skippedCount} skipped` : ""}`;
+    return `${spillover ? "spillover exhausted" : "fallback exhausted"}: ${counts}`;
+  }
+
+  // While a later fallback candidate is actively running, trace only contains the failed
+  // hops before it. Resolve the destination from the live run itself, not the last trace entry.
+  const runningTarget =
+    run.status === "running"
+      ? {
+          poolId: poolIdForTarget({
+            runner: run.runner as RunnerKind,
+            ...(run.model ? { model: run.model } : {}),
+          }),
+          ...(run.model ? { model: run.model } : {}),
+        }
+      : undefined;
+  const active = okEntry ?? runningTarget ?? trace[trace.length - 1];
+  if (!active) return `fallback #${run.attempt}`;
+
+  if (spillover) {
+    return `spillover: ${formatFallbackPoolShort(spillover.poolId)} → ${formatFallbackPoolShort(active.poolId)}`;
+  }
+
+  const okIdx = okEntry ? trace.indexOf(okEntry) : -1;
+  const failures = (okIdx >= 0 ? trace.slice(0, okIdx) : trace).filter(
+    (t) => t.outcome === "failed" || t.outcome === "skipped",
+  );
+  if (failures.length === 0) return `fallback #${run.attempt}`;
+
+  const activePoolId = active.poolId;
+  const activeModel = "model" in active ? active.model : undefined;
+  const labelsFor = (entry: { poolId: string; model?: string }) => {
+    const crossesPools = entry.poolId !== activePoolId;
+    return {
+      fromLabel: crossesPools
+        ? formatFallbackPoolShort(entry.poolId)
+        : (entry.model ?? formatFallbackPoolShort(entry.poolId)),
+      toLabel: crossesPools
+        ? formatFallbackPoolShort(activePoolId)
+        : (activeModel ?? formatFallbackPoolShort(activePoolId)),
+    };
+  };
+
+  const first = failures[0]!;
+  const firstTag = fallbackErrorTag(first);
+  const { fromLabel, toLabel } = labelsFor(first);
+  if (failures.length === 1) {
+    return `fallback: ${fromLabel} (${firstTag}) → ${toLabel}`;
+  }
+
+  const allSamePoolAndTag = failures.every(
+    (t) => t.poolId === first.poolId && fallbackErrorTag(t) === firstTag,
+  );
+  if (allSamePoolAndTag) {
+    return `fallback: ${fromLabel} (${firstTag} ×${failures.length}) → ${toLabel}`;
+  }
+  return `fallback: ${fromLabel} (${firstTag}) +${failures.length - 1} → ${toLabel}`;
 }
 
 export function statusLabel(status: LiveRunRecord["status"]): string {
@@ -797,54 +882,6 @@ export function createSubagentsView(
     }
   }
 
-  function formatPoolShort(poolId: string): string {
-    switch (poolId) {
-      case "antigravity:gemini":
-        return "AG-Gem";
-      case "antigravity:third-party":
-        return "AG-3P";
-      case "opencode:go":
-        return "OC-Go";
-      case "opencode:zen":
-        return "OC-Zen";
-      case "codex":
-        return "Codex";
-      case "claude":
-        return "Claude";
-      case "ollama":
-        return "Ollama";
-      default:
-        return poolId;
-    }
-  }
-
-  function formatFallbackBadge(run: LiveRunRecord): string {
-    if (!run.fallbackUsed) return "";
-    const trace = run.fallbackTrace;
-    if (!trace || trace.length === 0) {
-      return `fallback #${run.attempt}`;
-    }
-    const spillover = trace.find((t) => t.outcome === "spillover");
-    const failed = trace.find((t) => t.outcome === "failed" || t.outcome === "skipped");
-    const active = trace.find((t) => t.outcome === "ok") ?? trace[trace.length - 1];
-    if (spillover && active) {
-      return `spillover: ${formatPoolShort(spillover.poolId)} → ${formatPoolShort(active.poolId)}`;
-    }
-    if (failed && active) {
-      const tag = failed.errorKind === "rate_limited" ? "429" : failed.errorKind || "err";
-      const fromLabel =
-        failed.poolId !== active.poolId
-          ? formatPoolShort(failed.poolId)
-          : (failed.model ?? formatPoolShort(failed.poolId));
-      const toLabel =
-        failed.poolId !== active.poolId
-          ? formatPoolShort(active.poolId)
-          : (active.model ?? formatPoolShort(active.poolId));
-      return `fallback: ${fromLabel} (${tag}) → ${toLabel}`;
-    }
-    return `fallback #${run.attempt}`;
-  }
-
   function syncQuotaBar(budgets: PoolBudgetView[] | undefined) {
     const items = (budgets ?? []).filter(
       (b) =>
@@ -872,7 +909,7 @@ export function createSubagentsView(
     const frag = document.createDocumentFragment();
     for (const b of items) {
       const pill = el("span", "chip");
-      const label = formatPoolShort(b.poolId);
+      const label = formatFallbackPoolShort(b.poolId);
       let detail: string;
       if (b.state === "cooldown" && b.cooldownUntil && b.cooldownUntil > now) {
         const mins = Math.max(1, Math.ceil((b.cooldownUntil - now) / 60_000));

@@ -12,6 +12,7 @@ import {
 } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { activeRunsPath, chatRunsDir, runLogsDir } from "./paths.ts";
+import { hasErrorValue } from "./runners/shared.ts";
 import type {
   ChatSummary,
   ChatTitlesMap,
@@ -27,6 +28,7 @@ const MAX_STORED_CHATS = 40;
 const MAX_STORED_LOGS = 200;
 const MAX_TAIL_CHARS = 3_500;
 const MAX_RESULT_PREVIEW_CHARS = 8_000;
+const MAX_PENDING_STDOUT_LINE_CHARS = 65_536;
 const STALE_RUNNING_MS = 30 * 60_000;
 const FILE_LOCK_TIMEOUT_MS = 500;
 const FILE_LOCK_STALE_MS = 10_000;
@@ -173,6 +175,10 @@ function trimRunsForStorage(runs: LiveRunRecord[]): LiveRunRecord[] {
       remainingInactiveBudget--;
     }
   }
+  const keptIds = new Set(kept.map((r) => r.id));
+  for (const run of runs) {
+    if (!keptIds.has(run.id)) stdoutLineBuffers.delete(run.id);
+  }
   return kept;
 }
 
@@ -228,6 +234,9 @@ function pruneOldChatFiles(chatsDir: string): void {
         if (fresh === null || fresh.some((r) => r.status === "running")) {
           return;
         }
+        for (const run of fresh) {
+          stdoutLineBuffers.delete(run.id);
+        }
         rmSync(old.full, { force: true });
       });
     }
@@ -272,6 +281,7 @@ function pruneOldLogs(logsDir: string, activeIds: ReadonlySet<string>): void {
       .filter((e) => !e.active)
       .sort((a, b) => b.mtimeMs - a.mtimeMs);
     for (const old of inactive.slice(inactiveBudget)) {
+      stdoutLineBuffers.delete(old.id);
       rmSync(old.full, { force: true });
     }
   } catch {
@@ -302,6 +312,59 @@ function findOwningRunFilePath(id: string, opts?: LiveRunsStoreOptions): string 
 
 function asRecord(v: unknown): Record<string, unknown> | null {
   return v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
+}
+
+const JSON_STREAMING_RUNNERS: ReadonlySet<RunnerKind> = new Set([
+  "opencode",
+  "codex",
+  "antigravity",
+]);
+
+const AGY_TOOL_HINT_KEYS = [
+  "Path",
+  "path",
+  "CommandLine",
+  "command",
+  "query",
+  "SearchPath",
+  "DirectoryPath",
+  "Url",
+] as const;
+
+function extractAgyToolHint(stepUpdate: Record<string, unknown>): string {
+  const toolInfo = asRecord(stepUpdate.tool_info);
+  const params = asRecord(toolInfo?.parameters);
+  if (!params) return "";
+  for (const key of AGY_TOOL_HINT_KEYS) {
+    const value = params[key];
+    if (typeof value !== "string") continue;
+    const trimmed = value.trim();
+    if (!trimmed) continue;
+    return trimmed.length > 80 ? `${trimmed.slice(0, 79)}…` : trimmed;
+  }
+  return "";
+}
+
+function extractLiveErrorDetail(obj: Record<string, unknown> | null | undefined): string {
+  if (!obj) return "error";
+  const rawError = obj.error;
+  if (typeof rawError === "string" && rawError.trim()) return rawError.trim();
+  const errorObj = asRecord(rawError);
+  if (typeof errorObj?.message === "string" && errorObj.message.trim()) {
+    return errorObj.message.trim();
+  }
+  if (typeof obj.message === "string" && obj.message.trim()) return obj.message.trim();
+  if (typeof obj.status === "string" && obj.status.trim()) return obj.status.trim();
+  return "error";
+}
+
+function isLiveErrorEnvelope(obj: Record<string, unknown>): boolean {
+  if (obj.is_error === true || hasErrorValue(obj.error)) return true;
+  return (
+    typeof obj.status === "string" &&
+    obj.status.trim().length > 0 &&
+    !/^success$/i.test(obj.status.trim())
+  );
 }
 
 /**
@@ -385,6 +448,53 @@ export function formatLiveChunk(
         out.push("-- turn completed");
       }
       continue;
+    }
+
+    if (runner === "antigravity") {
+      const event = typeof ev.event === "string" ? ev.event : "";
+      if (event === "init") continue;
+      if (event === "step_update") {
+        const stepUpdate = asRecord(ev.step_update);
+        if (!stepUpdate) continue;
+        if (stepUpdate.is_error === true || hasErrorValue(stepUpdate.error)) {
+          out.push(`[error] ${extractLiveErrorDetail(stepUpdate)}`);
+          continue;
+        }
+        const stepType = typeof stepUpdate.step_type === "string" ? stepUpdate.step_type : "";
+        const state = typeof stepUpdate.state === "string" ? stepUpdate.state.trim() : "";
+        if (stepType === "tool" && typeof stepUpdate.tool_name === "string" && stepUpdate.tool_name.trim()) {
+          const hint = extractAgyToolHint(stepUpdate);
+          out.push(
+            `> ${stepUpdate.tool_name.trim()}${hint ? ` ${hint}` : ""}${state ? ` [${state.toLowerCase()}]` : ""}`,
+          );
+        } else if (stepType === "agent_response" && state.toUpperCase() === "DONE") {
+          const durationSeconds = stepUpdate.duration_seconds;
+          if (typeof durationSeconds === "number" && Number.isFinite(durationSeconds)) {
+            out.push(`-- step finished (${durationSeconds}s)`);
+          } else {
+            out.push("-- step finished (agent_response)");
+          }
+        }
+        continue;
+      }
+      if (event === "result") {
+        const resultObj = asRecord(ev.result);
+        if (resultObj) {
+          if (isLiveErrorEnvelope(resultObj)) {
+            out.push(`[error] ${extractLiveErrorDetail(resultObj)}`);
+          } else if (typeof resultObj.response === "string" && resultObj.response.trim()) {
+            out.push(resultObj.response.trim());
+          } else if (typeof resultObj.text === "string" && resultObj.text.trim()) {
+            out.push(resultObj.text.trim());
+          }
+          continue;
+        }
+      }
+      if (event === "error") {
+        out.push(`[error] ${extractLiveErrorDetail(ev)}`);
+        continue;
+      }
+      // Unknown/unwrapped event shapes fall through to the generic single-JSON handling below.
     }
 
     // Antigravity / Claude / generic JSON
@@ -508,14 +618,13 @@ export function updateLiveRun(
   });
 }
 
-export function appendLiveRunChunk(
+const stdoutLineBuffers = new Map<string, { runner: RunnerKind; text: string }>();
+
+function commitFormattedLiveRunChunk(
   id: string,
-  runner: RunnerKind,
-  rawChunk: string,
-  stream: "stdout" | "stderr",
+  formatted: string,
   opts?: LiveRunsStoreOptions,
 ): void {
-  const formatted = formatLiveChunk(runner, rawChunk, stream);
   if (!formatted) return;
 
   const logsDir = opts?.logsDir ?? runLogsDir();
@@ -543,6 +652,68 @@ export function appendLiveRunChunk(
   });
 }
 
+function capPendingStdoutLine(text: string): string {
+  return text.length > MAX_PENDING_STDOUT_LINE_CHARS
+    ? text.slice(text.length - MAX_PENDING_STDOUT_LINE_CHARS)
+    : text;
+}
+
+export function resetLiveRunStdoutBuffer(
+  id: string,
+  opts?: { flush?: boolean; runner?: RunnerKind; store?: LiveRunsStoreOptions },
+): void {
+  const buffered = stdoutLineBuffers.get(id);
+  stdoutLineBuffers.delete(id);
+  if (!opts?.flush || !buffered || !buffered.text) return;
+  const runner = opts.runner ?? buffered.runner;
+  const formatted = formatLiveChunk(runner, buffered.text, "stdout");
+  if (formatted) commitFormattedLiveRunChunk(id, formatted, opts.store);
+}
+
+export function flushLiveRunStdoutBuffer(
+  id: string,
+  opts?: { runner?: RunnerKind; store?: LiveRunsStoreOptions },
+): void {
+  resetLiveRunStdoutBuffer(id, { ...opts, flush: true });
+}
+
+function flushBufferedStdoutLine(id: string, opts?: LiveRunsStoreOptions): void {
+  flushLiveRunStdoutBuffer(id, { store: opts });
+}
+
+export function appendLiveRunChunk(
+  id: string,
+  runner: RunnerKind,
+  rawChunk: string,
+  stream: "stdout" | "stderr",
+  opts?: LiveRunsStoreOptions,
+): void {
+  let chunkToFormat = rawChunk;
+  if (stream === "stdout" && JSON_STREAMING_RUNNERS.has(runner)) {
+    const buffered = stdoutLineBuffers.get(id);
+    const combined = (buffered?.text ?? "") + rawChunk;
+    const lastNewline = combined.lastIndexOf("\n");
+    if (lastNewline === -1) {
+      if (combined) {
+        stdoutLineBuffers.set(id, { runner, text: capPendingStdoutLine(combined) });
+      } else {
+        stdoutLineBuffers.delete(id);
+      }
+      return;
+    }
+    chunkToFormat = combined.slice(0, lastNewline + 1);
+    const remainder = combined.slice(lastNewline + 1);
+    if (remainder) {
+      stdoutLineBuffers.set(id, { runner, text: capPendingStdoutLine(remainder) });
+    } else {
+      stdoutLineBuffers.delete(id);
+    }
+  }
+
+  const formatted = formatLiveChunk(runner, chunkToFormat, stream);
+  commitFormattedLiveRunChunk(id, formatted, opts);
+}
+
 export function finishLiveRun(
   id: string,
   outcome: {
@@ -562,6 +733,7 @@ export function finishLiveRun(
   },
   opts?: LiveRunsStoreOptions,
 ): LiveRunRecord | null {
+  flushBufferedStdoutLine(id, opts);
   const logsDir = opts?.logsDir ?? runLogsDir();
   const nowIso = new Date().toISOString();
   const logPath = join(logsDir, `${id}.log`);
@@ -627,6 +799,7 @@ function loadAndNormalizeRunsFile(path: string, now: number): LiveRunRecord[] {
     const normalized = fresh.map((run) => {
       if (isRunStale(run, now)) {
         mutated = true;
+        stdoutLineBuffers.delete(run.id);
         return {
           ...run,
           status: "failed" as const,

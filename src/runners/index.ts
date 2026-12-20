@@ -30,6 +30,7 @@ import {
   appendLiveRunChunk,
   createLiveRun,
   finishLiveRun,
+  resetLiveRunStdoutBuffer,
   updateLiveRun,
   type LiveRunsStoreOptions,
 } from "../runs.ts";
@@ -578,7 +579,9 @@ export async function executeWithFallback(opts: {
       }
 
       let result: RunResult;
+      let attemptSucceeded = false;
       try {
+        if (liveRunId) resetLiveRunStdoutBuffer(liveRunId);
         ensureLiveRun(target);
         if (liveRunId && (executionCount > 1 || fallbackUsed)) {
           updateLiveRun(
@@ -621,6 +624,7 @@ export async function executeWithFallback(opts: {
             ? { attachments: opts.attachments }
             : {}),
           ...(inherited.portableMcp.length > 0 ? { mcpServers: inherited.portableMcp } : {}),
+          ...(liveRunId ? { runId: liveRunId } : {}),
           ...(liveRunId
             ? {
                 onOutputChunk: (chunk, stream) =>
@@ -628,6 +632,7 @@ export async function executeWithFallback(opts: {
               }
             : {}),
         });
+        attemptSucceeded = result.ok;
 
         // Persist cooldown/auth/success BEFORE releasing the slot so waiting runs see updated health immediately.
         if (result.ok) {
@@ -641,6 +646,15 @@ export async function executeWithFallback(opts: {
           }
         }
       } finally {
+        if (liveRunId) {
+          // Flush a completed attempt's tail so it is visible; discard failed/timed-out
+          // partial lines so they can never concatenate with the next attempt's JSON line.
+          resetLiveRunStdoutBuffer(liveRunId, {
+            flush: attemptSucceeded,
+            runner: target.runner,
+            store: effectiveRunsStore,
+          });
+        }
         clearInterval(heartbeatTimer);
         releaseSlot(lease.slotId, {
           ...(effectiveSlotsPath ? { slotsPath: effectiveSlotsPath } : {}),

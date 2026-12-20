@@ -1,5 +1,6 @@
 import { appendAttachmentsToPrompt } from "../attachments.ts";
 import { resolveBinary, resolveOpenCodeGoogleModel } from "../providers.ts";
+import { resetLiveRunStdoutBuffer } from "../runs.ts";
 import type { RunRequest, RunResult, RunUsage } from "../types.ts";
 import { classifyRunResult, detectCliEarlyAbort, runSubprocess } from "./shared.ts";
 
@@ -353,6 +354,11 @@ export async function runOpenCode(req: RunRequest): Promise<RunResult> {
 
   const timeoutMs = req.timeoutMs ?? req.target.timeoutMs ?? 900_000;
   const args = buildOpenCodeRunArgs(binary, req, true);
+  const resetAttemptOutputBuffer = () => {
+    if (req.onOutputChunk && req.runId) {
+      resetLiveRunStdoutBuffer(req.runId);
+    }
+  };
 
   const bridgeServers = (req.mcpServers ?? []).filter(
     (s) => s.portable && !s.excluded && s.name !== "agent-mesh" && s.source !== "opencode",
@@ -430,6 +436,7 @@ export async function runOpenCode(req: RunRequest): Promise<RunResult> {
       req.target.model &&
       /variant unavailable/i.test(combinedErrors)
     ) {
+      resetAttemptOutputBuffer();
       const retryArgs = buildOpenCodeRunArgs(binary, req, false);
       const remainingTimeout = Math.max(5_000, timeoutMs - res.durationMs);
       const retryRes = await runSubprocess(retryArgs, {
@@ -465,6 +472,7 @@ export async function runOpenCode(req: RunRequest): Promise<RunResult> {
         ? resolveOpenCodeGoogleModel(req.target.model, discovered.models)
         : undefined;
       if (resolvedModel && resolvedModel !== req.target.model) {
+        resetAttemptOutputBuffer();
         const retryArgs = buildOpenCodeRunArgs(
           binary,
           {

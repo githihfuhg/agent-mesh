@@ -88,7 +88,7 @@ describe("live subagent run tracking and streaming", () => {
     appendLiveRunChunk(
       created.id,
       "opencode",
-      JSON.stringify({ type: "text", part: { text: "Editing retry.ts..." } }),
+      `${JSON.stringify({ type: "text", part: { text: "Editing retry.ts..." } })}\n`,
       "stdout",
       store,
     );
@@ -195,7 +195,7 @@ describe("live subagent run tracking and streaming", () => {
     appendLiveRunChunk(
       alpha.id,
       "opencode",
-      JSON.stringify({ type: "text", part: { text: "Alpha secret output" } }),
+      `${JSON.stringify({ type: "text", part: { text: "Alpha secret output" } })}\n`,
       "stdout",
       { ...store, chatId: "chat-alpha" },
     );
@@ -225,10 +225,10 @@ describe("live subagent run tracking and streaming", () => {
     appendLiveRunChunk(
       beta.id,
       "codex",
-      JSON.stringify({
+      `${JSON.stringify({
         type: "item.completed",
         item: { type: "agent_message", text: "Beta confidential log" },
-      }),
+      })}\n`,
       "stdout",
       { ...store, chatId: "chat-beta" },
     );
@@ -522,7 +522,7 @@ describe("live subagent run tracking and streaming", () => {
     appendLiveRunChunk(
       olderRunning.id,
       "opencode",
-      JSON.stringify({ type: "text", part: { text: "Still alive!" } }),
+      `${JSON.stringify({ type: "text", part: { text: "Still alive!" } })}\n`,
       "stdout",
       { ...store, chatId },
     );
@@ -593,7 +593,7 @@ describe("live subagent run tracking and streaming", () => {
     appendLiveRunChunk(
       activeRun.id,
       "opencode",
-      JSON.stringify({ type: "text", part: { text: "Important active log line" } }),
+      `${JSON.stringify({ type: "text", part: { text: "Important active log line" } })}\n`,
       "stdout",
       { ...store, chatId: "chat-active-log" },
     );

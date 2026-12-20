@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { defaultQuotaPolicyConfig } from "../src/config.ts";
+import { listLiveRuns } from "../src/runs.ts";
 import { executeWithFallback } from "../src/runners/index.ts";
 import { detectCliEarlyAbort, runSubprocess } from "../src/runners/shared.ts";
 import { releaseSlot, tryAcquireSlot } from "../src/slots.ts";
@@ -343,6 +344,76 @@ describe("streaming fast-fail & spillover/queue fallback", () => {
       expect(res.result.ok).toBe(false);
       expect(res.result.errorKind).toBe("rate_limited");
       expect(res.result.error).toContain("All targets exhausted or cooling down");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("cross-attempt partial stdout is isolated before the next fallback attempt", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "agent-mesh-attempt-buffer-"));
+    try {
+      const runsStore = {
+        runsPath: join(dir, "active-runs.json"),
+        logsDir: join(dir, "logs"),
+      };
+      let calls = 0;
+      const res = await executeWithFallback({
+        op: "delegate",
+        role: "coder_routine",
+        prompt: "Stream isolation",
+        cwd: dir,
+        inheritContext: false,
+        config: makeTestConfig(),
+        quotaPath: join(dir, "quota.json"),
+        ledgerFilePath: join(dir, "ledger.jsonl"),
+        runsStore,
+        trackLiveRun: true,
+        runTargetFn: async (req) => {
+          calls += 1;
+          if (calls === 1) {
+            req.onOutputChunk?.(
+              '{"event":"result","result":{"status":"SUCCESS","response":"PARTIAL',
+              "stdout",
+            );
+            return {
+              ok: false,
+              runner: req.target.runner,
+              model: req.target.model,
+              output: "",
+              durationMs: 10,
+              exitCode: 1,
+              rateLimited: false,
+              errorKind: "execution_error",
+              error: "first attempt failed",
+            };
+          }
+          req.onOutputChunk?.(
+            `${JSON.stringify({
+              event: "result",
+              result: { status: "SUCCESS", response: "Second attempt clean" },
+            })}\n`,
+            "stdout",
+          );
+          return {
+            ok: true,
+            runner: req.target.runner,
+            model: req.target.model,
+            output: "Second attempt clean",
+            durationMs: 10,
+            exitCode: 0,
+            rateLimited: false,
+            errorKind: "none",
+          };
+        },
+      });
+
+      expect(res.result.ok).toBe(true);
+      expect(calls).toBe(2);
+      const run = listLiveRuns(runsStore).find((r) => r.id === res.runId);
+      const tail = run?.logTail ?? "";
+      expect(tail).toContain("Second attempt clean");
+      expect(tail).not.toContain("PARTIAL");
+      expect(tail).not.toContain('"event":"result"');
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
