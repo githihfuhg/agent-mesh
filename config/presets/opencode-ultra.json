@@ -1,7 +1,7 @@
 {
   "id": "opencode-ultra",
   "name": "OpenCode + Google AI Ultra + Go",
-  "description": "Native OpenCode CLI & Desktop setup powered by Google AI Ultra (Gemini 4 Neon/Hydrogen) + OpenCode Go ZDR (DeepSeek V4.1 Flash). Compiles all roles & tiers to native OpenCode subagents (@mesh-*) with Codex GPT-6.2 Sol strictly read-only as fallback reviewer.",
+  "description": "Native OpenCode CLI & Desktop setup powered by Google AI Ultra (Gemini 4 Neon and Gemini Helium) + OpenCode Go ZDR (DeepSeek V4.1 Flash). Compiles all roles & tiers to native OpenCode subagents (@mesh-*) with Codex GPT-6.2 Sol strictly read-only as fallback reviewer.",
   "config": {
     "version": 1,
     "defaultTimeoutMs": 900000,
@@ -20,7 +20,7 @@
           {
             "runner": "opencode",
             "agent": "mesh-research",
-            "model": "google/gemini-4-hydrogen",
+            "model": "google/gemini-helium",
             "variant": "high"
           }
         ]
@@ -39,7 +39,7 @@
           {
             "runner": "opencode",
             "agent": "mesh-coder-s2",
-            "model": "google/gemini-4-hydrogen",
+            "model": "google/gemini-helium",
             "variant": "high"
           }
         ]
@@ -58,7 +58,7 @@
           {
             "runner": "opencode",
             "agent": "mesh-ui",
-            "model": "google/gemini-4-hydrogen",
+            "model": "google/gemini-helium",
             "variant": "high"
           }
         ]
@@ -77,7 +77,7 @@
           {
             "runner": "opencode",
             "agent": "mesh-tester",
-            "model": "google/gemini-4-hydrogen",
+            "model": "google/gemini-helium",
             "variant": "high"
           }
         ]
@@ -115,7 +115,7 @@
         {
           "runner": "opencode",
           "agent": "mesh-research",
-          "model": "google/gemini-4-hydrogen",
+          "model": "google/gemini-helium",
           "variant": "medium",
           "timeoutMs": 25000
         }
@@ -138,7 +138,7 @@
             {
               "runner": "opencode",
               "agent": "mesh-research",
-              "model": "google/gemini-4-hydrogen",
+              "model": "google/gemini-helium",
               "variant": "medium"
             }
           ]
@@ -149,7 +149,7 @@
           "target": {
             "runner": "opencode",
             "agent": "mesh-coder-s2",
-            "model": "google/gemini-4-hydrogen",
+            "model": "google/gemini-helium",
             "variant": "high"
           },
           "fallback": [
@@ -174,7 +174,7 @@
             {
               "runner": "opencode",
               "agent": "mesh-coder-s2",
-              "model": "google/gemini-4-hydrogen",
+              "model": "google/gemini-helium",
               "variant": "high"
             }
           ]
@@ -192,7 +192,7 @@
             {
               "runner": "opencode",
               "agent": "mesh-coder-s2",
-              "model": "google/gemini-4-hydrogen",
+              "model": "google/gemini-helium",
               "variant": "high"
             }
           ]
@@ -230,7 +230,7 @@
           {
             "runner": "opencode",
             "agent": "mesh-ui",
-            "model": "google/gemini-4-hydrogen",
+            "model": "google/gemini-helium",
             "variant": "high"
           }
         ]

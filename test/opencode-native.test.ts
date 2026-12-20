@@ -19,7 +19,7 @@ describe("OpenCode native subagents, Google AI Ultra, and Desktop support", () =
     if (tempDir) rmSync(tempDir, { recursive: true, force: true });
   });
 
-  it("ships valid opencode-ultra preset with Google AI Ultra Gemini 4, 0 free models, and Codex strictly read-only", () => {
+  it("ships valid opencode-ultra preset with Google AI Ultra Gemini, 0 free models, and Codex strictly read-only", () => {
     const preset = getPreset("opencode-ultra");
     expect(preset).not.toBeNull();
     const cfg = preset!.config;
@@ -51,9 +51,9 @@ describe("OpenCode native subagents, Google AI Ultra, and Desktop support", () =
       }
     }
 
-    // Primary models use OpenCode Google AI Ultra Gemini 4 + OpenCode Go DeepSeek Flash
+    // Primary models use OpenCode Google AI Ultra Gemini + OpenCode Go DeepSeek Flash
     expect(cfg.roles.research!.chain[0]!.model).toBe("opencode-go/deepseek-v4.1-flash");
-    expect(cfg.router!.scoreMap["2"].target.model).toBe("google/gemini-4-hydrogen");
+    expect(cfg.router!.scoreMap["2"].target.model).toBe("google/gemini-helium");
     expect(cfg.router!.scoreMap["3"].target.model).toBe("google/gemini-4-neon");
     expect(cfg.router!.scoreMap["4"].target.model).toBe("google/gemini-4-neon");
     expect(cfg.router!.uiRoute!.target.model).toBe("google/gemini-4-neon");
@@ -76,18 +76,20 @@ describe("OpenCode native subagents, Google AI Ultra, and Desktop support", () =
     expect(disconnected.note).toContain("/connect");
 
     const connectedGoogle = detectOpenCodeGoogleUltra(
-      ["opencode-go/deepseek-v4.1-flash", "google/gemini-4-neon", "google/gemini-4-hydrogen"],
+      ["opencode-go/deepseek-v4.1-flash", "google/gemini-4-neon", "google/gemini-helium"],
       "opencode 2.5.1",
     );
     expect(connectedGoogle.connected).toBe(true);
     expect(connectedGoogle.providerPrefix).toBe("google");
 
     const connectedAltPrefix = detectOpenCodeGoogleUltra(
-      ["opencode-go/deepseek-v4.1-flash", "google-ultra/gemini-4-neon", "google-ultra/gemini-4-hydrogen"],
+      ["opencode-go/deepseek-v4.1-flash", "google-ultra/gemini-4-neon", "google-ultra/gemini-helium"],
       "opencode 2.5.3",
     );
     expect(connectedAltPrefix.connected).toBe(true);
     expect(connectedAltPrefix.providerPrefix).toBe("google-ultra");
+    expect(resolveOpenCodeGoogleModel("google/gemini-helium", ["google-ultra/gemini-helium"]))
+      .toBe("google-ultra/gemini-helium");
 
     expect(
       resolveOpenCodeGoogleModel("google/gemini-4-neon", [
@@ -129,7 +131,7 @@ describe("OpenCode native subagents, Google AI Ultra, and Desktop support", () =
         discoveredModels: [
           "opencode-go/deepseek-v4.1-flash",
           "google-ultra/gemini-4-neon",
-          "google-ultra/gemini-4-hydrogen",
+          "google-ultra/gemini-helium",
         ],
         mergeConfig: true,
       },
@@ -148,6 +150,8 @@ describe("OpenCode native subagents, Google AI Ultra, and Desktop support", () =
     ]);
 
     // Prefix auto-resolved from google/* -> google-ultra/*
+    const s2Md = readFileSync(join(ocDir, "agents", "mesh-coder-s2.md"), "utf8");
+    expect(s2Md).toContain("model: google-ultra/gemini-helium#high");
     const s4Md = readFileSync(join(ocDir, "agents", "mesh-coder-s4.md"), "utf8");
     expect(s4Md).toContain("mode: subagent");
     expect(s4Md).toContain("model: google-ultra/gemini-4-neon#high");

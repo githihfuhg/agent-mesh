@@ -61,7 +61,7 @@ describe("presets (antigravity-20 / antigravity-100 / custom)", () => {
       "opencode-go/deepseek-v4.1-flash",
     );
     expect(resolveRouterConfig(p100.config).scoreMap["2"].target.model).toBe(
-      "gemini-4-hydrogen-high",
+      "gemini-helium-high",
     );
   });
 
@@ -76,6 +76,7 @@ describe("presets (antigravity-20 / antigravity-100 / custom)", () => {
       const loaded = getPreset(id, { userDir });
       expect(loaded).not.toBeNull();
       const cfg = loaded!.config;
+      expect(JSON.stringify(loaded)).not.toMatch(/hydrogen/i);
       const manualTester = cfg.roles.manual_tester;
       expect(manualTester).toBeDefined();
       expect(manualTester?.readOnly).toBe(false);
@@ -145,7 +146,7 @@ describe("presets (antigravity-20 / antigravity-100 / custom)", () => {
     const reloaded = loadProfiles(profilesFile).config;
     expect(reloaded.activePreset).toBe("antigravity-100");
     expect(resolveRouterConfig(reloaded).scoreMap["2"].target.model).toBe(
-      "gemini-4-hydrogen-high",
+      "gemini-helium-high",
     );
   });
 

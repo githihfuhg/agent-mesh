@@ -1,7 +1,7 @@
 {
   "id": "antigravity-20",
   "name": "Antigravity $20 + OpenCode Go + Codex",
-  "description": "Protects $20 Antigravity quota: OpenCode Go ZDR (DeepSeek V4.1 Flash) handles research, judge, and Score 1-2; Antigravity Neon/Hydrogen/Opus handle Score 3-5, coding, & UI; Codex GPT-6.2 Sol is strictly read-only for checker.",
+  "description": "Protects $20 Antigravity quota: OpenCode Go ZDR (DeepSeek V4.1 Flash) handles research, judge, and Score 1-2; Antigravity Neon/Helium/Opus handle Score 3-5, coding, & UI; Codex GPT-6.2 Sol is strictly read-only for checker.",
   "config": {
     "version": 1,
     "defaultTimeoutMs": 900000,
@@ -19,7 +19,7 @@
           },
           {
             "runner": "antigravity",
-            "model": "gemini-4-hydrogen-medium"
+            "model": "gemini-helium-medium"
           }
         ]
       },
@@ -34,7 +34,7 @@
           },
           {
             "runner": "antigravity",
-            "model": "gemini-4-hydrogen-high"
+            "model": "gemini-helium-high"
           },
           {
             "runner": "opencode",
@@ -72,7 +72,7 @@
           },
           {
             "runner": "antigravity",
-            "model": "gemini-4-hydrogen-medium"
+            "model": "gemini-helium-medium"
           },
           {
             "runner": "antigravity",
@@ -114,7 +114,7 @@
       "judgeFallback": [
         {
           "runner": "antigravity",
-          "model": "gemini-4-hydrogen-medium",
+          "model": "gemini-helium-medium",
           "timeoutMs": 25000
         }
       ],
@@ -135,7 +135,7 @@
           "fallback": [
             {
               "runner": "antigravity",
-              "model": "gemini-4-hydrogen-medium"
+              "model": "gemini-helium-medium"
             }
           ]
         },
@@ -151,7 +151,7 @@
           "fallback": [
             {
               "runner": "antigravity",
-              "model": "gemini-4-hydrogen-high"
+              "model": "gemini-helium-high"
             }
           ]
         },
@@ -165,7 +165,7 @@
           "fallback": [
             {
               "runner": "antigravity",
-              "model": "gemini-4-hydrogen-high"
+              "model": "gemini-helium-high"
             },
             {
               "runner": "opencode",

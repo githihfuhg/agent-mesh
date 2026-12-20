@@ -1,6 +1,6 @@
 {
   "name": "agent-mesh",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "description": "Use the local Agent Mesh MCP server for research, implementation and independent review.",
   "skills": "./skills/",
   "interface": {

@@ -128,8 +128,8 @@ export function isVersionAtLeast(
 }
 
 /**
- * Detects whether OpenCode exposes Google AI Ultra Gemini 4 models (e.g.
- * `google/gemini-4-neon`, `google-ultra/gemini-4-neon`, `google-ai-ultra/...`)
+ * Detects whether OpenCode exposes Google AI Ultra Gemini models (e.g.
+ * `google/gemini-helium`, `google-ultra/gemini-4-neon`, `google-ai-ultra/...`)
  * and captures the live provider prefix so native subagent generation and
  * runner calls never break on provider-prefix differences.
  */
@@ -151,7 +151,7 @@ export function detectOpenCodeGoogleUltra(
       (provider === "google" ||
         provider.startsWith("google-") ||
         provider.includes("gemini")) &&
-      (modelName.includes("gemini-4") || modelName.includes("gemini-3.5"))
+      (modelName === "gemini-helium" || modelName.includes("gemini-4") || modelName.includes("gemini-3.5"))
     );
   });
 

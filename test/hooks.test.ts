@@ -1454,14 +1454,14 @@ describe("LLM-judge hooks across 4 harnesses (antigravity, codex, claude, openco
     );
     expect(readLastUserInputStepIndex(transcriptFile)).toBe(65);
 
-    // On antigravity-100, Score 2 on gemini-4-hydrogen-high has no lower tier that differs,
+    // On antigravity-100, Score 2 on gemini-helium-high has no lower tier that differs,
     // so it recommends explicit role: "coder_routine" (neon-medium) instead of autoRoute: true.
     applyPreset("antigravity-100", {
       profilesPath: profilesFile,
       userDir: join(tempDir, "presets"),
     });
     const { config: agy100 } = loadProfiles(profilesFile);
-    const score2Hydrogen = buildHookAdviceFromVerdict(
+    const score2Helium = buildHookAdviceFromVerdict(
       {
         delegate: true,
         intent: "coding",
@@ -1476,10 +1476,10 @@ describe("LLM-judge hooks across 4 harnesses (antigravity, codex, claude, openco
       {},
       Date.now(),
       "antigravity",
-      "gemini-4-hydrogen-high",
+      "gemini-helium-high",
     );
-    expect(score2Hydrogen.directive).toContain('role: "coder_routine"');
-    expect(score2Hydrogen.directive).not.toContain("autoRoute: true");
+    expect(score2Helium.directive).toContain('role: "coder_routine"');
+    expect(score2Helium.directive).not.toContain("autoRoute: true");
   });
 
   it('parses intent "qa" and recommends mesh_delegate role manual_tester with a legacy-safe fallback', () => {
@@ -1659,7 +1659,7 @@ describe("LLM-judge hooks across 4 harnesses (antigravity, codex, claude, openco
       judgeModel?: string;
     }>;
     expect(cached[0]?.intent).toBe("review");
-    expect(cached[0]?.judgeModel).toBe("gemini-4-hydrogen-medium");
+    expect(cached[0]?.judgeModel).toBe("gemini-helium-medium");
   });
 
   it("skips a primary hook judge already cooling down in quota state and uses judgeFallback[0] directly", async () => {
@@ -1855,7 +1855,7 @@ describe("LLM-judge hooks across 4 harnesses (antigravity, codex, claude, openco
     };
     profiles.router.judgeFallback = [
       { runner: "codex", model: "gpt-6.1-sol-mini", timeoutMs: 45_000 },
-      { runner: "antigravity", model: "gemini-4-hydrogen-low", timeoutMs: 45_000 },
+      { runner: "antigravity", model: "gemini-helium-low", timeoutMs: 45_000 },
     ];
     writeFileSync(profilesFile, `${JSON.stringify(profiles, null, 2)}\n`, "utf8");
 
