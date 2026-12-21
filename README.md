@@ -294,6 +294,8 @@ bun run build:opencode-monitor
 
 ---
 
-## Сторонние компоненты
+## Лицензия и сторонние компоненты
 
-Каталог `skills/superpowers/` содержит завендоренный набор инженерных скиллов из `obra/superpowers` (лицензия MIT — см. `skills/superpowers/LICENSE`).
+Проект распространяется под лицензией **MIT** — см. [LICENSE](LICENSE).
+
+Каталог `skills/superpowers/` содержит завендоренный набор инженерных скиллов из `obra/superpowers` (лицензия MIT — см. [skills/superpowers/LICENSE](skills/superpowers/LICENSE)).
