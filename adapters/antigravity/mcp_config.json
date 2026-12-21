@@ -1,7 +1,7 @@
 {
   "mcpServers": {
     "agent-mesh": {
-      "command": "/opt/homebrew/bin/bun",
+      "command": "bun",
       "args": [
         "/path/to/agent-mesh/src/mcp/server.ts"
       ]

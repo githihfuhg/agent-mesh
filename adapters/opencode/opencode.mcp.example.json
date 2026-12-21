@@ -4,7 +4,7 @@
     "agent-mesh": {
       "type": "local",
       "command": [
-        "/opt/homebrew/bin/bun",
+        "bun",
         "/path/to/agent-mesh/src/mcp/server.ts"
       ],
       "enabled": true
