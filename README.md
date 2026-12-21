@@ -1,20 +1,22 @@
 # agent-mesh
 
-Переносимое TypeScript/Bun-ядро, stdio MCP-сервер, набор хуков и пакет инженерных скиллов для мультиагентного делегирования, не привязанный к одному главному клиенту.
+**English** | [Русский](README.ru.md)
 
-`agent-mesh` позволяет использовать выбранный клиент (например, **Antigravity**, **Codex**, **OpenCode** или **Claude Code**) как «тонкий оркестратор» и делегировать ресёрч, реализацию, UI-задачи, ручное QA и независимое ревью в любые установленные провайдеры (`opencode`, `codex`, `antigravity` через `agy` CLI, `claude`, `ollama`) с изоляцией ошибок авторизации и квот, роутером сложности (`1..5`), изолированными `git worktree`, пулами квот, локальным Web UI и TUI.
+A portable TypeScript/Bun core, a stdio MCP server, a set of hooks, and an engineering skills pack for multi-agent delegation that is not tied to any single host client.
+
+`agent-mesh` lets you use your chosen client (for example, **Antigravity**, **Codex**, **OpenCode**, or **Claude Code**) as a "thin orchestrator" and delegate research, implementation, UI tasks, manual QA, and independent review to any installed providers (`opencode`, `codex`, `antigravity` via the `agy` CLI, `claude`, `ollama`) with isolation of auth and quota errors, a complexity router (`1..5`), isolated `git worktree`s, quota pools, a local Web UI, and a TUI.
 
 ---
 
-## Быстрый старт и установка
+## Quick start and installation
 
-### 1. Установка зависимостей и сборка интерфейсов
+### 1. Install dependencies and build the interfaces
 
 ```bash
 bun install
 ```
 
-Если нужны локальный Web UI (`agent-mesh ui`), MCP App-панели мониторинга или плагин OpenCode Monitor, установите зависимости фронтенда и соберите бандлы:
+If you need the local Web UI (`agent-mesh ui`), the MCP App monitoring panels, or the OpenCode Monitor plugin, install the frontend dependencies and build the bundles:
 
 ```bash
 cd web && bun install && cd ..
@@ -23,65 +25,65 @@ bun run build:mcp-app
 bun run build:opencode-monitor
 ```
 
-Для установки монитора непосредственно в OpenCode используется:
+To install the monitor directly into OpenCode, use:
 
 ```bash
 bun run install:opencode-monitor
 ```
 
-### 2. Первичная настройка (`setup`)
+### 2. Initial setup (`setup`)
 
 ```bash
 bun src/cli.ts setup
 ```
 
-Команда `setup` выполняет следующие действия:
+The `setup` command does the following:
 
-1. Создаёт `~/.agent-mesh/profiles.json` из `config/profiles.example.json` (если файл ещё отсутствует).
-2. Устанавливает глобальный шим `/opt/homebrew/bin/agent-mesh` (или `~/.local/bin/agent-mesh`, если `/opt/homebrew/bin` недоступен для записи), чтобы команда `agent-mesh` работала из любой директории.
-3. Устанавливает адаптеры:
-   - **Antigravity**: плагин `agent-mesh` (MCP-конфиг, правила `rules/AGENTS.md` и 10 скиллов: `agent-mesh` + 9 завендоренных скиллов из `obra/superpowers`).
-   - **OpenCode**: агенты, нативные субагенты `@mesh-*`, 10 скиллов, глобальные инструкции `AGENTS.agent-mesh.md` и слияние конфигурации OpenCode (CLI + Desktop).
-4. Устанавливает хуки для всех четырёх клиентов (`antigravity`, `opencode`, `codex`, `claude`). Для **Codex** и **Claude** команда `setup` ставит только хуки — локальный плагин Codex подключается отдельно (см. ниже).
+1. Creates `~/.agent-mesh/profiles.json` from `config/profiles.example.json` (if the file does not exist yet).
+2. Installs the global shim `/opt/homebrew/bin/agent-mesh` (or `~/.local/bin/agent-mesh` if `/opt/homebrew/bin` is not writable), so the `agent-mesh` command works from any directory.
+3. Installs the adapters:
+   - **Antigravity**: the `agent-mesh` plugin (MCP config, `rules/AGENTS.md` rules, and 10 skills: `agent-mesh` + 9 vendored skills from `obra/superpowers`).
+   - **OpenCode**: agents, native `@mesh-*` subagents, 10 skills, global `AGENTS.agent-mesh.md` instructions, and OpenCode config merging (CLI + Desktop).
+4. Installs hooks for all four clients (`antigravity`, `opencode`, `codex`, `claude`). For **Codex** and **Claude**, `setup` only installs hooks — the local Codex plugin is connected separately (see below).
 
 ---
 
-## Команды CLI (`src/cli.ts`)
+## CLI commands (`src/cli.ts`)
 
-| Команда | Назначение |
+| Command | Purpose |
 | --- | --- |
-| `agent-mesh ui [--port <n>] [--no-open]` | Локальный Web UI (по умолчанию `http://127.0.0.1:4173`) |
-| `agent-mesh tui` | Терминальный дашборд на Ink |
-| `agent-mesh setup [--antigravity] [--opencode] [--codex] [--claude] [--force]` | Полная настройка: конфиг, глобальный шим, адаптеры и хуки |
-| `agent-mesh status` | Роли, обнаруженные провайдеры, статус авторизации, активные cooldowns, скиллы и worktree |
-| `agent-mesh quota [--refresh] [--json]` | Сводка по пулам квот и активным ограничениям |
-| `agent-mesh models` | Список доступных моделей по всем обнаруженным провайдерам |
-| `agent-mesh presets [list\|use <id>\|save <id> [--name <n>] [--description <d>]\|delete <id>]` | Управление встроенными и пользовательскими пресетами (также доступен алиас `preset`) |
-| `agent-mesh chats [list\|rename <chatId\|prefix> "<title>"\|reset <chatId\|prefix>\|sync]` | Список чатов, ручное переименование, сброс и синхронизация заголовков с хостами |
-| `agent-mesh hook <antigravity\|claude\|codex\|opencode> [pre-tool]` | Обработчик хуков клиентов |
-| `agent-mesh install-hooks [--antigravity] [--opencode] [--codex] [--claude]` | Установка только хуков для выбранных (или всех) клиентов |
-| `agent-mesh route [--role <r>] "<task>"` | Проверка решения роутера сложности (`1..5`) без запуска задачи |
-| `agent-mesh sync-context` | Синхронизация скиллов между клиентами |
-| `agent-mesh worktrees [list\|clean] [--branches] [--older-than <hours>]` | Просмотр и очистка управляемых `git worktree` |
-| `agent-mesh init-config [--force]` | Создание/перезапись `~/.agent-mesh/profiles.json` |
-| `agent-mesh install-adapters [--antigravity] [--opencode] [--codex] [--claude] [--force]` | Установка адаптеров (Antigravity / OpenCode) и хуков |
-| `agent-mesh sync-superpowers [--ref <branch-or-tag>]` | Обновление завендоренных скиллов `obra/superpowers` |
-| `agent-mesh research --cwd <dir> [--role <r>] [--runner <runner>] [--model <p/m>] [--variant <v>] [--skill <name>] [--no-inherit] "<query>"` | Запуск read-only ресёрч-субагента из CLI |
-| `agent-mesh delegate --cwd <dir> [--role <r\|auto\|ui_design>] [--auto-route] [--runner <runner>] [--model <p/m>] [--variant <v>] [--skill <name>] [--no-inherit] [--worktree] [--keep-worktree] "<task>"` | Делегирование задачи субагенту из CLI |
+| `agent-mesh ui [--port <n>] [--no-open]` | Local Web UI (defaults to `http://127.0.0.1:4173`) |
+| `agent-mesh tui` | Terminal dashboard built on Ink |
+| `agent-mesh setup [--antigravity] [--opencode] [--codex] [--claude] [--force]` | Full setup: config, global shim, adapters, and hooks |
+| `agent-mesh status` | Roles, detected providers, auth status, active cooldowns, skills, and worktrees |
+| `agent-mesh quota [--refresh] [--json]` | Quota pools and active limits summary |
+| `agent-mesh models` | List of available models across all detected providers |
+| `agent-mesh presets [list\|use <id>\|save <id> [--name <n>] [--description <d>]\|delete <id>]` | Manage built-in and user presets (the `preset` alias is also available) |
+| `agent-mesh chats [list\|rename <chatId\|prefix> "<title>"\|reset <chatId\|prefix>\|sync]` | List chats, rename manually, reset, and sync titles with hosts |
+| `agent-mesh hook <antigravity\|claude\|codex\|opencode> [pre-tool]` | Client hook handler |
+| `agent-mesh install-hooks [--antigravity] [--opencode] [--codex] [--claude]` | Install hooks only for the selected (or all) clients |
+| `agent-mesh route [--role <r>] "<task>"` | Inspect the complexity router decision (`1..5`) without running the task |
+| `agent-mesh sync-context` | Sync skills between clients |
+| `agent-mesh worktrees [list\|clean] [--branches] [--older-than <hours>]` | View and clean up managed `git worktree`s |
+| `agent-mesh init-config [--force]` | Create/overwrite `~/.agent-mesh/profiles.json` |
+| `agent-mesh install-adapters [--antigravity] [--opencode] [--codex] [--claude] [--force]` | Install adapters (Antigravity / OpenCode) and hooks |
+| `agent-mesh sync-superpowers [--ref <branch-or-tag>]` | Update the vendored `obra/superpowers` skills |
+| `agent-mesh research --cwd <dir> [--role <r>] [--runner <runner>] [--model <p/m>] [--variant <v>] [--skill <name>] [--no-inherit] "<query>"` | Run a read-only research subagent from the CLI |
+| `agent-mesh delegate --cwd <dir> [--role <r\|auto\|ui_design>] [--auto-route] [--runner <runner>] [--model <p/m>] [--variant <v>] [--skill <name>] [--no-inherit] [--worktree] [--keep-worktree] "<task>"` | Delegate a task to a subagent from the CLI |
 
 ---
 
-## Интеграции и плагины
+## Integrations and plugins
 
 ### Antigravity
 
-- Плагин устанавливается автоматически через `bun src/cli.ts setup` (или `install-adapters --antigravity`).
-- Подключает MCP-сервер `agent-mesh`, глобальные правила оркестрации `AGENTS.md`, 10 скиллов и хуки.
-- Поддерживает встроенные MCP App-панели мониторинга: боковую панель текущего чата (`ui://agent-mesh/subagents.html`) и глобальную панель всех чатов (`ui://agent-mesh/global.html`).
+- The plugin is installed automatically via `bun src/cli.ts setup` (or `install-adapters --antigravity`).
+- Registers the `agent-mesh` MCP server, the global orchestration rules in `AGENTS.md`, 10 skills, and hooks.
+- Supports built-in MCP App monitoring panels: a sidebar for the current chat (`ui://agent-mesh/subagents.html`) and a global panel for all chats (`ui://agent-mesh/global.html`).
 
 ### Codex
 
-Локальный плагин Codex (версия `0.3.2`, каталог `adapters/codex`) использует тот же MCP-сервер `agent-mesh` и хуки, установленные командой `setup`. Выполните из корня репозитория:
+The local Codex plugin (version `0.3.2`, directory `adapters/codex`) uses the same `agent-mesh` MCP server and the hooks installed by `setup`. Run the following from the repository root:
 
 ```bash
 codex mcp get agent-mesh || codex mcp add agent-mesh -- "$(command -v bun)" "$PWD/src/mcp/server.ts"
@@ -90,145 +92,145 @@ codex plugin add agent-mesh@agent-mesh-local
 codex plugin list --marketplace agent-mesh-local --json
 ```
 
-- Сохранённые профили применяются к новым вызовам без перезапуска конфигурации. Защищённые роли (например, `checker`) сохраняют свою цепочку моделей даже при авто-роутинге; для явного разового переопределения в MCP передавайте `overrideRole: true` вместе с целевой моделью.
-- Цепочка фолбэков судьи редактируется в Web UI во вкладке **Router**.
-- После обновлений исходного кода пересобирайте интерфейсы и переподключайте активные MCP-клиенты:
+- Saved profiles apply to new calls without restarting the config. Protected roles (such as `checker`) keep their model chain even with auto-routing; for an explicit one-off override in MCP, pass `overrideRole: true` along with the target model.
+- The judge fallback chain is edited in the Web UI on the **Router** tab.
+- After updating the source code, rebuild the interfaces and reconnect active MCP clients:
   ```bash
   bun run build:ui && bun run build:mcp-app && bun run build:opencode-monitor
   ```
-- [OpenAI MCP entrypoints](https://github.com/openai/mcp-extensions/blob/main/docs/spec.md) открывают панель **Agent Mesh** в треде и глобальной навигации на поддерживаемых хостах. Если хост не передаёт ID треда, вызовите `mesh_monitor` в чате или выберите чат в панели вручную. Локальные сборки Codex могут показывать только MCP-инструменты без встроенного UI.
+- [OpenAI MCP entrypoints](https://github.com/openai/mcp-extensions/blob/main/docs/spec.md) open the **Agent Mesh** panel in the thread and the global navigation on supported hosts. If the host does not pass the thread ID, call `mesh_monitor` in the chat or select a chat manually in the panel. Local Codex builds may show only MCP tools without the embedded UI.
 
 ### OpenCode
 
-- Для работы с моделями **Google AI Ultra** через OpenCode требуется версия CLI не ниже `2.5.1` (`MIN_GOOGLE_ULTRA_OPENCODE_VERSION` в `src/providers.ts`).
-- Для установки плагина мониторинга выполните из корня репозитория:
+- Working with **Google AI Ultra** models through OpenCode requires CLI version `2.5.1` or newer (`MIN_GOOGLE_ULTRA_OPENCODE_VERSION` in `src/providers.ts`).
+- To install the monitoring plugin, run the following from the repository root:
   ```bash
   bun run install:opencode-monitor
   ```
-  Плагин собирается и устанавливается в `~/.config/opencode/plugins/agent-mesh-monitor`. Повторяйте команду после обновлений кода или переноса директории репозитория (переключение пресетов обращается к CLI этого чекаута). Если плагин не подхватился сразу, откройте новую сессию или перезапустите OpenCode.
-- **OpenCode Desktop**: использует экспериментальный GUI API; откройте **Agent Mesh** в боковой панели сессии. Строки запусков раскрываются для просмотра последнего вывода, а вкладка **All chats** включает локальные запуски других клиентов.
-- **OpenCode TUI**: показывает сводку по сессии в сайдбаре и предоставляет слэш-команды `/mesh` (детали текущей сессии), `/mesh-all` (все чаты) и `/mesh-preset` (переключение глобального пресета).
-- Оба режима читают только локальное состояние Agent Mesh с интервалом опроса **2 секунды**: кэшированные квоты, активные запуски и до **100** недавних завершённых запусков в текущей сессии (**12** в режиме **All chats**), с превью вывода до **3 500** символов. Состояние удалённых серверов OpenCode не зеркалируется.
+  The plugin is built and installed into `~/.config/opencode/plugins/agent-mesh-monitor`. Re-run the command after code updates or after moving the repository directory (preset switching calls the CLI of this checkout). If the plugin is not picked up right away, open a new session or restart OpenCode.
+- **OpenCode Desktop**: uses an experimental GUI API; open **Agent Mesh** in the session sidebar. Run rows expand to show the latest output, and the **All chats** tab includes local runs from other clients.
+- **OpenCode TUI**: shows a session summary in the sidebar and provides the slash commands `/mesh` (current session details), `/mesh-all` (all chats), and `/mesh-preset` (switch the global preset).
+- Both modes read only local Agent Mesh state with a **2-second** polling interval: cached quotas, active runs, and up to **100** recent completed runs in the current session (**12** in **All chats** mode), with output previews up to **3,500** characters. Remote OpenCode server state is not mirrored.
 
-### Нативные субагенты в панелях мониторинга
+### Native subagents in monitoring panels
 
-Панели Agent Mesh отображают дочерние запуски, созданные самим хостом, рядом с запусками Mesh:
+Agent Mesh panels show child runs created by the host itself alongside Mesh runs:
 
-- Метка **Native** обозначает дочерние записи хоста с `op === "native"`. Их жизненный цикл полностью управляется хостом (отображаются только на чтение), и они не занимают слоты Agent Mesh.
-- Стрелки (`↳`) показывают глубину вложенности; при раскрытии строки доступны вывод, счётчики токенов и скорость генерации (`tok/s`). Отсутствующий статус хода отображается как **Unknown**.
-- Для **Codex** и **OpenCode** дочерние сессии и история ходов читаются напрямую из локальных SQLite-баз (в глобальном обзоре — до 100 последних дочерних записей на каждый локальный хост).
-- Для **Antigravity** обнаружение использует переменные окружения `ANTIGRAVITY_LS_ADDRESS` и `ANTIGRAVITY_CSRF_TOKEN` (обращение к `ConversationService`, возвращающему родительский ID и временные метки). Недоступные или несовместимые источники безопасно пропускаются.
-- Ответ модельного MCP-инструмента `mesh_monitor` остаётся строго **Mesh-only** — нативные субагенты отображаются только в UI-панелях при обновлении снимка.
+- The **Native** label marks host child records with `op === "native"`. Their lifecycle is fully managed by the host (they are shown read-only) and they do not occupy Agent Mesh slots.
+- Arrows (`↳`) show nesting depth; expanding a row reveals output, token counters, and generation speed (`tok/s`). A missing turn status is shown as **Unknown**.
+- For **Codex** and **OpenCode**, child sessions and turn history are read directly from local SQLite databases (in the global overview, up to 100 recent child records per local host).
+- For **Antigravity**, detection uses the `ANTIGRAVITY_LS_ADDRESS` and `ANTIGRAVITY_CSRF_TOKEN` environment variables (calling `ConversationService`, which returns the parent ID and timestamps). Unavailable or incompatible sources are skipped safely.
+- The response of the model-facing MCP tool `mesh_monitor` remains strictly **Mesh-only** — native subagents are shown only in the UI panels when the snapshot refreshes.
 
 ---
 
-## Ключевые возможности
+## Key features
 
-### Провайдеры, авторизация и изоляция ошибок
+### Providers, auth, and error isolation
 
-- Автоматическое обнаружение (`src/providers.ts`, `src/quota.ts`):
-  - `opencode` (`opencode models`, включая проверку версии OpenCode `>= 2.5.1` для Google AI Ultra),
+- Automatic detection (`src/providers.ts`, `src/quota.ts`):
+  - `opencode` (`opencode models`, including the `>= 2.5.1` OpenCode version check for Google AI Ultra),
   - `codex` (`codex login status` + `~/.codex/models_cache.json`),
   - `antigravity` (`agy models`),
   - `claude`,
-  - локальный `ollama`.
-- Классификация ошибок (`ErrorKind`): `not_installed`, `auth_error`, `rate_limited`, `timeout`, `execution_error` (и `none` при успехе).
-  - `auth_error` (`401`/`403`/истёкшая сессия) вызывает мгновенный фолбэк и подсказывает команду починки (`codex login`, `opencode auth login`, `claude auth login`, `agy`, `ollama serve`).
-  - Для `opencode` ошибки авторизации изолируются по суб-провайдеру (`opencode-provider:<subprovider>`), не блокируя остальные модели OpenCode.
-  - `rate_limited` (`429`/лимит квоты) переводит цель в экспоненциальный cooldown по лестнице `5 → 15 → 30 → 60` минут; если провайдер явно вернул время сброса (`Resets in ...`, `Retry-After`, ISO-время), используется оно (в пределах от 30 секунд до 24 часов).
-  - Для пуловых провайдеров (`antigravity`, `codex`, `claude`, а также при явных сообщениях об исчерпании пула) применяется cooldown уровня всего пула квот.
+  - local `ollama`.
+- Error classification (`ErrorKind`): `not_installed`, `auth_error`, `rate_limited`, `timeout`, `execution_error` (and `none` on success).
+  - `auth_error` (`401`/`403`/expired session) triggers an immediate fallback and suggests a fix command (`codex login`, `opencode auth login`, `claude auth login`, `agy`, `ollama serve`).
+  - For `opencode`, auth errors are isolated per sub-provider (`opencode-provider:<subprovider>`), without blocking the other OpenCode models.
+  - `rate_limited` (`429`/quota limit) moves the target into an exponential cooldown along the `5 → 15 → 30 → 60` minute ladder; if the provider explicitly returns a reset time (`Resets in ...`, `Retry-After`, ISO time), that value is used (clamped between 30 seconds and 24 hours).
+  - For pooled providers (`antigravity`, `codex`, `claude`, and whenever there are explicit pool-exhaustion messages), a pool-wide quota cooldown is applied.
 
-### Роутер сложности (`1..5`) и маршрутизация UI
+### Complexity router (`1..5`) and UI routing
 
-Настраивается в `profiles.json -> router` (`src/router.ts`):
+Configured in `profiles.json -> router` (`src/router.ts`):
 
-- `router.enabled`, `router.judge` и `router.judgeFallback` — быстрая модель-судья и её резервная цепочка.
-- `router.uiRoute` — отдельная ветка для визуальных/фронтенд-задач (`ui_design`).
-- `scoreMap` (`1..5`) — привязка каждого уровня сложности к целевой модели, `variant` и фолбэкам. Уровень рассуждения для `score 5` зависит от выбранного пресета:
-  - в `opencode-ultra` используется `variant: "max"` (`google/gemini-4-neon`),
-  - в `antigravity-20` и `antigravity-100` используется `gemini-4-neon-xhigh`,
-  - в базовом `config/profiles.example.json` используется `variant: "high"` (`codex` / `gpt-6.2-sol`).
-- Гарды и политики:
-  - `minDowngradeConfidence` — удержание текущего/запрошенного уровня при низкой уверенности судьи;
-  - `minCodingScore`, `minCheckerScore`, `riskEscalationThreshold` — минимальные пороги и эскалация при высоком риске;
-  - `neverDowngrade` (включено для `checker`) — запрещает понижение роли до дешёвых уровней;
-  - сохранение роли `manual_tester` при авто-роутинге (кроме эскалации по высокому риску);
-  - переиспользование кэшированного вердикта судьи из хука (`hook-judge-cache.json`).
+- `router.enabled`, `router.judge`, and `router.judgeFallback` — the fast judge model and its fallback chain.
+- `router.uiRoute` — a separate branch for visual/frontend tasks (`ui_design`).
+- `scoreMap` (`1..5`) — maps each complexity level to a target model, `variant`, and fallbacks. The reasoning level for `score 5` depends on the selected preset:
+  - `opencode-ultra` uses `variant: "max"` (`google/gemini-4-neon`),
+  - `antigravity-20` and `antigravity-100` use `gemini-4-neon-xhigh`,
+  - the base `config/profiles.example.json` uses `variant: "high"` (`codex` / `gpt-6.2-sol`).
+- Guards and policies:
+  - `minDowngradeConfidence` — keeps the current/requested level when the judge's confidence is low;
+  - `minCodingScore`, `minCheckerScore`, `riskEscalationThreshold` — minimum thresholds and high-risk escalation;
+  - `neverDowngrade` (enabled for `checker`) — prevents downgrading the role to cheaper levels;
+  - preserving the `manual_tester` role during auto-routing (except high-risk escalation);
+  - reusing the cached judge verdict from the hook (`hook-judge-cache.json`).
 
-### Роли и встроенные пресеты
+### Roles and built-in presets
 
-Стандартные роли: `research` (read-only), `coder_routine`, `ui_design`, `manual_tester`, `checker` (read-only, `neverDowngrade: true`).
+Standard roles: `research` (read-only), `coder_routine`, `ui_design`, `manual_tester`, `checker` (read-only, `neverDowngrade: true`).
 
-Встроенные пресеты лежат в `config/presets/`:
-- `antigravity-20` — экономия квоты Antigravity $20 (OpenCode Go для ресёрча, судьи и Score 1–2; Antigravity для Score 3–5 и UI; Codex read-only для `checker`);
-- `antigravity-100` — максимальное качество на Gemini/Opus для Antigravity $100 (OpenCode Go остаётся read-only; Gemini Helium/Neon + Opus на Score 2–5; Codex для `checker`);
-- `opencode-ultra` — нативная конфигурация OpenCode CLI + Desktop с Google AI Ultra и OpenCode Go (компилирует роли и уровни в `@mesh-*` субагенты).
+Built-in presets live in `config/presets/`:
+- `antigravity-20` — conserves Antigravity $20 quota (OpenCode Go for research, judge, and Score 1–2; Antigravity for Score 3–5 and UI; Codex read-only for `checker`);
+- `antigravity-100` — maximum quality on Gemini/Opus for Antigravity $100 (OpenCode Go stays read-only; Gemini Helium/Neon + Opus on Score 2–5; Codex for `checker`);
+- `opencode-ultra` — a native OpenCode CLI + Desktop configuration with Google AI Ultra and OpenCode Go (compiles roles and levels into `@mesh-*` subagents).
 
-Пользовательские пресеты сохраняются в `~/.agent-mesh/presets/` и могут переопределять встроенные.
+User presets are stored in `~/.agent-mesh/presets/` and can override built-in ones.
 
-### Пулы квот, слоты, очередь и учёт расхода
+### Quota pools, slots, queue, and usage accounting
 
-- Мониторинг пулов квот (`src/quota-monitor.ts`, `src/quota-pools.ts`), масштабирование по скорости расхода (burn-rate) и резервные пороги (reserve floors).
-- Межпроцессные файловые блокировки и аренда слотов параллелизма (`src/slots.ts`) с очередью и переливом (spillover) на резервные цели.
-- Журнал запусков (`logs/ledger.jsonl`) с учётом токенов, стоимости и скорости вывода (`tok/s`, `src/ledger.ts`, `src/speed.ts`).
+- Quota pool monitoring (`src/quota-monitor.ts`, `src/quota-pools.ts`), burn-rate scaling, and reserve floors.
+- Cross-process file locks and concurrency slot leasing (`src/slots.ts`) with queueing and spillover to fallback targets.
+- Run ledger (`logs/ledger.jsonl`) tracking tokens, cost, and output speed (`tok/s`, `src/ledger.ts`, `src/speed.ts`).
 
-### Хуки и гарды «тонкого оркестратора»
+### Hooks and "thin orchestrator" guards
 
-`src/hooks.ts` предоставляет pre-tool и маршрутизирующие хуки для `antigravity`, `opencode`, `codex` и `claude`:
-- подсказки по маршрутизации от судьи и состоянию квот с кэшированием и бюджетом вызовов судьи;
-- автоматическая привязка `chatId` к текущей сессии;
-- блокировка прямых вызовов моделью app-only (`mesh_app_*`) и глобальных UI-инструментов.
+`src/hooks.ts` provides pre-tool and routing hooks for `antigravity`, `opencode`, `codex`, and `claude`:
+- routing hints from the judge and quota state, with caching and a judge call budget;
+- automatic `chatId` binding to the current session;
+- blocking direct model calls to app-only (`mesh_app_*`) and global UI tools.
 
-### Изоляция, контекст и фоновые запуски
+### Isolation, context, and background runs
 
-- **Git worktrees** (`src/worktree.ts`): опциональная изоляция ветки на запуск (`worktree: true`) с автоочисткой каталогов и пустых веток.
-- **Вложения** (`src/attachments.ts`): передача скриншотов, макетов, PDF и референсных файлов в субагенты.
-- **Наследование контекста** (`src/context.ts`): автоматическая передача индекса скиллов, релевантных скиллов, правил проекта и моста MCP-серверов в целевые раннеры.
-- **Авто-отсоединение и `mesh_wait`**: длительные субагенты автоматически переходят в фон до таймаута MCP-вызова и дожидаются завершения через `mesh_wait({ runId, chatId })`.
-- **Изоляция по чатам**: каждый чат видит только свои субагенты и логи; глобальная панель объединяет все чаты.
+- **Git worktrees** (`src/worktree.ts`): optional per-run branch isolation (`worktree: true`) with automatic cleanup of directories and empty branches.
+- **Attachments** (`src/attachments.ts`): passing screenshots, mockups, PDFs, and reference files to subagents.
+- **Context inheritance** (`src/context.ts`): automatically conveying the skills index, relevant skills, project rules, and MCP server bridges to target runners.
+- **Auto-detach and `mesh_wait`**: long-running subagents automatically move to the background before the MCP call times out and are awaited via `mesh_wait({ runId, chatId })`.
+- **Per-chat isolation**: each chat sees only its own subagents and logs; the global panel combines all chats.
 
 ---
 
-## MCP-инструменты и ресурсы (`src/mcp/server.ts`)
+## MCP tools and resources (`src/mcp/server.ts`)
 
-### Инструменты для агентов
+### Agent tools
 
-| Инструмент | Описание |
+| Tool | Description |
 | --- | --- |
-| `mesh_list_models` | Роли, конфигурация роутера, политика наследования, скиллы, worktrees, cooldowns, ошибки авторизации и список моделей провайдеров |
-| `mesh_research` | Read-only ресёрч-субагент для анализа кода, логов и зависимостей |
-| `mesh_delegate` | Делегирование реализации, UI, QA или ревью с поддержкой `role`, `autoRoute`, `worktree`, `skills`, `attachments` |
-| `mesh_wait` | Ожидание завершения фонового запуска по `runId` и `chatId` с хвостом лога |
-| `mesh_monitor` | Состояние субагентов текущего чата (Mesh-only) и привязка боковой панели |
-| `mesh_global_monitor` | Точка входа глобального монитора всех чатов |
-| `mesh_presets` | Просмотр, применение, сохранение и удаление пресетов (`list` / `apply` / `save` / `delete`) |
-| `mesh_cleanup_worktrees` | Очистка оставшихся `git worktree` под `~/.agent-mesh/worktrees` |
+| `mesh_list_models` | Roles, router config, inheritance policy, skills, worktrees, cooldowns, auth errors, and the provider model list |
+| `mesh_research` | Read-only research subagent for analyzing code, logs, and dependencies |
+| `mesh_delegate` | Delegate implementation, UI, QA, or review with support for `role`, `autoRoute`, `worktree`, `skills`, `attachments` |
+| `mesh_wait` | Wait for a background run to finish by `runId` and `chatId`, with a log tail |
+| `mesh_monitor` | State of the current chat's subagents (Mesh-only) and sidebar binding |
+| `mesh_global_monitor` | Entry point for the all-chats global monitor |
+| `mesh_presets` | View, apply, save, and delete presets (`list` / `apply` / `save` / `delete`) |
+| `mesh_cleanup_worktrees` | Clean up leftover `git worktree`s under `~/.agent-mesh/worktrees` |
 
-### App-only инструменты и UI-ресурсы
+### App-only tools and UI resources
 
-Используются встроенными панелями мониторинга (не предназначены для прямого вызова моделью):
+Used by the built-in monitoring panels (not intended for direct model invocation):
 
-- Инструменты: `mesh_app_snapshot`, `mesh_app_list_chats`, `mesh_app_run_log`, `mesh_app_apply_preset`, `mesh_app_rename_chat`.
-- MCP App ресурсы: `ui://agent-mesh/subagents.html` (панель чата) и `ui://agent-mesh/global.html` (глобальная панель).
+- Tools: `mesh_app_snapshot`, `mesh_app_list_chats`, `mesh_app_run_log`, `mesh_app_apply_preset`, `mesh_app_rename_chat`.
+- MCP App resources: `ui://agent-mesh/subagents.html` (chat panel) and `ui://agent-mesh/global.html` (global panel).
 
 ---
 
-## Локальный Web UI и TUI
+## Local Web UI and TUI
 
 ### Web UI (`agent-mesh ui`)
 
-Собирается из `web/src` в `web/dist` (`bun run build:ui`) и раздаётся сервером `src/web/server.ts` (по умолчанию `http://127.0.0.1:4173`). Содержит **6 вкладок**:
+Built from `web/src` into `web/dist` (`bun run build:ui`) and served by `src/web/server.ts` (defaults to `http://127.0.0.1:4173`). It contains **6 tabs**:
 
-1. **Providers** — обнаруженные провайдеры, статус авторизации, модели и пересканирование.
-2. **Roles** — управление ролями, цепочками моделей, пресетами и параметрами параллелизма.
-3. **Router** — настройки судьи, фолбэков, `scoreMap` (`1..5`), `uiRoute` и живой тестер промптов.
-4. **Context** — политика наследования скиллов/правил/MCP и синхронизация между клиентами.
-5. **Quota** — пулы квот, активные cooldowns/блокировки и сброс ограничений.
-6. **Activity** — история запусков, журнал расхода (ledger), активные worktree и очистка.
+1. **Providers** — detected providers, auth status, models, and rescanning.
+2. **Roles** — managing roles, model chains, presets, and concurrency settings.
+3. **Router** — judge settings, fallbacks, `scoreMap` (`1..5`), `uiRoute`, and a live prompt tester.
+4. **Context** — skills/rules/MCP inheritance policy and syncing between clients.
+5. **Quota** — quota pools, active cooldowns/locks, and resetting limits.
+6. **Activity** — run history, usage ledger, active worktrees, and cleanup.
 
 ### TUI (`agent-mesh tui`)
 
-Клавиатурный терминальный интерфейс на Ink (`src/tui/App.tsx`) с **3 вкладками** (переключение клавишами `1`–`3` или `Tab`, выход — `q`):
+A keyboard-driven terminal interface on Ink (`src/tui/App.tsx`) with **3 tabs** (switch with `1`–`3` or `Tab`, quit with `q`):
 
 1. **Roles & Models**
 2. **Quota & Cooldowns**
@@ -236,53 +238,53 @@ codex plugin list --marketplace agent-mesh-local --json
 
 ---
 
-## Конфигурация и хранилище состояния
+## Configuration and state storage
 
-Базовая директория данных — `~/.agent-mesh` (можно переопределить переменной окружения `AGENT_MESH_HOME`). Пример конфигурации находится в `config/profiles.example.json`.
+The base data directory is `~/.agent-mesh` (can be overridden with the `AGENT_MESH_HOME` environment variable). An example configuration lives in `config/profiles.example.json`.
 
-Основные файлы и каталоги внутри `AGENT_MESH_HOME`:
+Main files and directories inside `AGENT_MESH_HOME`:
 
-- `profiles.json` — активный профиль ролей, роутера, наследования и политики worktree;
-- `presets/` — пользовательские пресеты;
-- `state/quota.json`, `state/quota-history.jsonl`, `state/quota-budget.json`, `state/quota-refresh.lock` — состояние cooldowns, история и бюджет пулов квот;
-- `state/slots.json`, `state/slots.lock` — межпроцессная аренда слотов параллелизма;
-- `state/active-runs.json`, `state/chats/`, `state/chat-titles.json` — активные/недавние запуски, срезы по чатам и заголовки чатов;
-- `state/hook-judge-cache.json`, `state/hook-turn-state.json` — кэш судьи и состояние ходов хуков;
-- `logs/ledger.jsonl`, `logs/runs/` — журнал расхода и полные логи запусков;
-- `worktrees/`, `worktrees-meta.json` — управляемые `git worktree` и их метаданные.
+- `profiles.json` — active profile for roles, router, inheritance, and worktree policy;
+- `presets/` — user presets;
+- `state/quota.json`, `state/quota-history.jsonl`, `state/quota-budget.json`, `state/quota-refresh.lock` — cooldown state, history, and quota pool budget;
+- `state/slots.json`, `state/slots.lock` — cross-process concurrency slot leasing;
+- `state/active-runs.json`, `state/chats/`, `state/chat-titles.json` — active/recent runs, per-chat slices, and chat titles;
+- `state/hook-judge-cache.json`, `state/hook-turn-state.json` — judge cache and hook turn state;
+- `logs/ledger.jsonl`, `logs/runs/` — usage ledger and full run logs;
+- `worktrees/`, `worktrees-meta.json` — managed `git worktree`s and their metadata.
 
 ---
 
-## Структура репозитория
+## Repository structure
 
 ```text
 agent-mesh/
 ├── src/
-│   ├── cli.ts                  # CLI-интерфейс (agent-mesh)
-│   ├── mcp/                    # stdio MCP-сервер и MCP App UI
-│   ├── runners/                # Раннеры: opencode, codex, antigravity, claude, ollama
-│   ├── tui/                    # Терминальный дашборд (Ink)
-│   ├── web/                    # HTTP-сервер и API локального Web UI
-│   ├── router.ts               # Роутер сложности 1..5 и UI-маршрутизация
-│   ├── quota*.ts, slots.ts     # Квоты, пулы, cooldowns, слоты параллелизма
-│   ├── hooks.ts                # Хуки и гарды тонкого оркестратора
-│   ├── installer.ts            # setup, адаптеры, хуки и глобальный шим
-│   ├── opencode-sync.ts        # Генерация нативных @mesh-* агентов OpenCode
-│   ├── opencode-monitor.ts     # Логика плагина OpenCode Monitor
-│   ├── native-monitor.ts       # Обнаружение нативных субагентов хостов
-│   ├── context.ts, worktree.ts # Наследование контекста и git worktree
-│   └── ledger.ts, runs.ts      # Журнал расхода, скорость и трекинг запусков
-├── web/                        # React + Vite + Tailwind исходники Web UI (web/src -> web/dist)
-├── adapters/                   # Адаптеры для antigravity, codex (плагин) и opencode
-├── config/                     # profiles.example.json и встроенные пресеты (config/presets/)
-├── scripts/                    # Сборка MCP App и сборка/установка OpenCode Monitor
-├── skills/superpowers/         # Завендоренные инженерные скиллы obra/superpowers
-└── test/                       # Автотесты (bun test)
+│   ├── cli.ts                  # CLI interface (agent-mesh)
+│   ├── mcp/                    # stdio MCP server and MCP App UI
+│   ├── runners/                # Runners: opencode, codex, antigravity, claude, ollama
+│   ├── tui/                    # Terminal dashboard (Ink)
+│   ├── web/                    # HTTP server and API for the local Web UI
+│   ├── router.ts               # Complexity router 1..5 and UI routing
+│   ├── quota*.ts, slots.ts     # Quotas, pools, cooldowns, concurrency slots
+│   ├── hooks.ts                # Thin orchestrator hooks and guards
+│   ├── installer.ts            # setup, adapters, hooks, and global shim
+│   ├── opencode-sync.ts        # Generation of native OpenCode @mesh-* agents
+│   ├── opencode-monitor.ts     # OpenCode Monitor plugin logic
+│   ├── native-monitor.ts       # Detection of native host subagents
+│   ├── context.ts, worktree.ts # Context inheritance and git worktree
+│   └── ledger.ts, runs.ts      # Usage ledger, speed, and run tracking
+├── web/                        # React + Vite + Tailwind sources for the Web UI (web/src -> web/dist)
+├── adapters/                   # Adapters for antigravity, codex (plugin), and opencode
+├── config/                     # profiles.example.json and built-in presets (config/presets/)
+├── scripts/                    # MCP App build and OpenCode Monitor build/install
+├── skills/superpowers/         # Vendored engineering skills from obra/superpowers
+└── test/                       # Automated tests (bun test)
 ```
 
 ---
 
-## Разработка и проверка
+## Development and verification
 
 ```bash
 bun run typecheck
@@ -294,8 +296,8 @@ bun run build:opencode-monitor
 
 ---
 
-## Лицензия и сторонние компоненты
+## License and third-party components
 
-Проект распространяется под лицензией **MIT** — см. [LICENSE](LICENSE).
+The project is distributed under the **MIT** license — see [LICENSE](LICENSE).
 
-Каталог `skills/superpowers/` содержит завендоренный набор инженерных скиллов из `obra/superpowers` (лицензия MIT — см. [skills/superpowers/LICENSE](skills/superpowers/LICENSE)).
+The `skills/superpowers/` directory contains a vendored set of engineering skills from `obra/superpowers` (MIT license — see [skills/superpowers/LICENSE](skills/superpowers/LICENSE)).
