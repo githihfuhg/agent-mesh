@@ -8,6 +8,7 @@ import { localNativeRuns, mergeMonitorRows, nativeRows, type NativeChild } from 
 import {
   clearManualChatTitle,
   listAntigravityConversations,
+  loadChatTitles,
   setManualChatTitle,
   syncHostChatTitles,
   type SyncHostChatTitlesOptions,
@@ -39,7 +40,7 @@ import {
   updateLiveRun,
   type LiveRunsStoreOptions,
 } from "../runs.ts";
-import type { ChatSummary, LiveRunRecord, ProviderStatus } from "../types.ts";
+import type { ChatSummary, ChatTitlesMap, LiveRunRecord, ProviderStatus } from "../types.ts";
 import {
   createIsolatedWorktree,
   finalizeIsolatedWorktree,
@@ -48,6 +49,7 @@ import {
   removeIsolatedWorktree,
 } from "../worktree.ts";
 import {
+  DEFAULT_MCP_START_WAIT_MS,
   DEFAULT_MCP_WAIT_WINDOW_MS,
   MAX_MCP_WAIT_WINDOW_MS,
   McpJobRegistry,
@@ -220,12 +222,37 @@ export function antigravityRuns(conversations: unknown[], scope?: string) {
   return nativeRows("antigravity", children, scope);
 }
 
-async function monitorData(mesh: LiveRunRecord[], scope: string | undefined,
-  store?: LiveRunsStoreOptions, opts?: SyncHostChatTitlesOptions) {
+const ANTIGRAVITY_CONVERSATIONS_CACHE_TTL_MS = 15_000;
+const ANTIGRAVITY_CONVERSATIONS_COLD_TIMEOUT_MS = 150;
+const LOCAL_NATIVE_RUNS_CACHE_TTL_MS = 4_000;
+const DEFAULT_TITLE_SYNC_TIMEOUT_MS = 150;
+const MCP_ACTIVITY_FRESH_MS = 30_000;
+
+interface MonitorSnapshotRuntime {
+  getAntigravityConversations: (opts?: SyncHostChatTitlesOptions) => Promise<unknown[]>;
+  getLocalNativeRuns: (scope: string | undefined, homeDir?: string) => LiveRunRecord[];
+  syncTitles: (
+    chatIds: Array<string | null | undefined>,
+    opts?: SyncHostChatTitlesOptions,
+  ) => Promise<ChatTitlesMap>;
+}
+
+async function monitorData(
+  mesh: LiveRunRecord[],
+  scope: string | undefined,
+  store?: LiveRunsStoreOptions,
+  opts?: SyncHostChatTitlesOptions,
+  runtime?: MonitorSnapshotRuntime,
+) {
   if (opts?.disableHostDiscovery || (store && !opts?.homeDir)) return { runs: mesh, opts };
-  const conversations = await listAntigravityConversations(opts);
+  const conversations = runtime
+    ? await runtime.getAntigravityConversations(opts)
+    : await listAntigravityConversations(opts);
+  const native = runtime
+    ? runtime.getLocalNativeRuns(scope, opts?.homeDir)
+    : localNativeRuns(scope, opts?.homeDir);
   return {
-    runs: mergeMonitorRows(mesh, localNativeRuns(scope, opts?.homeDir), antigravityRuns(conversations, scope)),
+    runs: mergeMonitorRows(mesh, native, antigravityRuns(conversations, scope)),
     opts: { ...opts, conversations },
   };
 }
@@ -237,6 +264,7 @@ async function buildChatMonitorSnapshot(
   profilesPath?: string,
   titlesSyncOpts?: SyncHostChatTitlesOptions,
   includeNative = true,
+  runtime?: MonitorSnapshotRuntime,
 ) {
   const { activePreset, presets } = readPresetsSummary(profilesPath);
   const normalizedChatId = normalizeChatId(chatId);
@@ -252,9 +280,11 @@ async function buildChatMonitorSnapshot(
   }
   const mesh = listLiveRuns({ ...runsStore, scope: "chat", chatId: normalizedChatId });
   const { runs, opts } = includeNative
-    ? await monitorData(mesh, normalizedChatId, runsStore, titlesSyncOpts)
+    ? await monitorData(mesh, normalizedChatId, runsStore, titlesSyncOpts, runtime)
     : { runs: mesh, opts: titlesSyncOpts };
-  const { titles } = await syncHostChatTitles([normalizedChatId], opts);
+  const titles = runtime
+    ? await runtime.syncTitles([normalizedChatId], opts)
+    : (await syncHostChatTitles([normalizedChatId], opts)).titles;
   const titleEntry = titles[normalizedChatId];
   const latestCwd = runs[0]?.cwd;
   const chatLabel = formatChatLabel(normalizedChatId, latestCwd, titleEntry?.title);
@@ -283,12 +313,15 @@ async function buildGlobalMonitorSnapshot(
   runsStore?: LiveRunsStoreOptions,
   profilesPath?: string,
   titlesSyncOpts?: SyncHostChatTitlesOptions,
+  runtime?: MonitorSnapshotRuntime,
 ) {
   const { activePreset, presets } = readPresetsSummary(profilesPath);
   const mesh = listLiveRuns({ ...runsStore, scope: "global", chatId: undefined });
-  const { runs: allRuns, opts } = await monitorData(mesh, undefined, runsStore, titlesSyncOpts);
+  const { runs: allRuns, opts } = await monitorData(mesh, undefined, runsStore, titlesSyncOpts, runtime);
   const chatIds = allRuns.map((r) => r.chatId);
-  const { titles } = await syncHostChatTitles(chatIds, opts);
+  const titles = runtime
+    ? await runtime.syncTitles(chatIds, opts)
+    : (await syncHostChatTitles(chatIds, opts)).titles;
   const chats: ChatSummary[] = summarizeChats(allRuns, titles);
   const normalizedSelected = normalizeChatId(selectedChatId) ?? null;
   const runs =
@@ -364,6 +397,7 @@ function buildRunningJobResponse(
   elapsedMs: number,
   runsStore?: LiveRunsStoreOptions,
 ): McpToolResponse {
+  const totalElapsedMs = Math.max(elapsedMs, Date.now() - job.startedAtMs);
   const scopedOpts: LiveRunsStoreOptions & { scope: "chat" | "global" } = job.chatId
     ? { ...runsStore, scope: "chat", chatId: job.chatId }
     : { ...runsStore, scope: "global", chatId: undefined };
@@ -383,9 +417,9 @@ function buildRunningJobResponse(
     ...(live?.attempt ? { attempt: live.attempt } : {}),
     ...(live?.fallbackUsed !== undefined ? { fallbackUsed: live.fallbackUsed } : {}),
     ...(live?.worktreeBranch ? { worktreeBranch: live.worktreeBranch } : {}),
-    elapsedMs,
+    elapsedMs: totalElapsedMs,
     ...(live?.logTail ? { logTail: live.logTail.slice(-1500) } : {}),
-    nextAction: `Subagent is still running in the background. Call mesh_wait(${waitArgsHint}) to continue waiting for completion without restarting it.`,
+    nextAction: `Subagent is still running in the background. Call mesh_wait(${waitArgsHint}) (or batch multiple runs with mesh_wait({ runIds: [...], chatId })) to continue waiting for completion without restarting it.`,
   };
 
   return {
@@ -398,7 +432,7 @@ function buildRunningJobResponse(
       role: job.role,
       ...(live?.runner ? { runner: live.runner } : {}),
       ...(live?.model ? { model: live.model } : {}),
-      elapsedMs,
+      elapsedMs: totalElapsedMs,
     },
   };
 }
@@ -408,6 +442,7 @@ export function createAgentMeshServer(opts?: {
   profilesPath?: string;
   titlesPath?: string;
   chatTitlesSync?: Omit<SyncHostChatTitlesOptions, "titlesPath">;
+  titleSyncTimeoutMs?: number;
   waitWindowMs?: number;
   runTargetFn?: RunTargetFn;
   quotaPath?: string;
@@ -416,6 +451,8 @@ export function createAgentMeshServer(opts?: {
   const runsStore = opts?.runsStore;
   const profilesPath = opts?.profilesPath;
   const waitWindowMs = opts?.waitWindowMs ?? DEFAULT_MCP_WAIT_WINDOW_MS;
+  const startWaitWindowMs = opts?.waitWindowMs ?? DEFAULT_MCP_START_WAIT_MS;
+  const maxWaitWindowMs = Math.max(MAX_MCP_WAIT_WINDOW_MS, waitWindowMs);
   const runTargetFn = opts?.runTargetFn;
   const quotaPath = opts?.quotaPath;
   const ledgerFilePath = opts?.ledgerFilePath;
@@ -425,40 +462,108 @@ export function createAgentMeshServer(opts?: {
   let mcpActivitySeq = 0;
   const mcpActivityByChatId = new Map<
     string,
-    { seq: number; at: number; cwd?: string }
+    { seq: number; at: number; monitorAt?: number; cwd?: string }
   >();
-  const recordChatMcpActivity = (chatId: string | undefined, cwd?: string): void => {
+  const monitorActivityFilePath = (chatId: string): string =>
+    chatRunsFilePath(chatId, activityDir).replace(/\.json$/, ".monitor.json");
+  const recordChatMcpActivity = (
+    chatId: string | undefined,
+    cwd?: string,
+    activityOpts?: { monitor?: boolean },
+  ): void => {
     const normalized = normalizeChatId(chatId);
     if (!normalized || normalized === "__unassigned__") return;
     mcpActivitySeq += 1;
+    const now = Date.now();
     const prev = mcpActivityByChatId.get(normalized);
+    const activityPath = chatRunsFilePath(normalized, activityDir);
+    const monitorAt = activityOpts?.monitor ? now : prev?.monitorAt;
     const activity = {
       seq: mcpActivitySeq,
-      at: Date.now(),
+      at: now,
+      ...(monitorAt !== undefined ? { monitorAt } : {}),
       cwd: cwd?.trim() || prev?.cwd,
     };
     mcpActivityByChatId.set(normalized, activity);
     // A monitor can be connected to another stdio server even before a run starts.
+    // Persist general activity (<hash>.json) and explicit mesh_monitor (<hash>.monitor.json)
+    // in separate files so non-monitor calls in one process can never clobber monitorAt
+    // written by another process.
     try {
       mkdirSync(activityDir, { recursive: true });
-      const path = chatRunsFilePath(normalized, activityDir);
-      const tmp = path + "." + process.pid + ".tmp";
-      writeFileSync(tmp, JSON.stringify({ chatId: normalized, at: activity.at }), { mode: 0o600 });
-      renameSync(tmp, path);
+      const tmpSuffix = `.${process.pid}.${mcpActivitySeq}.tmp`;
+      if (activityOpts?.monitor) {
+        const monPath = monitorActivityFilePath(normalized);
+        const monTmp = monPath + tmpSuffix;
+        writeFileSync(
+          monTmp,
+          JSON.stringify({ chatId: normalized, monitorAt: now }),
+          { mode: 0o600 },
+        );
+        renameSync(monTmp, monPath);
+      }
+      const actTmp = activityPath + tmpSuffix;
+      writeFileSync(
+        actTmp,
+        JSON.stringify({
+          chatId: normalized,
+          at: activity.at,
+        }),
+        { mode: 0o600 },
+      );
+      renameSync(actTmp, activityPath);
     } catch {
       // Read-only state directories still support same-process binding.
     }
   };
   const mergeRecentActivity = () => {
+    const now = Date.now();
     try {
       for (const name of readdirSync(activityDir)) {
         if (!name.endsWith(".json")) continue;
         try {
-          const { chatId, at } = JSON.parse(readFileSync(join(activityDir, name), "utf8"));
-          if (typeof chatId !== "string" || !Number.isFinite(at) || Date.now() - at > 30_000) continue;
-          const prev = mcpActivityByChatId.get(chatId);
-          if (!prev || at > prev.at) {
-            mcpActivityByChatId.set(chatId, { at, seq: ++mcpActivitySeq, cwd: prev?.cwd });
+          const parsed = JSON.parse(readFileSync(join(activityDir, name), "utf8")) as {
+            chatId?: unknown;
+            at?: unknown;
+            monitorAt?: unknown;
+          };
+          if (typeof parsed.chatId !== "string" || !parsed.chatId) continue;
+          const validAt =
+            typeof parsed.at === "number" && Number.isFinite(parsed.at) ? parsed.at : undefined;
+          const validMonitorAt =
+            typeof parsed.monitorAt === "number" && Number.isFinite(parsed.monitorAt)
+              ? parsed.monitorAt
+              : undefined;
+          const freshAt =
+            validAt !== undefined && validAt > 0 && now - validAt <= MCP_ACTIVITY_FRESH_MS
+              ? validAt
+              : undefined;
+          const freshMonitorAt =
+            validMonitorAt !== undefined &&
+            validMonitorAt > 0 &&
+            now - validMonitorAt <= MCP_ACTIVITY_FRESH_MS
+              ? validMonitorAt
+              : undefined;
+          if (freshAt === undefined && freshMonitorAt === undefined) {
+            continue;
+          }
+          const prev = mcpActivityByChatId.get(parsed.chatId);
+          const nextAt = Math.max(prev?.at ?? 0, freshAt ?? 0, freshMonitorAt ?? 0);
+          const nextMonitorAt =
+            prev?.monitorAt !== undefined || freshMonitorAt !== undefined
+              ? Math.max(prev?.monitorAt ?? 0, freshMonitorAt ?? 0)
+              : undefined;
+          const atAdvanced = !prev || nextAt > prev.at;
+          const monitorAdvanced =
+            nextMonitorAt !== undefined &&
+            (prev?.monitorAt === undefined || nextMonitorAt > prev.monitorAt);
+          if (atAdvanced || monitorAdvanced) {
+            mcpActivityByChatId.set(parsed.chatId, {
+              at: nextAt,
+              ...(nextMonitorAt !== undefined ? { monitorAt: nextMonitorAt } : {}),
+              seq: ++mcpActivitySeq,
+              cwd: prev?.cwd,
+            });
           }
         } catch {
           // Skip unreadable entries.
@@ -471,6 +576,126 @@ export function createAgentMeshServer(opts?: {
   const titlesSyncOpts: SyncHostChatTitlesOptions = {
     ...opts?.chatTitlesSync,
     titlesPath,
+  };
+  const bypassAgConvCache = Boolean(opts?.chatTitlesSync?.fetchFn || opts?.chatTitlesSync?.env);
+  let agConvCache: { at: number; conversations: unknown[] } | null = null;
+  let agConvInFlight: Promise<unknown[]> | null = null;
+  const bypassLocalNativeCache = Boolean(opts?.runsStore);
+  const localNativeCache = new Map<string, { at: number; runs: LiveRunRecord[] }>();
+  const titleSyncInFlight = new Map<string, Promise<{ titles: ChatTitlesMap; updated: number }>>();
+  const effectiveTitleSyncTimeoutMs =
+    opts?.titleSyncTimeoutMs !== undefined
+      ? opts.titleSyncTimeoutMs
+      : opts?.chatTitlesSync
+        ? undefined
+        : DEFAULT_TITLE_SYNC_TIMEOUT_MS;
+
+  const monitorRuntime: MonitorSnapshotRuntime = {
+    getAntigravityConversations: async (syncOpts) => {
+      if (syncOpts?.conversations) return syncOpts.conversations;
+      if (bypassAgConvCache) return listAntigravityConversations(syncOpts);
+      const now = Date.now();
+      if (agConvCache && now - agConvCache.at < ANTIGRAVITY_CONVERSATIONS_CACHE_TTL_MS) {
+        return agConvCache.conversations;
+      }
+      if (!agConvInFlight) {
+        agConvInFlight = listAntigravityConversations(syncOpts)
+          .then((conversations) => {
+            agConvCache = { at: Date.now(), conversations };
+            return conversations;
+          })
+          .catch(() => agConvCache?.conversations ?? [])
+          .finally(() => {
+            agConvInFlight = null;
+          });
+      }
+      if (agConvCache) {
+        return agConvCache.conversations;
+      }
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      try {
+        return await Promise.race([
+          agConvInFlight,
+          new Promise<unknown[]>((resolve) => {
+            timer = setTimeout(() => resolve([]), ANTIGRAVITY_CONVERSATIONS_COLD_TIMEOUT_MS);
+          }),
+        ]);
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+    },
+    getLocalNativeRuns: (scope, homeDir) => {
+      if (bypassLocalNativeCache) {
+        return localNativeRuns(scope, homeDir);
+      }
+      const now = Date.now();
+      const cacheKey = `${scope ? `chat:${scope}` : "global"}\0${homeDir ?? ""}`;
+      const cached = localNativeCache.get(cacheKey);
+      if (cached && now - cached.at < LOCAL_NATIVE_RUNS_CACHE_TTL_MS) {
+        return cached.runs;
+      }
+      const runs = localNativeRuns(scope, homeDir);
+      if (localNativeCache.size >= 50) {
+        for (const [k, v] of localNativeCache) {
+          if (now - v.at >= LOCAL_NATIVE_RUNS_CACHE_TTL_MS) {
+            localNativeCache.delete(k);
+          }
+        }
+        if (localNativeCache.size >= 50) {
+          const oldestKey = localNativeCache.keys().next().value;
+          if (oldestKey !== undefined) localNativeCache.delete(oldestKey);
+        }
+      }
+      localNativeCache.set(cacheKey, { at: now, runs });
+      return runs;
+    },
+    syncTitles: async (chatIds, syncOpts) => {
+      const targetTitlesPath = syncOpts?.titlesPath ?? titlesPath;
+      if (effectiveTitleSyncTimeoutMs === undefined) {
+        return (await syncHostChatTitles(chatIds, syncOpts)).titles;
+      }
+      const normalizedIds = Array.from(
+        new Set(
+          chatIds
+            .map((id) => normalizeChatId(id ?? undefined))
+            .filter((id): id is string => Boolean(id)),
+        ),
+      ).sort();
+      if (normalizedIds.length === 0) {
+        return loadChatTitles(targetTitlesPath);
+      }
+      const dedupKey = `${JSON.stringify(normalizedIds)}|${syncOpts?.force ? "1" : "0"}`;
+      let inFlight = titleSyncInFlight.get(dedupKey);
+      if (!inFlight) {
+        inFlight = syncHostChatTitles(normalizedIds, syncOpts)
+          .catch(() => ({
+            titles: loadChatTitles(targetTitlesPath),
+            updated: 0,
+          }))
+          .finally(() => {
+            titleSyncInFlight.delete(dedupKey);
+          });
+        titleSyncInFlight.set(dedupKey, inFlight);
+      }
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      try {
+        const outcome = await Promise.race([
+          inFlight.then((r) => ({ timedOut: false as const, titles: r.titles })),
+          new Promise<{ timedOut: true }>((resolve) => {
+            timer = setTimeout(
+              () => resolve({ timedOut: true }),
+              Math.max(0, effectiveTitleSyncTimeoutMs),
+            );
+          }),
+        ]);
+        if (!outcome.timedOut) {
+          return outcome.titles;
+        }
+        return loadChatTitles(targetTitlesPath);
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+    },
   };
   const presetOpts = profilesPath ? { profilesPath } : undefined;
   const server = new McpServer({
@@ -585,7 +810,7 @@ export function createAgentMeshServer(opts?: {
     {
       title: "Research Subagent",
       description:
-        "Run read-only codebase research using the configured research role (or an explicit OpenCode/Codex/Antigravity/Claude/Ollama model and variant) and return concise findings with file:line citations.",
+        "Run read-only codebase research using the configured research role (or an explicit OpenCode/Codex/Antigravity/Claude/Ollama model and variant) and return concise findings with file:line citations. Fast auto-detach (~1.5s, or set background: true for parallel launches) returns a runId immediately so parallel calls don't block other chats; poll with mesh_wait (supports single runId or batch runIds).",
       inputSchema: {
         query: z.string().min(1).describe("What to find or analyze in the repository."),
         cwd: z.string().min(1).describe("Absolute path to the working directory/repository."),
@@ -603,7 +828,7 @@ export function createAgentMeshServer(opts?: {
         background: z
           .boolean()
           .optional()
-          .describe("Return immediately with runId while running in the background (poll with mesh_wait). Long runs also auto-detach safely before the host MCP timeout."),
+          .describe("Return immediately with runId while running in the background (recommended for parallel launches; poll with mesh_wait using runId or batch runIds). Non-background runs also fast auto-detach after ~1.5s."),
         inheritContext: z.boolean().optional().describe("Inherit host skills, project rules, and portable MCP servers (default: config inheritance.enabled)."),
         chatId: z.string().optional().describe("Optional conversation / chat ID to isolate this subagent run."),
       },
@@ -719,7 +944,8 @@ export function createAgentMeshServer(opts?: {
         }
 
         const waited = await jobRegistry.wait(runId, {
-          waitMs: waitWindowMs,
+          waitMs: startWaitWindowMs,
+          maxWaitMs: maxWaitWindowMs,
           signal: (extra as { signal?: AbortSignal } | undefined)?.signal,
           onProgressTick: (elapsedMs) =>
             sendProgressNotificationBestEffort(extra, elapsedMs, targetRole, runId),
@@ -727,7 +953,7 @@ export function createAgentMeshServer(opts?: {
         if (waited?.done) {
           return waited.response;
         }
-        return buildRunningJobResponse(job, waited?.elapsedMs ?? waitWindowMs, runsStore);
+        return buildRunningJobResponse(job, waited?.elapsedMs ?? startWaitWindowMs, runsStore);
       } catch (error) {
         return errorResponse(error instanceof Error ? error.message : String(error));
       }
@@ -739,7 +965,7 @@ export function createAgentMeshServer(opts?: {
     {
       title: "Delegate Subagent",
       description:
-        "Delegate a coding, UI/design, review, verification, or manual QA/testing task to a configured role (e.g. coder_routine, ui_design, checker, manual_tester, auto), with complexity + UI routing, image/file attachments, inherited host skills/MCP, auto-detach for long runs, and automatic worktree cleanup.",
+        "Delegate a coding, UI/design, review, verification, or manual QA/testing task to a configured role (e.g. coder_routine, ui_design, checker, manual_tester, auto), with complexity + UI routing, image/file attachments, inherited host skills/MCP, fast auto-detach (~1.5s or background: true for parallel launches; poll via mesh_wait with runId or batch runIds), and automatic worktree cleanup.",
       inputSchema: {
         task: z.string().min(1).describe("Task specification, acceptance criteria, and test instructions."),
         cwd: z.string().min(1).describe("Absolute path to the target repository or working directory."),
@@ -763,7 +989,7 @@ export function createAgentMeshServer(opts?: {
         background: z
           .boolean()
           .optional()
-          .describe("Return immediately with runId while running in the background (poll with mesh_wait). Long runs also auto-detach safely before the host MCP timeout."),
+          .describe("Return immediately with runId while running in the background (recommended for parallel launches; poll with mesh_wait using runId or batch runIds). Non-background runs also fast auto-detach after ~1.5s."),
         inheritContext: z.boolean().optional().describe("Inherit host skills, project rules, and portable MCP servers (default: config inheritance.enabled)."),
         worktree: z
           .boolean()
@@ -939,9 +1165,10 @@ export function createAgentMeshServer(opts?: {
           return buildRunningJobResponse(job, 0, runsStore);
         }
 
-        const remainingWaitMs = Math.max(0, waitWindowMs - (Date.now() - requestStartedAt));
+        const remainingWaitMs = Math.max(0, startWaitWindowMs - (Date.now() - requestStartedAt));
         const waited = await jobRegistry.wait(runId, {
           waitMs: remainingWaitMs,
+          maxWaitMs: maxWaitWindowMs,
           signal: (extra as { signal?: AbortSignal } | undefined)?.signal,
           onProgressTick: (elapsedMs) =>
             sendProgressNotificationBestEffort(extra, elapsedMs, targetRole, runId),
@@ -966,33 +1193,276 @@ export function createAgentMeshServer(opts?: {
     {
       title: "Wait For Subagent",
       description:
-        "Wait for a running or background mesh_delegate / mesh_research run by runId (strictly scoped to chatId). Returns the completed output once finished, or status='running' if still active so you can continue waiting without hitting host MCP timeouts.",
+        "Wait for one (runId) or multiple (runIds) running/background mesh_delegate or mesh_research runs (strictly scoped to chatId). Uses a short bounded wait slice (default 8s, max 15s) to avoid blocking parallel chats or monitor UI, returning immediately as soon as any run finishes.",
       inputSchema: {
-        runId: z.string().min(1).describe("The runId returned by mesh_delegate or mesh_research."),
-        chatId: z.string().optional().describe("Conversation / chat ID that owns this run."),
+        runId: z.string().min(1).optional().describe("Single runId returned by mesh_delegate or mesh_research."),
+        runIds: z
+          .array(z.string().min(1))
+          .min(1)
+          .max(20)
+          .optional()
+          .describe("Multiple runIds to wait on together; returns immediately as soon as any run finishes (or after waitMs)."),
+        chatId: z.string().optional().describe("Conversation / chat ID that owns the run(s)."),
         waitMs: z
           .number()
           .int()
           .min(0)
-          .max(MAX_MCP_WAIT_WINDOW_MS)
+          .max(150_000)
           .optional()
-          .describe("Maximum milliseconds to wait before returning current running status (default: 150000)."),
+          .describe(`Maximum milliseconds to wait before returning current running status (default: ${DEFAULT_MCP_WAIT_WINDOW_MS}, clamped to ${MAX_MCP_WAIT_WINDOW_MS}).`),
       },
     },
-    async ({ runId, chatId, waitMs }, extra) => {
+    async ({ runId, runIds, chatId, waitMs }, extra) => {
       try {
         const effectiveChatId = extractChatIdFromExtra(extra) ?? normalizeChatId(chatId);
         recordChatMcpActivity(effectiveChatId);
-        const trimmedRunId = runId.trim();
+
+        const findScopedPersistedRun = (id: string): LiveRunRecord | null =>
+          effectiveChatId
+            ? findLiveRun(id, { ...runsStore, scope: "chat", chatId: effectiveChatId })
+            : (() => {
+                const found = findLiveRun(id, {
+                  ...runsStore,
+                  scope: "global",
+                  chatId: undefined,
+                });
+                return found && !found.chatId ? found : null;
+              })();
+
+        const trimmedSingle = runId?.trim() || undefined;
+        const hasBatch = Array.isArray(runIds) && runIds.length > 0;
+        if (!trimmedSingle && !hasBatch) {
+          return errorResponse('Either "runId" or "runIds" is required.');
+        }
+
+        const effectiveWait = Math.max(0, Math.min(waitMs ?? waitWindowMs, maxWaitWindowMs));
+
+        if (hasBatch) {
+          const uniqueRunIds = Array.from(
+            new Set(
+              [...(trimmedSingle ? [trimmedSingle] : []), ...runIds!]
+                .map((id) => id.trim())
+                .filter(Boolean),
+            ),
+          );
+          if (uniqueRunIds.length === 0) {
+            return errorResponse('Either "runId" or "runIds" is required.');
+          }
+          if (uniqueRunIds.length > 20) {
+            return errorResponse("At most 20 unique runIds may be waited on at once.");
+          }
+
+          const accessibleJobs = new Map<string, ManagedMcpJob>();
+          const accessiblePersisted = new Map<string, LiveRunRecord>();
+          const notFoundSet = new Set<string>();
+          const inMemoryRunningIds: string[] = [];
+          let hasAlreadyCompleted = false;
+
+          for (const id of uniqueRunIds) {
+            const job = jobRegistry.get(id);
+            if (job) {
+              if (!jobRegistry.canAccess(job, effectiveChatId)) {
+                notFoundSet.add(id);
+              } else {
+                accessibleJobs.set(id, job);
+                if (job.settled !== undefined) {
+                  hasAlreadyCompleted = true;
+                } else {
+                  inMemoryRunningIds.push(id);
+                }
+              }
+              continue;
+            }
+            const persisted = findScopedPersistedRun(id);
+            if (!persisted) {
+              notFoundSet.add(id);
+            } else {
+              accessiblePersisted.set(id, persisted);
+              if (persisted.status !== "running") {
+                hasAlreadyCompleted = true;
+              }
+            }
+          }
+
+          if (notFoundSet.size === uniqueRunIds.length) {
+            return errorResponse("Run not found in this chat.");
+          }
+
+          let waitedInBatch = false;
+          if (!hasAlreadyCompleted && inMemoryRunningIds.length > 0) {
+            waitedInBatch = true;
+            await jobRegistry.waitAny(inMemoryRunningIds, {
+              waitMs: effectiveWait,
+              maxWaitMs: maxWaitWindowMs,
+              signal: (extra as { signal?: AbortSignal } | undefined)?.signal,
+              onProgressTick: (elapsedMs, activeRunId) => {
+                const activeJob = jobRegistry.get(activeRunId);
+                sendProgressNotificationBestEffort(
+                  extra,
+                  elapsedMs,
+                  activeJob?.role ?? "subagent",
+                  activeRunId,
+                );
+              },
+            });
+          }
+
+          const completed: Array<{
+            runId: string;
+            ok: boolean;
+            role: string;
+            runner?: string;
+            model?: string;
+            durationMs?: number;
+            error?: string;
+            output: string;
+          }> = [];
+          const running: Array<{
+            runId: string;
+            op: string;
+            role: string;
+            runner?: string;
+            model?: string;
+            elapsedMs: number;
+            detachedFromServer?: boolean;
+            logTail?: string;
+          }> = [];
+          const notFound: string[] = [];
+
+          for (const id of uniqueRunIds) {
+            if (notFoundSet.has(id)) {
+              notFound.push(id);
+              continue;
+            }
+            const job = accessibleJobs.get(id);
+            if (job) {
+              if (job.settled !== undefined) {
+                const sc = job.settled.structuredContent ?? {};
+                const ok = typeof sc.ok === "boolean" ? sc.ok : !job.settled.isError;
+                const role = typeof sc.role === "string" ? sc.role : job.role;
+                const runner = typeof sc.runner === "string" ? sc.runner : undefined;
+                const model = typeof sc.model === "string" ? sc.model : undefined;
+                const durationMs =
+                  typeof sc.durationMs === "number"
+                    ? sc.durationMs
+                    : Math.max(0, (job.settledAtMs ?? Date.now()) - job.startedAtMs);
+                const error = typeof sc.error === "string" ? sc.error : undefined;
+                const output = job.settled.content.map((c) => c.text).join("\n");
+                completed.push({
+                  runId: id,
+                  ok,
+                  role,
+                  ...(runner ? { runner } : {}),
+                  ...(model ? { model } : {}),
+                  durationMs,
+                  ...(error ? { error } : {}),
+                  output,
+                });
+              } else {
+                const scopedOpts: LiveRunsStoreOptions & { scope: "chat" | "global" } = job.chatId
+                  ? { ...runsStore, scope: "chat", chatId: job.chatId }
+                  : { ...runsStore, scope: "global", chatId: undefined };
+                const live = findLiveRun(job.runId, scopedOpts);
+                running.push({
+                  runId: id,
+                  op: job.op,
+                  role: job.role,
+                  ...(live?.runner ? { runner: live.runner } : {}),
+                  ...(live?.model ? { model: live.model } : {}),
+                  elapsedMs: Math.max(0, Date.now() - job.startedAtMs),
+                  ...(live?.logTail ? { logTail: live.logTail.slice(-1500) } : {}),
+                });
+              }
+              continue;
+            }
+
+            let persisted = accessiblePersisted.get(id);
+            if (!persisted) {
+              notFound.push(id);
+              continue;
+            }
+            if (persisted.status === "running" && waitedInBatch) {
+              persisted = findScopedPersistedRun(id) ?? persisted;
+            }
+            if (persisted.status !== "running") {
+              const ok = persisted.status === "ok";
+              completed.push({
+                runId: persisted.id,
+                ok,
+                role: persisted.role,
+                runner: persisted.runner,
+                ...(persisted.model ? { model: persisted.model } : {}),
+                ...(persisted.durationMs !== undefined ? { durationMs: persisted.durationMs } : {}),
+                ...(persisted.error ? { error: persisted.error } : {}),
+                output: persisted.resultPreview ?? persisted.error ?? "",
+              });
+            } else {
+              const started = Date.parse(persisted.startedAt);
+              running.push({
+                runId: persisted.id,
+                op: persisted.op,
+                role: persisted.role,
+                runner: persisted.runner,
+                ...(persisted.model ? { model: persisted.model } : {}),
+                elapsedMs: Number.isFinite(started) ? Math.max(0, Date.now() - started) : 0,
+                detachedFromServer: true,
+                ...(persisted.logTail ? { logTail: persisted.logTail.slice(-1500) } : {}),
+              });
+            }
+          }
+
+          const ok = notFound.length === 0 && completed.every((c) => c.ok);
+          const status =
+            running.length > 0
+              ? ("running" as const)
+              : ok
+                ? ("done" as const)
+                : ("failed" as const);
+          const remainingIds = running.map((r) => r.runId);
+          const nextAction =
+            remainingIds.length > 0
+              ? `Subagents still running in the background. Call mesh_wait(${
+                  effectiveChatId
+                    ? `{ runIds: ${JSON.stringify(remainingIds)}, chatId: ${JSON.stringify(effectiveChatId)} }`
+                    : `{ runIds: ${JSON.stringify(remainingIds)} }`
+                }) to continue waiting without restarting them.`
+              : undefined;
+
+          const summary = {
+            status,
+            ...(effectiveChatId ? { chatId: effectiveChatId } : {}),
+            completed,
+            running,
+            ...(notFound.length > 0 ? { notFound } : {}),
+            ...(nextAction ? { nextAction } : {}),
+          };
+
+          return {
+            content: [{ type: "text" as const, text: JSON.stringify(summary, null, 2) }],
+            structuredContent: {
+              status,
+              ...(effectiveChatId ? { chatId: effectiveChatId } : {}),
+              ok,
+              completedCount: completed.length,
+              runningCount: running.length,
+              completed,
+              running,
+              ...(notFound.length > 0 ? { notFound } : {}),
+              ...(nextAction ? { nextAction } : {}),
+            },
+          };
+        }
+
+        const trimmedRunId = trimmedSingle!;
         const job = jobRegistry.get(trimmedRunId);
 
         if (job) {
           if (!jobRegistry.canAccess(job, effectiveChatId)) {
             return errorResponse("Run not found in this chat.");
           }
-          const effectiveWait = Math.min(waitMs ?? waitWindowMs, MAX_MCP_WAIT_WINDOW_MS);
           const waited = await jobRegistry.wait(trimmedRunId, {
             waitMs: effectiveWait,
+            maxWaitMs: maxWaitWindowMs,
             signal: (extra as { signal?: AbortSignal } | undefined)?.signal,
             onProgressTick: (elapsedMs) =>
               sendProgressNotificationBestEffort(extra, elapsedMs, job.role, job.runId),
@@ -1004,16 +1474,7 @@ export function createAgentMeshServer(opts?: {
         }
 
         // Fallback to persisted run store (e.g. completed prior to restart or pruned from memory).
-        const persisted = effectiveChatId
-          ? findLiveRun(trimmedRunId, { ...runsStore, scope: "chat", chatId: effectiveChatId })
-          : (() => {
-              const found = findLiveRun(trimmedRunId, {
-                ...runsStore,
-                scope: "global",
-                chatId: undefined,
-              });
-              return found && !found.chatId ? found : null;
-            })();
+        const persisted = findScopedPersistedRun(trimmedRunId);
 
         if (!persisted) {
           return errorResponse("Run not found in this chat.");
@@ -1104,7 +1565,7 @@ export function createAgentMeshServer(opts?: {
     },
     async ({ runId, chatId }, extra) => {
       const effectiveChatId = extractChatIdFromExtra(extra) ?? normalizeChatId(chatId);
-      recordChatMcpActivity(effectiveChatId);
+      recordChatMcpActivity(effectiveChatId, undefined, { monitor: true });
       const snapshot = await buildChatMonitorSnapshot(
         effectiveChatId,
         runId,
@@ -1112,6 +1573,7 @@ export function createAgentMeshServer(opts?: {
         profilesPath,
         titlesSyncOpts,
         false, // Native conversation contents are restricted to app-only snapshot calls.
+        monitorRuntime,
       );
       const running = snapshot.runs.filter((r) => r.status === "running").length;
       const chatTitle = "chatTitle" in snapshot ? snapshot.chatTitle : undefined;
@@ -1155,6 +1617,7 @@ export function createAgentMeshServer(opts?: {
         runsStore,
         profilesPath,
         titlesSyncOpts,
+        monitorRuntime,
       );
       const running = snapshot.runs.filter((r) => r.status === "running").length;
       const lines = [
@@ -1189,13 +1652,22 @@ export function createAgentMeshServer(opts?: {
       const effectiveScope = scope ?? "chat";
       const snapshot =
         effectiveScope === "global"
-          ? await buildGlobalMonitorSnapshot(chatId, undefined, runsStore, profilesPath, titlesSyncOpts)
+          ? await buildGlobalMonitorSnapshot(
+              chatId,
+              undefined,
+              runsStore,
+              profilesPath,
+              titlesSyncOpts,
+              monitorRuntime,
+            )
           : await buildChatMonitorSnapshot(
               extractChatIdFromExtra(extra) ?? normalizeChatId(chatId),
               undefined,
               runsStore,
               profilesPath,
               titlesSyncOpts,
+              true,
+              monitorRuntime,
             );
       return {
         content: [{ type: "text" as const, text: JSON.stringify(snapshot) }],
@@ -1215,7 +1687,13 @@ export function createAgentMeshServer(opts?: {
     },
     async (_, extra) => {
       const mesh = listLiveRuns({ ...runsStore, scope: "global", chatId: undefined });
-      const { runs: allRuns, opts: syncOpts } = await monitorData(mesh, undefined, runsStore, titlesSyncOpts);
+      const { runs: allRuns, opts: syncOpts } = await monitorData(
+        mesh,
+        undefined,
+        runsStore,
+        titlesSyncOpts,
+        monitorRuntime,
+      );
       const currentChatId = extractChatIdFromExtra(extra);
       mergeRecentActivity();
       // The pane and the worker may use different stdio processes. Only run
@@ -1230,7 +1708,7 @@ export function createAgentMeshServer(opts?: {
         ...allRuns.map((r) => r.chatId),
         ...mcpActivityByChatId.keys(),
       ];
-      const { titles } = await syncHostChatTitles(chatIds, syncOpts);
+      const titles = await monitorRuntime.syncTitles(chatIds, syncOpts);
       const seenChatIds = new Set<string>();
       const chats: Array<
         ChatSummary & { chatId: string; meshCount?: number; mcpActivitySeq?: number; mcpActivityAt?: number }
@@ -1249,6 +1727,7 @@ export function createAgentMeshServer(opts?: {
           ...(activity
             ? { mcpActivitySeq: activity.seq }
             : {}),
+          ...(activity?.monitorAt !== undefined ? { monitorAt: activity.monitorAt } : {}),
         });
       }
       for (const [id, activity] of mcpActivityByChatId) {
@@ -1264,6 +1743,7 @@ export function createAgentMeshServer(opts?: {
           lastActivityAt: new Date(activity.at).toISOString(),
           mcpActivitySeq: activity.seq,
           mcpActivityAt: activity.at,
+          ...(activity.monitorAt !== undefined ? { monitorAt: activity.monitorAt } : {}),
         });
       }
       chats.sort((a, b) => {
@@ -1347,6 +1827,7 @@ export function createAgentMeshServer(opts?: {
                 runsStore,
                 profilesPath,
                 titlesSyncOpts,
+                monitorRuntime,
               )
             : await buildChatMonitorSnapshot(
                 extractChatIdFromExtra(extra) ?? normalizeChatId(chatId),
@@ -1354,6 +1835,8 @@ export function createAgentMeshServer(opts?: {
                 runsStore,
                 profilesPath,
                 titlesSyncOpts,
+                true,
+                monitorRuntime,
               );
         return {
           content: [{ type: "text" as const, text: JSON.stringify(snapshot) }],
@@ -1410,6 +1893,7 @@ export function createAgentMeshServer(opts?: {
                 runsStore,
                 profilesPath,
                 refreshOpts,
+                monitorRuntime,
               )
             : await buildChatMonitorSnapshot(
                 extractChatIdFromExtra(extra) ?? targetChatId,
@@ -1417,6 +1901,8 @@ export function createAgentMeshServer(opts?: {
                 runsStore,
                 profilesPath,
                 refreshOpts,
+                true,
+                monitorRuntime,
               );
         return {
           content: [{ type: "text" as const, text: JSON.stringify(snapshot) }],

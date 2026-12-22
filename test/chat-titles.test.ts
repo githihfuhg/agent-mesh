@@ -290,4 +290,60 @@ describe("chat titles store, priority, host resolvers, and chat label formatting
     const codexRes = readCodexSessionTitles(new Set(["codex-1"]), { homeDir: fakeHome });
     expect(codexRes.get("codex-1")).toBe("Add unit tests for chat titles");
   });
+
+  it("preserves concurrent manual chat renames made while syncHostChatTitles RPC is in flight", async () => {
+    let releaseRpc!: () => void;
+    let rpcStarted!: () => void;
+    const startedPromise = new Promise<void>((resolve) => {
+      rpcStarted = resolve;
+    });
+    const gate = new Promise<void>((resolve) => {
+      releaseRpc = resolve;
+    });
+
+    const mockFetch = async () => {
+      rpcStarted();
+      await gate;
+      return new Response(
+        JSON.stringify({
+          conversations: [
+            { id: "conv-race-1", annotations: { title: "Host Title Attempt" } },
+            { id: "conv-race-2", annotations: { title: "Host Title Two" } },
+          ],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    };
+
+    const env = {
+      ANTIGRAVITY_LS_ADDRESS: "localhost:50004",
+      ANTIGRAVITY_CSRF_TOKEN: "secret-token",
+    };
+
+    const syncPromise = syncHostChatTitles(["conv-race-1", "conv-race-2"], {
+      titlesPath,
+      env,
+      homeDir: tempDir,
+      fetchFn: mockFetch,
+      nowMs: 2_000_000,
+    });
+
+    await startedPromise;
+    // User manually renames conv-race-1 while the host RPC is still in flight
+    setManualChatTitle("conv-race-1", "Pinned Manual Title", { titlesPath });
+    releaseRpc();
+
+    const result = await syncPromise;
+    expect(result.updated).toBe(1);
+    expect(result.titles["conv-race-1"]?.title).toBe("Pinned Manual Title");
+    expect(result.titles["conv-race-1"]?.source).toBe("manual");
+    expect(result.titles["conv-race-2"]?.title).toBe("Host Title Two");
+    expect(result.titles["conv-race-2"]?.source).toBe("host");
+
+    const persisted = loadChatTitles(titlesPath);
+    expect(persisted["conv-race-1"]?.title).toBe("Pinned Manual Title");
+    expect(persisted["conv-race-1"]?.source).toBe("manual");
+    expect(persisted["conv-race-2"]?.title).toBe("Host Title Two");
+    expect(persisted["conv-race-2"]?.source).toBe("host");
+  });
 });

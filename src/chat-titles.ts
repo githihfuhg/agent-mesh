@@ -213,11 +213,12 @@ export function shouldUpdateChatTitle(
   return false;
 }
 
-export function recordChatTitle(
+export function upsertChatTitle(
+  map: ChatTitlesMap,
   chatId: string | undefined | null,
   rawTitle: string | undefined | null,
   source: ChatTitleSource,
-  opts?: ChatTitleStoreOptions & { harness?: ChatHarnessKind },
+  opts?: { now?: string; harness?: ChatHarnessKind },
 ): ChatTitleEntry | null {
   const id = normalizeChatId(chatId);
   if (!id) return null;
@@ -225,11 +226,9 @@ export function recordChatTitle(
     source === "prompt" ? extractPromptSnippetTitle(rawTitle) : normalizeChatTitle(rawTitle);
   if (!title) return null;
 
-  const path = opts?.titlesPath ?? chatTitlesPath();
-  const current = loadChatTitles(path);
-  const existing = current[id];
+  const existing = map[id];
   if (!shouldUpdateChatTitle(existing, title, source)) {
-    return existing ?? null;
+    return null;
   }
 
   const entry: ChatTitleEntry = {
@@ -238,9 +237,30 @@ export function recordChatTitle(
     updatedAt: opts?.now ?? new Date().toISOString(),
     ...(opts?.harness ? { harness: opts.harness } : existing?.harness ? { harness: existing.harness } : {}),
   };
-  current[id] = entry;
-  saveChatTitles(current, path);
+  map[id] = entry;
   return entry;
+}
+
+export function recordChatTitle(
+  chatId: string | undefined | null,
+  rawTitle: string | undefined | null,
+  source: ChatTitleSource,
+  opts?: ChatTitleStoreOptions & { harness?: ChatHarnessKind },
+): ChatTitleEntry | null {
+  const id = normalizeChatId(chatId);
+  if (!id) return null;
+  const path = opts?.titlesPath ?? chatTitlesPath();
+  const current = loadChatTitles(path);
+  const existing = current[id];
+  const updated = upsertChatTitle(current, id, rawTitle, source, {
+    now: opts?.now,
+    harness: opts?.harness,
+  });
+  if (!updated) {
+    return existing ?? null;
+  }
+  saveChatTitles(current, path);
+  return updated;
 }
 
 export function setManualChatTitle(
@@ -557,20 +577,20 @@ export async function syncHostChatTitles(
     return { titles, updated: 0 };
   }
 
-  let updated = 0;
   const nowIso = new Date(nowMs).toISOString();
+  const discovered = new Map<string, { title: string; harness: ChatHarnessKind }>();
 
   const applyHostTitle = (id: string, title: string, harness: ChatHarnessKind) => {
     const normalized = normalizeChatTitle(title);
     if (!normalized) return;
     if (!shouldUpdateChatTitle(titles[id], normalized, "host")) return;
+    discovered.set(id, { title: normalized, harness });
     titles[id] = {
       title: normalized,
       source: "host",
       updatedAt: nowIso,
       harness,
     };
-    updated++;
   };
 
   // 1. Antigravity ConversationService (single batch call + bounded GetConversation for misses).
@@ -636,8 +656,23 @@ export async function syncHostChatTitles(
     }
   }
 
-  if (updated > 0) {
-    saveChatTitles(titles, path);
+  let updated = 0;
+  let mergedTitles = titles;
+  if (discovered.size > 0) {
+    // Reload latest persisted titles before merging so concurrent manual renames
+    // or overlapping syncs are never overwritten by a stale pre-RPC snapshot.
+    const latest = loadChatTitles(path);
+    for (const [id, entry] of discovered) {
+      if (upsertChatTitle(latest, id, entry.title, "host", { now: nowIso, harness: entry.harness })) {
+        updated++;
+      }
+    }
+    if (updated > 0) {
+      saveChatTitles(latest, path);
+    }
+    mergedTitles = latest;
+  } else {
+    mergedTitles = loadChatTitles(path);
   }
 
   hostSyncCache.set(cacheKey, {
@@ -645,5 +680,5 @@ export async function syncHostChatTitles(
     checkedIds: new Set(normalizedIds),
   });
 
-  return { titles, updated };
+  return { titles: mergedTitles, updated };
 }

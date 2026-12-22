@@ -25,7 +25,7 @@ import {
   detectSurfaceMode,
   formatBindWaitingHint,
   isBindWaitingStatus,
-  isUnboundChatView,
+  needsUnboundChatPoll,
   normalizeChatId,
   selectGlobalChatFilter,
   shouldApplyResponse,
@@ -67,7 +67,7 @@ function clearUnboundPollTimer() {
 
 function scheduleUnboundPoll() {
   clearUnboundPollTimer();
-  if (!isUnboundChatView(state)) {
+  if (!needsUnboundChatPoll(state)) {
     unboundBaseline = null;
     return;
   }
@@ -78,7 +78,7 @@ function scheduleUnboundPoll() {
 }
 
 async function fetchUnboundChats() {
-  if (!isUnboundChatView(state)) {
+  if (!needsUnboundChatPoll(state)) {
     clearUnboundPollTimer();
     unboundBaseline = null;
     return;
@@ -90,7 +90,7 @@ async function fetchUnboundChats() {
       name: "mesh_app_list_chats",
       arguments: {},
     });
-    if (seq !== unboundChatsSeq || !shouldApplyResponse(state, gen) || !isUnboundChatView(state)) {
+    if (seq !== unboundChatsSeq || !shouldApplyResponse(state, gen) || !needsUnboundChatPoll(state)) {
       return;
     }
     const data = extractStructured(res);
@@ -98,7 +98,7 @@ async function fetchUnboundChats() {
       const chats = data.chats as ChatSummary[];
       state.chats = chats;
       // Other Codex threads can be active while this tab is waiting for its own ID.
-      const legacyPane = /antigravity/i.test(app.getHostVersion()?.name ?? "");
+      const legacyPane = /antigravity|\bagy\b/i.test(app.getHostVersion()?.name ?? "");
       const autoChatId = normalizeChatId(data.currentChatId)
         ?? (legacyPane ? detectAutoBindChatId(unboundBaseline, chats) : null);
       if (autoChatId && bindChatManually(state, autoChatId)) {
@@ -120,7 +120,7 @@ async function fetchUnboundChats() {
   } catch {
     // Non-fatal: manual chat picker stays hidden if unavailable.
   } finally {
-    if (seq === unboundChatsSeq && shouldApplyResponse(state, gen) && isUnboundChatView(state)) {
+    if (seq === unboundChatsSeq && shouldApplyResponse(state, gen) && needsUnboundChatPoll(state)) {
       scheduleUnboundPoll();
     }
   }
@@ -346,15 +346,15 @@ async function bindToCurrentChat() {
       content: [{ type: "text", text: BIND_CHAT_MESSAGE }],
     });
     if (res?.isError) {
-      if (isUnboundChatView(state)) {
+      if (needsUnboundChatPoll(state)) {
         state.statusMessage =
           "Could not bind pane automatically. Ask the chat to call mesh_monitor.";
       }
-    } else if (isUnboundChatView(state)) {
+    } else if (needsUnboundChatPoll(state)) {
       state.statusMessage = BIND_WAITING_INITIAL_MESSAGE;
       bindWaitTimer = window.setTimeout(() => {
         bindWaitTimer = null;
-        if (!isUnboundChatView(state)) return;
+        if (!needsUnboundChatPoll(state)) return;
         if (isBindWaitingStatus(state.statusMessage)) {
           state.statusMessage = formatBindWaitingHint(state.chats.length > 0);
           render();
@@ -363,7 +363,7 @@ async function bindToCurrentChat() {
       }, BIND_WAIT_HINT_DELAY_MS);
     }
   } catch {
-    if (isUnboundChatView(state)) {
+    if (needsUnboundChatPoll(state)) {
       state.statusMessage =
         "Could not bind pane automatically. Ask the chat to call mesh_monitor.";
     }
@@ -480,7 +480,7 @@ function mountView() {
       void openFileInSidePane(file);
     },
     onRefresh: () => {
-      if (isUnboundChatView(state)) {
+      if (needsUnboundChatPoll(state)) {
         void fetchUnboundChats();
         return;
       }
@@ -547,7 +547,7 @@ app.ontoolresult = (result) => {
   render();
   if (shouldFetch) {
     void fetchSnapshot(true);
-  } else if (isUnboundChatView(state)) {
+  } else if (needsUnboundChatPoll(state)) {
     void fetchUnboundChats();
   }
 };
@@ -598,7 +598,7 @@ async function init() {
 
   render();
   await fetchSnapshot();
-  if (isUnboundChatView(state)) {
+  if (needsUnboundChatPoll(state)) {
     void fetchUnboundChats();
   }
 }

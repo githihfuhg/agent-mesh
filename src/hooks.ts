@@ -781,7 +781,7 @@ function evaluateAntigravityMidTurnGuardrail(
   return antigravitySystemMessageResult(
     "[agent-mesh guardrail] You have already read " +
       outcome.result.count +
-      ' source files directly into the main context in this turn without delegating. STOP reading files inline — split codebase exploration into narrow parallel `mesh_research` calls (never abandon running workers; wait via `mesh_wait`) and delegate code edits to `mesh_delegate`.',
+      ' source files directly into the main context in this turn without delegating. STOP reading files inline — split codebase exploration into narrow parallel `mesh_research` calls (pass `background: true` or rely on ~1.5s auto-detach; batch multiple runs in one `mesh_wait({ runIds: [...], chatId })` call and never abandon running workers) and delegate code edits to `mesh_delegate`.',
   );
 }
 
@@ -1423,7 +1423,7 @@ export function buildHookAdviceFromVerdict(
       recommendedTool: "mesh_research",
       recommendedRole: "research",
       verdict,
-      directive: `[agent-mesh judge | ${presetTag} | ${scoreTag}] Research/context task detected.${reasonNote} Delegate repo/log/dialog exploration to \`mesh_research\` (primary: ${primary}; pass \`attachments: [...]\` for any screenshots/files) instead of reading many files in the main context.${statusNote}`,
+      directive: `[agent-mesh judge | ${presetTag} | ${scoreTag}] Research/context task detected.${reasonNote} Delegate repo/log/dialog exploration to narrow parallel \`mesh_research\` calls (primary: ${primary}; pass \`background: true\` or rely on ~1.5s auto-detach, wait on multiple runs in one \`mesh_wait({ runIds: [...], chatId })\` call, and pass \`attachments: [...]\` for any screenshots/files) instead of reading many files in the main context.${statusNote}`,
     };
   }
 
@@ -1596,7 +1596,7 @@ export function buildHookAdviceFromVerdict(
         recommendedRole: "mesh-coder",
         preferNativeSubagent: true,
         verdict,
-        directive: `[agent-mesh judge | ${presetTag}] Active OpenCode routing: ${THIN_ORCHESTRATOR_GUARD} split broad exploration into narrow parallel \`mesh_research\` calls (never abandon running ones — wait via \`mesh_wait\`) or native \`task\` with \`subagent_type: "mesh-research"\`. For OpenCode-hosted models, use OpenCode's native \`task\` subagents ${openCodeSubagents} for implementation, UI, reviews, and QA/test-environment work. Use MCP \`mesh_delegate\` (${openCodeMcpRouteExamples}) when a role's primary model is hosted on an external harness (such as Codex/Antigravity) or when \`worktree: true\` is needed.${statusNote}`,
+        directive: `[agent-mesh judge | ${presetTag}] Active OpenCode routing: ${THIN_ORCHESTRATOR_GUARD} split broad exploration into narrow parallel \`mesh_research\` calls (pass \`background: true\` or rely on ~1.5s auto-detach; never abandon running ones — wait via \`mesh_wait\` with \`runIds: [...]\` in one batched call) or native \`task\` with \`subagent_type: "mesh-research"\`. For OpenCode-hosted models, use OpenCode's native \`task\` subagents ${openCodeSubagents} for implementation, UI, reviews, and QA/test-environment work. Use MCP \`mesh_delegate\` (${openCodeMcpRouteExamples}) when a role's primary model is hosted on an external harness (such as Codex/Antigravity) or when \`worktree: true\` is needed.${statusNote}`,
       };
     }
     return {
@@ -1604,7 +1604,7 @@ export function buildHookAdviceFromVerdict(
       recommendedTool: "mesh_delegate",
       recommendedRole: router.enabled ? "auto" : "coder_routine",
       verdict,
-      directive: `[agent-mesh judge | ${presetTag}] Active global routing: ${THIN_ORCHESTRATOR_GUARD} split broad exploration into narrow parallel \`mesh_research\` calls (${researchPrimary}; never abandon running ones — wait via \`mesh_wait\`), delegate implementation to \`mesh_delegate\` (\`autoRoute: true\`, \`role: "coder_routine"\`, or \`role: "ui_design"\`; pass \`attachments: [...]\` for images/files; prefer ${nativeHint} if the target matches your own active model), ${qaNote} reviews to \`role: "checker"\`.${statusNote}`,
+      directive: `[agent-mesh judge | ${presetTag}] Active global routing: ${THIN_ORCHESTRATOR_GUARD} split broad exploration into narrow parallel \`mesh_research\` calls (${researchPrimary}; pass \`background: true\` or rely on ~1.5s auto-detach; never abandon running ones — wait via \`mesh_wait\` with \`runIds: [...]\` in one batched call), delegate implementation to \`mesh_delegate\` (\`autoRoute: true\`, \`role: "coder_routine"\`, or \`role: "ui_design"\`; pass \`attachments: [...]\` for images/files; prefer ${nativeHint} if the target matches your own active model), ${qaNote} reviews to \`role: "checker"\`.${statusNote}`,
     };
   }
 

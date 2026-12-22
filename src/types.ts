@@ -435,6 +435,7 @@ export interface ChatSummary {
   totalCount: number;
   lastActivityAt: string;
   latestTask?: string;
+  monitorAt?: number;
 }
 
 export interface ProviderStatus {

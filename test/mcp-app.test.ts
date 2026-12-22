@@ -40,6 +40,7 @@ import {
   IDLE_POLL_DELAY_MS,
   isBindWaitingStatus,
   isUnboundChatView,
+  needsUnboundChatPoll,
   RUNNING_POLL_DELAY_MS,
   selectGlobalChatFilter,
   shouldApplyResponse,
@@ -1024,6 +1025,36 @@ describe("MCP App UI scope state helpers", () => {
       ),
     ).toBe(false);
 
+    // Unbound chat polling must stay active even when pendingToolInput arrives without chatId
+    expect(
+      needsUnboundChatPoll(
+        createInitialUiState({
+          scope: "chat",
+          chatId: null,
+          needsChatId: true,
+          pendingToolInput: { task: "starting" },
+        }),
+      ),
+    ).toBe(true);
+    expect(
+      needsUnboundChatPoll(
+        createInitialUiState({
+          scope: "chat",
+          chatId: "chat-a",
+          pendingToolInput: null,
+        }),
+      ),
+    ).toBe(false);
+    expect(
+      needsUnboundChatPoll(
+        createInitialUiState({
+          scope: "global",
+          chatId: null,
+          pendingToolInput: null,
+        }),
+      ),
+    ).toBe(false);
+
     expect(
       isUnboundChatView(
         createInitialUiState({
@@ -1452,8 +1483,11 @@ describe("MCP App UI scope state helpers", () => {
       expect(chatsAfterMonitor[0]?.mcpActivitySeq).toBe(1);
       const recent = chatsAfterMonitor[0]!;
       const now = recent.mcpActivityAt!;
+      expect(recent.monitorAt).toBeDefined();
       expect(detectAutoBindChatId(null, [recent], now + 500)).toBe("chat-zero-runs");
+      expect(detectAutoBindChatId(null, [recent], now + 20_000)).toBe("chat-zero-runs");
       expect(detectAutoBindChatId(null, [recent], now + 31_000)).toBeNull();
+      expect(detectAutoBindChatId(null, [{ ...recent, monitorAt: undefined }], now + 31_000)).toBeNull();
       expect(detectAutoBindChatId(null, [recent, { ...recent, chatId: "other" }], now)).toBeNull();
       expect(detectAutoBindChatId(serverBaseline, chatsAfterMonitor)).toBe("chat-zero-runs");
 
@@ -1470,5 +1504,207 @@ describe("MCP App UI scope state helpers", () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  it("prioritizes explicit monitorAt over parallel mcpActivityAt while failing closed on ambiguous monitorAt", () => {
+    const now = 1_700_000_200_000;
+
+    // 1. Initial poll (baseline === null): unique fresh monitorAt wins even when 2+ parallel chats have fresh mcpActivityAt
+    const parallelChatA: UiChatSummary = {
+      chatId: "chat-a",
+      label: "Chat A",
+      runningCount: 1,
+      totalCount: 2,
+      meshCount: 2,
+      lastActivityAt: new Date(now - 1_000).toISOString(),
+      mcpActivitySeq: 10,
+      mcpActivityAt: now - 1_000,
+    };
+    const parallelChatB: UiChatSummary = {
+      chatId: "chat-b",
+      label: "Chat B",
+      runningCount: 1,
+      totalCount: 1,
+      meshCount: 1,
+      lastActivityAt: new Date(now - 2_000).toISOString(),
+      mcpActivitySeq: 11,
+      mcpActivityAt: now - 2_000,
+    };
+    const monitoredChatC: UiChatSummary = {
+      chatId: "chat-c",
+      label: "Chat C",
+      runningCount: 0,
+      totalCount: 0,
+      meshCount: 0,
+      lastActivityAt: new Date(now - 5_000).toISOString(),
+      mcpActivitySeq: 12,
+      mcpActivityAt: now - 5_000,
+      monitorAt: now - 5_000,
+    };
+    expect(
+      detectAutoBindChatId(null, [parallelChatA, parallelChatB, monitoredChatC], now),
+    ).toBe("chat-c");
+
+    // 2+ chats with fresh monitorAt on initial poll must fail closed (return null)
+    const monitoredChatD: UiChatSummary = {
+      ...monitoredChatC,
+      chatId: "chat-d",
+      label: "Chat D",
+      monitorAt: now - 3_000,
+    };
+    expect(
+      detectAutoBindChatId(null, [parallelChatA, monitoredChatC, monitoredChatD], now),
+    ).toBeNull();
+
+    // monitorAt 30s freshness window: 20s old still binds, 60s old expires and does NOT beat fresh mcpActivityAt
+    const recentMonitorChat: UiChatSummary = {
+      chatId: "chat-recent-mon",
+      label: "Chat Recent",
+      runningCount: 0,
+      totalCount: 0,
+      lastActivityAt: new Date(now - 20_000).toISOString(),
+      mcpActivityAt: now - 20_000,
+      monitorAt: now - 20_000,
+    };
+    expect(detectAutoBindChatId(null, [recentMonitorChat], now)).toBe("chat-recent-mon");
+
+    const staleMonitorChat: UiChatSummary = {
+      ...recentMonitorChat,
+      chatId: "chat-stale-mon",
+      label: "Chat Stale",
+      lastActivityAt: new Date(now - 60_000).toISOString(),
+      mcpActivityAt: now - 60_000,
+      monitorAt: now - 60_000,
+    };
+    expect(detectAutoBindChatId(null, [staleMonitorChat], now)).toBeNull();
+
+    // Stale monitorAt (60s old) must NOT beat a brand-new mcpActivityAt on initial OR subsequent poll
+    const freshWorkerChat: UiChatSummary = {
+      chatId: "chat-fresh-worker",
+      label: "Chat Fresh Worker",
+      runningCount: 1,
+      totalCount: 1,
+      meshCount: 1,
+      lastActivityAt: new Date(now - 500).toISOString(),
+      mcpActivitySeq: 5,
+      mcpActivityAt: now - 500,
+    };
+    expect(detectAutoBindChatId(null, [staleMonitorChat, freshWorkerChat], now)).toBe(
+      "chat-fresh-worker",
+    );
+    const emptyBaseline = captureUnboundBaseline([]);
+    expect(
+      detectAutoBindChatId(
+        emptyBaseline,
+        [
+          { ...staleMonitorChat, meshCount: 0, mcpActivitySeq: 0, mcpActivityAt: 0 },
+          freshWorkerChat,
+        ],
+        now,
+      ),
+    ).toBe("chat-fresh-worker");
+
+    // 2. Multi-poll ambiguity regression:
+    // Poll 1: Chats A & B both have fresh monitorAt -> null
+    // Poll 2: Chat C does background mesh_wait while A & B remain fresh -> STILL null (must NOT bind to C!)
+    // Poll 3: Chat B explicitly bumps monitorAt -> binds to B!
+    const ambigA: UiChatSummary = {
+      chatId: "chat-ambig-a",
+      label: "Ambig A",
+      runningCount: 0,
+      totalCount: 0,
+      meshCount: 0,
+      lastActivityAt: new Date(now - 5_000).toISOString(),
+      mcpActivitySeq: 1,
+      mcpActivityAt: now - 5_000,
+      monitorAt: now - 5_000,
+    };
+    const ambigB: UiChatSummary = {
+      chatId: "chat-ambig-b",
+      label: "Ambig B",
+      runningCount: 0,
+      totalCount: 0,
+      meshCount: 0,
+      lastActivityAt: new Date(now - 4_000).toISOString(),
+      mcpActivitySeq: 2,
+      mcpActivityAt: now - 4_000,
+      monitorAt: now - 4_000,
+    };
+    expect(detectAutoBindChatId(null, [ambigA, ambigB], now)).toBeNull();
+    const ambigBaseline1 = captureUnboundBaseline([ambigA, ambigB]);
+
+    const poll2Now = now + 1_500;
+    const backgroundC: UiChatSummary = {
+      chatId: "chat-bg-c",
+      label: "Background C",
+      runningCount: 1,
+      totalCount: 1,
+      meshCount: 1,
+      lastActivityAt: new Date(poll2Now).toISOString(),
+      mcpActivitySeq: 3,
+      mcpActivityAt: poll2Now,
+    };
+    expect(detectAutoBindChatId(ambigBaseline1, [ambigA, ambigB, backgroundC], poll2Now)).toBeNull();
+    const ambigBaseline2 = captureUnboundBaseline([ambigA, ambigB, backgroundC]);
+
+    const poll3Now = now + 3_000;
+    const ambigBBumped: UiChatSummary = {
+      ...ambigB,
+      mcpActivitySeq: 4,
+      mcpActivityAt: poll3Now,
+      monitorAt: poll3Now,
+    };
+    expect(
+      detectAutoBindChatId(ambigBaseline2, [ambigA, ambigBBumped, backgroundC], poll3Now),
+    ).toBe("chat-ambig-b");
+
+    // 3. Subsequent poll (baseline !== null): newly bumped monitorAt on Chat B wins
+    // even when Chat A simultaneously bumps mcpActivitySeq / mcpActivityAt / meshCount
+    const baseA: UiChatSummary = {
+      chatId: "chat-a",
+      label: "Chat A",
+      runningCount: 1,
+      totalCount: 1,
+      meshCount: 1,
+      lastActivityAt: new Date(now - 10_000).toISOString(),
+      mcpActivitySeq: 20,
+      mcpActivityAt: now - 10_000,
+      monitorAt: now - 10_000,
+    };
+    const baseB: UiChatSummary = {
+      chatId: "chat-b",
+      label: "Chat B",
+      runningCount: 0,
+      totalCount: 0,
+      meshCount: 0,
+      lastActivityAt: new Date(now - 15_000).toISOString(),
+      mcpActivitySeq: 18,
+      mcpActivityAt: now - 15_000,
+    };
+    const baseline = captureUnboundBaseline([baseA, baseB]);
+    expect(baseline["chat-a"]?.monitorAt).toBe(now - 10_000);
+    expect(baseline["chat-b"]?.monitorAt).toBe(0);
+
+    const nextA: UiChatSummary = {
+      ...baseA,
+      totalCount: 2,
+      meshCount: 2,
+      mcpActivitySeq: 21,
+      mcpActivityAt: now,
+    };
+    const nextB: UiChatSummary = {
+      ...baseB,
+      mcpActivitySeq: 22,
+      mcpActivityAt: now,
+      monitorAt: now,
+    };
+    expect(detectAutoBindChatId(baseline, [nextA, nextB], now)).toBe("chat-b");
+
+    // 2+ chats bumping monitorAt simultaneously must fail closed (return null)
+    const nextABothMonitored: UiChatSummary = {
+      ...nextA,
+      monitorAt: now,
+    };
+    expect(detectAutoBindChatId(baseline, [nextABothMonitored, nextB], now)).toBeNull();
   });
 });

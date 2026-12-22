@@ -10,6 +10,7 @@ export const FAST_POLL_DELAY_MS = 600;
 export const RUNNING_POLL_DELAY_MS = 1_200;
 export const UNBOUND_POLL_DELAY_MS = 1_500;
 export const IDLE_POLL_DELAY_MS = 5_000;
+export const MONITOR_AUTO_BIND_WINDOW_MS = 30_000;
 
 export function formatBindWaitingHint(hasAvailableChats: boolean): string {
   return hasAvailableChats
@@ -121,12 +122,14 @@ export interface ChatSummary {
   latestTask?: string;
   mcpActivitySeq?: number;
   mcpActivityAt?: number;
+  monitorAt?: number;
 }
 
 export interface UnboundChatBaselineEntry {
   totalCount: number;
   mcpActivitySeq: number;
   mcpActivityAt: number;
+  monitorAt?: number;
 }
 
 export interface SnapshotPayload {
@@ -343,10 +346,16 @@ export function statusClass(status: string): "running" | "ok" | "failed" {
   return "failed";
 }
 
+export function needsUnboundChatPoll(
+  state: Pick<MonitorUiState, "scope" | "chatId">,
+): boolean {
+  return state.scope === "chat" && !normalizeChatId(state.chatId);
+}
+
 export function isUnboundChatView(
   state: Pick<MonitorUiState, "scope" | "chatId" | "pendingToolInput">,
 ): boolean {
-  return state.scope === "chat" && !normalizeChatId(state.chatId) && !state.pendingToolInput;
+  return needsUnboundChatPoll(state) && !state.pendingToolInput;
 }
 
 export function computePollDelayMs(
@@ -397,6 +406,7 @@ export function captureUnboundBaseline(
       totalCount: chat.meshCount ?? chat.totalCount,
       mcpActivitySeq: chat.mcpActivitySeq ?? 0,
       mcpActivityAt: chat.mcpActivityAt ?? 0,
+      monitorAt: chat.monitorAt ?? 0,
     };
   }
   return baseline;
@@ -407,6 +417,41 @@ export function detectAutoBindChatId(
   chats: ChatSummary[],
   now = Date.now(),
 ): string | null {
+  // Priority 1: explicit mesh_monitor activity (monitorAt), always subject to freshness window.
+  const freshMonitored: string[] = [];
+  const bumpedMonitored: string[] = [];
+  for (const chat of chats) {
+    const id = normalizeChatId(chat.chatId);
+    if (!id || id === UNASSIGNED_CHAT_FILTER) continue;
+    if (
+      typeof chat.monitorAt !== "number" ||
+      !Number.isFinite(chat.monitorAt) ||
+      chat.monitorAt <= 0
+    ) {
+      continue;
+    }
+    const age = now - chat.monitorAt;
+    if (age < 0 || age > MONITOR_AUTO_BIND_WINDOW_MS) {
+      continue;
+    }
+    freshMonitored.push(id);
+    if (baseline && chat.monitorAt > (baseline[id]?.monitorAt ?? 0)) {
+      bumpedMonitored.push(id);
+    }
+  }
+
+  if (!baseline) {
+    if (freshMonitored.length === 1) return freshMonitored[0]!;
+    if (freshMonitored.length > 1) return null;
+  } else {
+    if (bumpedMonitored.length === 1) return bumpedMonitored[0]!;
+    if (bumpedMonitored.length > 1) return null;
+    // Preserve monitor ambiguity across polls: if multiple chats still have fresh monitorAt
+    // and none uniquely advanced above baseline, do not fall through to general activity.
+    if (freshMonitored.length > 1) return null;
+  }
+
+  // Priority 2: general MCP activity fallback.
   const newlyActive: string[] = [];
   for (const chat of chats) {
     const id = normalizeChatId(chat.chatId);
@@ -414,7 +459,7 @@ export function detectAutoBindChatId(
     if (!baseline) {
       // Cover MCP calls that raced pane startup, never arbitrary historical chats.
       const age = now - (chat.mcpActivityAt ?? 0);
-      if (chat.mcpActivityAt && age >= 0 && age <= 30_000) newlyActive.push(id);
+      if (chat.mcpActivityAt && age >= 0 && age <= MONITOR_AUTO_BIND_WINDOW_MS) newlyActive.push(id);
       continue;
     }
     const prev = baseline[id];
