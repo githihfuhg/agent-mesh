@@ -740,7 +740,17 @@ export async function ensureFreshQuotaBudget(opts?: {
 
   if (cached) {
     const ageMs = nowMs - Date.parse(cached.updatedAt);
-    if (Number.isFinite(ageMs) && ageMs >= 0 && ageMs <= maxStaleMs) {
+    const hasExpiredReset = Object.values(cached.pools).some((pool) => {
+      if (!pool.resetAt) return false;
+      const resetMs = Date.parse(pool.resetAt);
+      return Number.isFinite(resetMs) && resetMs <= nowMs;
+    });
+    if (
+      Number.isFinite(ageMs) &&
+      ageMs >= 0 &&
+      ageMs <= maxStaleMs &&
+      !(hasExpiredReset && ageMs >= NORMAL_DEDUP_MS)
+    ) {
       return cached;
     }
   }

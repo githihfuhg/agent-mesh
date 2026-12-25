@@ -32,6 +32,7 @@ export interface WebUiServerOptions {
   ledgerPath?: string;
   userPresetsDir?: string;
   homeDir?: string;
+  codexLive?: boolean;
   runTargetFn?: RunTargetFn;
 }
 
@@ -109,6 +110,7 @@ export async function startWebUiServer(opts?: WebUiServerOptions): Promise<WebUi
   const customLedgerPath = opts?.ledgerPath ?? ledgerPath();
 
   let usageCache: { at: number; harnesses: HarnessQuotaSnapshot[] } | null = null;
+  let usageInFlight: Promise<HarnessQuotaSnapshot[]> | null = null;
   const USAGE_CACHE_TTL_MS = 60_000;
 
   async function getHarnessQuotas(forceRefresh: boolean): Promise<{
@@ -119,9 +121,15 @@ export async function startWebUiServer(opts?: WebUiServerOptions): Promise<WebUi
     if (!forceRefresh && usageCache && now - usageCache.at < USAGE_CACHE_TTL_MS) {
       return { harnesses: usageCache.harnesses, cached: true };
     }
-    const harnesses = await collectHarnessQuotas({
-      ...(opts?.homeDir ? { homeDir: opts.homeDir } : {}),
-    });
+    if (!usageInFlight) {
+      usageInFlight = collectHarnessQuotas({
+        ...(opts?.homeDir ? { homeDir: opts.homeDir } : {}),
+        ...(opts?.codexLive === false ? { codexLive: false } : {}),
+      }).finally(() => {
+        usageInFlight = null;
+      });
+    }
+    const harnesses = await usageInFlight;
     usageCache = { at: Date.now(), harnesses };
     return { harnesses, cached: false };
   }
@@ -185,8 +193,8 @@ export async function startWebUiServer(opts?: WebUiServerOptions): Promise<WebUi
         try {
           const refresh = url.searchParams.get("refresh") === "1";
           const { harnesses, cached } = await getHarnessQuotas(refresh);
-          const quotaBudget = refresh
-            ? await refreshQuotaBudget({ force: true })
+          const quotaBudget = !cached
+            ? await refreshQuotaBudget({ force: refresh, collectFn: async () => harnesses })
             : readQuotaBudget();
           return jsonResponse({ harnesses, cached, ...(quotaBudget ? { quotaBudget } : {}) });
         } catch (error) {
@@ -200,9 +208,14 @@ export async function startWebUiServer(opts?: WebUiServerOptions): Promise<WebUi
       if (req.method === "GET" && url.pathname === "/api/quota/budget") {
         try {
           const refresh = url.searchParams.get("refresh") === "1";
+          const collectFn = () =>
+            collectHarnessQuotas({
+              ...(opts?.homeDir ? { homeDir: opts.homeDir } : {}),
+              ...(opts?.codexLive === false ? { codexLive: false } : {}),
+            });
           const quotaBudget = refresh
-            ? await refreshQuotaBudget({ force: true })
-            : (readQuotaBudget() ?? (await refreshQuotaBudget()));
+            ? await refreshQuotaBudget({ force: true, collectFn })
+            : (readQuotaBudget() ?? (await refreshQuotaBudget({ collectFn })));
           return jsonResponse({ quotaBudget });
         } catch (error) {
           return jsonResponse(

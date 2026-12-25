@@ -1,7 +1,8 @@
 import { Database } from "bun:sqlite";
+import { spawn } from "node:child_process";
 import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { delimiter, dirname, isAbsolute, join } from "node:path";
 import { resolveBinary } from "./providers.ts";
 import { runSubprocess } from "./runners/shared.ts";
 import type { HarnessQuotaBucket, HarnessQuotaSnapshot } from "./types.ts";
@@ -90,6 +91,79 @@ export function parseAgyUsageJson(stdout: string): {
   }
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+interface ParsedCodexRateLimitSnapshot {
+  buckets: HarnessQuotaBucket[];
+  plan?: string;
+  creditsBalance?: string;
+}
+
+function parseCodexRateLimitSnapshot(raw: unknown): ParsedCodexRateLimitSnapshot | null {
+  if (!isRecord(raw)) return null;
+
+  const buckets: HarnessQuotaBucket[] = [];
+  const addWindow = (id: string, rawWindow: unknown) => {
+    if (!isRecord(rawWindow)) return;
+    const usedRaw = rawWindow.used_percent ?? rawWindow.usedPercent;
+    if (typeof usedRaw !== "number" || !Number.isFinite(usedRaw)) return;
+    const usedPct = clampPct(usedRaw);
+    const remainingPct = clampPct(100 - usedPct);
+    const minsRaw = rawWindow.window_minutes ?? rawWindow.windowDurationMins;
+    const mins = typeof minsRaw === "number" && Number.isFinite(minsRaw) ? minsRaw : 0;
+    const window: HarnessQuotaBucket["window"] =
+      mins >= 6 * 24 * 60
+        ? "weekly"
+        : mins >= 240 && mins <= 360
+          ? "5h"
+          : "custom";
+    const label =
+      window === "weekly"
+        ? "Weekly limit"
+        : window === "5h"
+          ? "5h limit"
+          : mins > 0
+            ? `${Math.round(mins / 60)}h limit`
+            : "Rate limit";
+    const resetAt = normalizeResetIso(rawWindow.resets_at ?? rawWindow.resetsAt);
+    buckets.push({
+      id,
+      group: "Codex",
+      label,
+      window,
+      remainingPct,
+      usedPct,
+      ...(resetAt ? { resetAt } : {}),
+    });
+  };
+
+  addWindow("codex-primary", raw.primary);
+  addWindow("codex-secondary", raw.secondary);
+  if (buckets.length === 0) return null;
+
+  const planRaw = raw.plan_type ?? raw.planType;
+  const plan = typeof planRaw === "string" && planRaw ? planRaw : undefined;
+  const credits = isRecord(raw.credits) ? raw.credits : null;
+  const balanceRaw = credits?.balance;
+  const creditsBalance =
+    typeof balanceRaw === "string" && balanceRaw.trim() !== "" ? balanceRaw : undefined;
+
+  return {
+    buckets,
+    ...(plan ? { plan } : {}),
+    ...(creditsBalance !== undefined ? { creditsBalance } : {}),
+  };
+}
+
+function codexQuotaDetail(source: string, snapshot: ParsedCodexRateLimitSnapshot): string {
+  const balance = Number(snapshot.creditsBalance);
+  return Number.isFinite(balance)
+    ? `${source} (${Math.round(balance).toLocaleString()} credits)`
+    : source;
+}
+
 export function parseCodexRateLimitsLine(line: string): {
   buckets: HarnessQuotaBucket[];
   plan?: string;
@@ -102,78 +176,61 @@ export function parseCodexRateLimitsLine(line: string): {
       type?: string;
       payload?: {
         type?: string;
-        rate_limits?: {
-          plan_type?: string | null;
-          primary?: { used_percent?: number; window_minutes?: number; resets_at?: number } | null;
-          secondary?: { used_percent?: number; window_minutes?: number; resets_at?: number } | null;
-          credits?: { has_credits?: boolean; balance?: string | null } | null;
-        };
+        rate_limits?: unknown;
       };
     };
 
     const rl = ev.payload?.rate_limits;
-    if (!rl || typeof rl !== "object") return null;
+    const parsedSnapshot = parseCodexRateLimitSnapshot(rl);
+    if (!parsedSnapshot) return null;
 
-    const buckets: HarnessQuotaBucket[] = [];
-    const addWindow = (
-      id: string,
-      win: { used_percent?: number; window_minutes?: number; resets_at?: number } | null | undefined,
-    ) => {
-      if (!win || typeof win.used_percent !== "number" || !Number.isFinite(win.used_percent)) {
-        return;
-      }
-      const usedPct = clampPct(win.used_percent);
-      const remainingPct = clampPct(100 - usedPct);
-      const mins = win.window_minutes ?? 0;
-      const window: HarnessQuotaBucket["window"] =
-        mins >= 6 * 24 * 60
-          ? "weekly"
-          : mins >= 240 && mins <= 360
-            ? "5h"
-            : "custom";
-      const label =
-        window === "weekly"
-          ? "Weekly limit"
-          : window === "5h"
-            ? "5h limit"
-            : mins > 0
-              ? `${Math.round(mins / 60)}h limit`
-              : "Rate limit";
-      const resetAt = normalizeResetIso(win.resets_at);
-      buckets.push({
-        id,
-        group: "Codex",
-        label,
-        window,
-        remainingPct,
-        usedPct,
-        ...(resetAt ? { resetAt } : {}),
-      });
-    };
-
-    addWindow("codex-primary", rl.primary);
-    addWindow("codex-secondary", rl.secondary);
-    if (buckets.length === 0) return null;
-
-    const plan = typeof rl.plan_type === "string" && rl.plan_type ? rl.plan_type : undefined;
-    const balanceRaw = rl.credits?.balance;
-    const balanceNum =
-      typeof balanceRaw === "string" && balanceRaw.trim() !== "" ? Number(balanceRaw) : NaN;
-    const detail = Number.isFinite(balanceNum)
-      ? `Latest session telemetry (${Math.round(balanceNum).toLocaleString()} credits)`
-      : "Latest session telemetry";
+    const detail = codexQuotaDetail("Latest session telemetry", parsedSnapshot);
     const parsedTs = typeof ev.timestamp === "string" ? Date.parse(ev.timestamp) : NaN;
     const eventTimestampMs = Number.isFinite(parsedTs) ? parsedTs : undefined;
 
     return {
-      buckets,
-      ...(plan ? { plan } : {}),
+      buckets: parsedSnapshot.buckets,
+      ...(parsedSnapshot.plan ? { plan: parsedSnapshot.plan } : {}),
       detail,
       ...(eventTimestampMs !== undefined ? { eventTimestampMs } : {}),
     };
   } catch {
     return null;
   }
+}
+
+export function parseCodexAccountRateLimitsResult(result: unknown): {
+  buckets: HarnessQuotaBucket[];
+  plan?: string;
+  detail: string;
+} | null {
+  if (!isRecord(result)) return null;
+
+  const candidates: unknown[] = [];
+  const byLimitIdRaw = result.rateLimitsByLimitId ?? result.rate_limits_by_limit_id;
+  if (isRecord(byLimitIdRaw)) {
+    if ("codex" in byLimitIdRaw) candidates.push(byLimitIdRaw.codex);
+    for (const [key, value] of Object.entries(byLimitIdRaw)) {
+      if (key === "codex" || !isRecord(value)) continue;
+      const limitId = value.limitId ?? value.limit_id;
+      if (limitId === "codex") candidates.push(value);
+    }
+  }
+  candidates.push(result.rateLimits ?? result.rate_limits);
+
+  for (const candidate of candidates) {
+    if (!isRecord(candidate)) continue;
+    const limitId = candidate.limitId ?? candidate.limit_id;
+    if (limitId && limitId !== "codex") continue;
+    const parsed = parseCodexRateLimitSnapshot(candidate);
+    if (!parsed) continue;
+    return {
+      buckets: parsed.buckets,
+      ...(parsed.plan ? { plan: parsed.plan } : {}),
+      detail: codexQuotaDetail("Live Codex account rate limits", parsed),
+    };
+  }
+  return null;
 }
 
 interface CodexSessionFile {
@@ -331,22 +388,11 @@ function isNewerCodexCandidate(
   return candidate.mtimeMs > current.mtimeMs;
 }
 
-export function readCodexQuotaSnapshot(
-  homeDir: string = homedir(),
-  nowMs: number = Date.now(),
+function readCodexRolloutSnapshot(
+  homeDir: string,
+  nowMs: number,
 ): HarnessQuotaSnapshot {
   const fetchedAt = new Date(nowMs).toISOString();
-  const binary = resolveBinary("codex", homeDir);
-  if (!binary) {
-    return {
-      runner: "codex",
-      status: "not_installed",
-      detail: "codex CLI not found",
-      fetchedAt,
-      buckets: [],
-    };
-  }
-
   const sessionsDir = join(homeDir, ".codex", "sessions");
   const files = findRecentCodexSessionFiles(sessionsDir);
   let best: CodexRateLimitCandidate | null = null;
@@ -399,6 +445,348 @@ export function readCodexQuotaSnapshot(
     fetchedAt,
     buckets: [],
   };
+}
+
+export function readCodexQuotaSnapshot(
+  homeDir: string = homedir(),
+  nowMs: number = Date.now(),
+): HarnessQuotaSnapshot {
+  const fetchedAt = new Date(nowMs).toISOString();
+  const binary = resolveBinary("codex", homeDir);
+  if (!binary) {
+    return {
+      runner: "codex",
+      status: "not_installed",
+      detail: "codex CLI not found",
+      fetchedAt,
+      buckets: [],
+    };
+  }
+  return readCodexRolloutSnapshot(homeDir, nowMs);
+}
+
+const DEFAULT_CODEX_LIVE_TIMEOUT_MS = 5_000;
+const MAX_CODEX_LIVE_TIMEOUT_MS = 8_000;
+const CODEX_LIVE_MAX_STDOUT_CHARS = 512 * 1024;
+const codexLiveInFlight = new Map<string, Promise<unknown>>();
+
+function buildCodexSpawnEnv(binary: string): Record<string, string | undefined> {
+  const env: Record<string, string | undefined> = { ...process.env, AGENT_MESH_SUBAGENT: "1" };
+  if (isAbsolute(binary)) {
+    const bin = dirname(binary);
+    if (!env.PATH?.split(delimiter).includes(bin) && Bun.which("node", { PATH: bin })) {
+      env.PATH = env.PATH ? `${env.PATH}${delimiter}${bin}` : bin;
+    }
+  }
+  return env;
+}
+
+function waitForChildExit(
+  proc: ReturnType<typeof spawn>,
+  timeoutMs: number,
+): Promise<boolean> {
+  if (proc.exitCode !== null || proc.signalCode !== null) return Promise.resolve(true);
+  return new Promise((resolve) => {
+    let done = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const finish = (exited: boolean) => {
+      if (done) return;
+      done = true;
+      if (timer) clearTimeout(timer);
+      proc.off("exit", onExit);
+      resolve(exited);
+    };
+    const onExit = () => finish(true);
+    proc.once("exit", onExit);
+    timer = setTimeout(() => finish(false), Math.max(1, timeoutMs));
+  });
+}
+
+async function terminateCodexProcess(proc: ReturnType<typeof spawn>): Promise<void> {
+  const destroyStreams = () => {
+    for (const stream of [proc.stdin, proc.stdout, proc.stderr]) {
+      try {
+        stream?.destroy();
+      } catch {
+        // Best-effort cleanup.
+      }
+    }
+  };
+
+  if (proc.exitCode !== null || proc.signalCode !== null || proc.pid === undefined) {
+    destroyStreams();
+    return;
+  }
+
+  try {
+    proc.stdin?.end();
+  } catch {
+    // Ignore stdin close errors during cleanup.
+  }
+  if (await waitForChildExit(proc, 40)) {
+    destroyStreams();
+    return;
+  }
+  try {
+    proc.kill("SIGTERM");
+  } catch {
+    // Process may have exited already.
+  }
+  if (await waitForChildExit(proc, 100)) {
+    destroyStreams();
+    return;
+  }
+  try {
+    proc.kill("SIGKILL");
+  } catch {
+    // Process may have exited already.
+  }
+  await waitForChildExit(proc, 100);
+  destroyStreams();
+}
+
+async function readCodexAppServerRateLimits(
+  binary: string,
+  homeDir: string,
+  timeoutMs: number,
+): Promise<unknown> {
+  let proc: ReturnType<typeof spawn> | null = null;
+  try {
+    const child = spawn(binary, ["app-server", "-c", "mcp_servers={}"], {
+      cwd: homeDir,
+      stdio: ["pipe", "pipe", "pipe"],
+      env: buildCodexSpawnEnv(binary),
+    });
+    proc = child;
+
+    return await new Promise<unknown>((resolve, reject) => {
+      let settled = false;
+      let initialized = false;
+      let stdoutBuffer = "";
+      let stdoutChars = 0;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+
+      const finish = (ok: boolean, value: unknown) => {
+        if (settled) return;
+        settled = true;
+        if (timer) clearTimeout(timer);
+        if (ok) resolve(value);
+        else reject(new Error("codex app-server rate limit read failed"));
+      };
+      const fail = () => finish(false, undefined);
+      const succeed = (value: unknown) => finish(true, value);
+
+      const writeMessage = (message: Record<string, unknown>) => {
+        if (settled) return;
+        const stdin = child.stdin;
+        if (!stdin) {
+          fail();
+          return;
+        }
+        try {
+          stdin.write(`${JSON.stringify(message)}\n`, (error) => {
+            if (error) fail();
+          });
+        } catch {
+          fail();
+        }
+      };
+
+      const handleMessage = (message: unknown) => {
+        if (!isRecord(message) || typeof message.method === "string") return;
+        const hasError = message.error !== undefined && message.error !== null;
+        if (message.id === 1) {
+          if (initialized) return;
+          if (hasError || !("result" in message)) {
+            fail();
+            return;
+          }
+          initialized = true;
+          writeMessage({ method: "initialized" });
+          writeMessage({ id: 2, method: "account/rateLimits/read", params: {} });
+          return;
+        }
+        if (message.id === 2) {
+          if (hasError || !("result" in message)) {
+            fail();
+            return;
+          }
+          succeed(message.result);
+        }
+      };
+
+      const handleLine = (line: string) => {
+        const trimmed = line.trim();
+        if (!trimmed.startsWith("{")) return;
+        try {
+          handleMessage(JSON.parse(trimmed));
+        } catch {
+          // Ignore malformed stdout noise; the deadline bounds the exchange.
+        }
+      };
+
+      const flushTrailingStdout = () => {
+        if (settled || !stdoutBuffer.trim()) return;
+        const trailing = stdoutBuffer;
+        stdoutBuffer = "";
+        handleLine(trailing);
+      };
+
+      const onStdoutData = (chunk: Buffer | string) => {
+        if (settled) return;
+        const text = typeof chunk === "string" ? chunk : chunk.toString("utf8");
+        stdoutChars += text.length;
+        if (stdoutChars > CODEX_LIVE_MAX_STDOUT_CHARS) {
+          fail();
+          return;
+        }
+        stdoutBuffer += text;
+        let newlineIndex: number;
+        while ((newlineIndex = stdoutBuffer.indexOf("\n")) >= 0) {
+          const line = stdoutBuffer.slice(0, newlineIndex);
+          stdoutBuffer = stdoutBuffer.slice(newlineIndex + 1);
+          handleLine(line);
+          if (settled) return;
+        }
+      };
+
+      child.stdout?.setEncoding("utf8");
+      child.stdout?.on("data", onStdoutData);
+      child.stdout?.on("end", flushTrailingStdout);
+      child.stdout?.on("error", fail);
+      if (child.stderr) {
+        child.stderr.on("error", () => {});
+        child.stderr.resume();
+      }
+      child.stdin?.on("error", fail);
+      child.on("error", fail);
+      child.on("close", () => {
+        flushTrailingStdout();
+        fail();
+      });
+
+      timer = setTimeout(fail, Math.max(1, timeoutMs));
+
+      writeMessage({
+        id: 1,
+        method: "initialize",
+        params: {
+          clientInfo: {
+            name: "agent-mesh",
+            title: "Agent Mesh",
+            version: "0.1.0",
+          },
+        },
+      });
+    });
+  } finally {
+    if (proc) await terminateCodexProcess(proc);
+  }
+}
+
+function awaitWithTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      reject(new Error("codex app-server rate limit read timed out"));
+    }, Math.max(1, timeoutMs));
+    promise.then(
+      (value) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (err) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        reject(err);
+      },
+    );
+  });
+}
+
+function startCodexLiveRead(
+  binary: string,
+  homeDir: string,
+  timeoutMs: number,
+): Promise<unknown> {
+  const key = `${binary}\u0000${homeDir}`;
+  const existing = codexLiveInFlight.get(key);
+  if (existing) return awaitWithTimeout(existing, timeoutMs);
+  let tracked!: Promise<unknown>;
+  tracked = readCodexAppServerRateLimits(binary, homeDir, timeoutMs).finally(() => {
+    if (codexLiveInFlight.get(key) === tracked) {
+      codexLiveInFlight.delete(key);
+    }
+  });
+  codexLiveInFlight.set(key, tracked);
+  return tracked;
+}
+
+function resolveCodexLiveBinary(
+  homeDir: string,
+  explicitHomeDir: boolean,
+): string | null {
+  if (explicitHomeDir) {
+    const local = Bun.which("codex", { PATH: join(homeDir, ".local", "bin") });
+    if (local) return local;
+  }
+  const fromCurrentPath = Bun.which("codex", { PATH: process.env.PATH ?? "" });
+  if (fromCurrentPath) return fromCurrentPath;
+  return resolveBinary("codex", homeDir);
+}
+
+export async function collectCodexQuotaSnapshot(opts?: {
+  homeDir?: string;
+  nowMs?: number;
+  timeoutMs?: number;
+  binary?: string;
+  live?: boolean;
+}): Promise<HarnessQuotaSnapshot> {
+  const homeDir = opts?.homeDir ?? homedir();
+  const nowMs = opts?.nowMs ?? Date.now();
+  const fetchedAt = new Date(nowMs).toISOString();
+  const binary =
+    opts?.binary ?? resolveCodexLiveBinary(homeDir, opts?.homeDir !== undefined);
+  if (!binary) {
+    return {
+      runner: "codex",
+      status: "not_installed",
+      detail: "codex CLI not found",
+      fetchedAt,
+      buckets: [],
+    };
+  }
+  if (opts?.live === false) {
+    return readCodexRolloutSnapshot(homeDir, nowMs);
+  }
+
+  const timeoutMs = Math.max(
+    1,
+    Math.min(opts?.timeoutMs ?? DEFAULT_CODEX_LIVE_TIMEOUT_MS, MAX_CODEX_LIVE_TIMEOUT_MS),
+  );
+  try {
+    const result = await startCodexLiveRead(binary, homeDir, timeoutMs);
+    const parsed = parseCodexAccountRateLimitsResult(result);
+    if (parsed) {
+      return {
+        runner: "codex",
+        status: "ok",
+        detail: parsed.detail,
+        ...(parsed.plan ? { plan: parsed.plan } : {}),
+        fetchedAt,
+        buckets: parsed.buckets,
+      };
+    }
+  } catch {
+    // Fall back to offline rollout telemetry when live refresh fails.
+  }
+
+  return readCodexRolloutSnapshot(homeDir, nowMs);
 }
 
 export function parseOpenCodeStatsJson(stdout: string, windowLabel: string = "Last 7 days"): {
@@ -831,15 +1219,23 @@ async function collectOpenCodeUsage(
 export async function collectHarnessQuotas(opts?: {
   homeDir?: string;
   timeoutMs?: number;
+  nowMs?: number;
+  codexLive?: boolean;
 }): Promise<HarnessQuotaSnapshot[]> {
   const homeDir = opts?.homeDir ?? homedir();
   const timeoutMs = opts?.timeoutMs ?? 20_000;
+  const nowMs = opts?.nowMs ?? Date.now();
 
-  const [antigravity, opencode] = await Promise.all([
+  const [antigravity, codex, opencode] = await Promise.all([
     collectAntigravityQuota(homeDir, timeoutMs),
+    collectCodexQuotaSnapshot({
+      homeDir,
+      nowMs,
+      timeoutMs,
+      ...(opts?.codexLive === false ? { live: false } : {}),
+    }),
     collectOpenCodeUsage(homeDir, timeoutMs),
   ]);
-  const codex = readCodexQuotaSnapshot(homeDir);
 
   const claudeBin = resolveBinary("claude", homeDir);
   const claude: HarnessQuotaSnapshot = {

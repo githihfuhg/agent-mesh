@@ -43,6 +43,7 @@ describe("web UI server", () => {
       ledgerPath: ledgerFile,
       userPresetsDir: join(tempDir, "presets"),
       homeDir: tempDir,
+      codexLive: false,
       runTargetFn: async (req) => ({
         ok: true,
         runner: req.target.runner,

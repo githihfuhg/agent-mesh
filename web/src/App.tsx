@@ -75,7 +75,8 @@ export function App() {
     queryFn: () => fetchHarnessUsage(false),
     enabled: activeTab === 'quota',
     staleTime: 60_000,
-    refetchOnWindowFocus: false,
+    refetchInterval: 60_000,
+    refetchOnWindowFocus: true,
   });
 
   const [refreshingUsage, setRefreshingUsage] = React.useState(false);
