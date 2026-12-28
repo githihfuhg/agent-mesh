@@ -114,18 +114,21 @@ function renderAgentMarkdown(spec: {
   if (spec.model) {
     lines.push(`model: ${spec.model}`);
   }
+  const deniedActions: string[] = [];
   if (spec.readOnly) {
-    lines.push(
-      "permissions:",
-      "  - action: edit",
-      '    resource: "*"',
-      "    effect: deny",
-      "  - action: write",
-      '    resource: "*"',
-      "    effect: deny",
-    );
-    if (spec.denyShell) {
-      lines.push("  - action: bash", '    resource: "*"', "    effect: deny");
+    deniedActions.push("edit", "write");
+  }
+  if (spec.denyShell) {
+    deniedActions.push("shell");
+  }
+  if (deniedActions.length > 0) {
+    lines.push("permissions:");
+    for (const action of deniedActions) {
+      lines.push(
+        `  - action: ${action}`,
+        '    resource: "*"',
+        "    effect: deny",
+      );
     }
   }
   lines.push("---", MANAGED_BANNER, "", spec.body.trim(), "");
@@ -314,6 +317,7 @@ export function syncOpenCodeNativeSetup(
         "Fast read-only codebase researcher returning concise facts with exact file:line citations.",
       chain: config.roles.research?.chain ?? [],
       readOnly: true,
+      denyShell: true,
       body: [
         "You are a read-only codebase research subagent managed by agent-mesh.",
         "Never edit, create, or delete files.",
@@ -349,6 +353,7 @@ export function syncOpenCodeNativeSetup(
         "Independent read-only code reviewer for bugs, regressions, security issues, and spec compliance.",
       chain: config.roles.checker?.chain ?? [],
       readOnly: true,
+      denyShell: true,
       body: [
         "You are an independent read-only code review subagent managed by agent-mesh.",
         "Never modify repository files. Report concrete bugs, race conditions, security flaws, and spec gaps with exact `path:line` citations.",

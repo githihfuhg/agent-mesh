@@ -157,17 +157,41 @@ describe("OpenCode native subagents, Google AI Ultra, and Desktop support", () =
     expect(s4Md).toContain("model: google-ultra/gemini-4-neon#high");
     expect(s4Md).toContain("<!-- managed-by: agent-mesh -->");
 
+    const expectedReadOnlyPermissions = [
+      "permissions:",
+      "  - action: edit",
+      '    resource: "*"',
+      "    effect: deny",
+      "  - action: write",
+      '    resource: "*"',
+      "    effect: deny",
+      "  - action: shell",
+      '    resource: "*"',
+      "    effect: deny",
+    ].join("\n");
+
     const researchMd = readFileSync(join(ocDir, "agents", "mesh-research.md"), "utf8");
     expect(researchMd).toContain("model: opencode-go/deepseek-v4.1-flash#high");
-    expect(researchMd).toContain("effect: deny");
+    expect(researchMd).toContain(expectedReadOnlyPermissions);
+    expect(researchMd).not.toContain("action: bash");
 
-    // mesh-tester is read-write (it must drive browsers/servers), pinned to OpenCode Go Flash.
+    const checkerMd = readFileSync(join(ocDir, "agents", "mesh-checker.md"), "utf8");
+    expect(checkerMd).toContain(expectedReadOnlyPermissions);
+    expect(checkerMd).not.toContain("action: bash");
+
+    // Read-write agents (mesh-tester, mesh-coder, mesh-coder-s4) must not deny edit/write/shell.
     const testerMd = readFileSync(join(ocDir, "agents", "mesh-tester.md"), "utf8");
     expect(testerMd).toContain("mode: subagent");
     expect(testerMd).toContain("model: opencode-go/deepseek-v4.1-flash#high");
-    expect(testerMd).not.toContain("action: write");
     expect(testerMd).toContain("Playwright");
     expect(testerMd).toContain("Chrome DevTools");
+
+    const coderMd = readFileSync(join(ocDir, "agents", "mesh-coder.md"), "utf8");
+    for (const rwMd of [testerMd, coderMd, s4Md]) {
+      expect(rwMd).not.toContain("action: edit");
+      expect(rwMd).not.toContain("action: write");
+      expect(rwMd).not.toContain("action: shell");
+    }
 
     const instructions = readFileSync(synced.instructionsPath, "utf8");
     expect(instructions).toContain("@mesh-tester");
