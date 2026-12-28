@@ -81,6 +81,7 @@ describe("presets (antigravity-20 / antigravity-100 / custom)", () => {
       expect(manualTester).toBeDefined();
       expect(manualTester?.readOnly).toBe(false);
       expect(manualTester?.maxConcurrency).toBe(3);
+      expect(cfg.roles.research?.maxConcurrency).toBe(id === "opencode-ultra" ? 10 : 8);
       expect(manualTester?.chain[0]?.model).toBe("opencode-go/deepseek-v4.1-flash");
       expect(
         manualTester?.chain.some((t) => t.runner === "codex" || t.model?.startsWith("openai/")),

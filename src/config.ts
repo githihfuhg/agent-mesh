@@ -81,7 +81,7 @@ export const PoolPolicyConfigSchema = z.object({
 
 export const QuotaPolicyConfigSchema = z.object({
   pollIntervalMs: z.number().int().min(5_000).max(600_000).optional(),
-  queueTimeoutMs: z.number().int().min(1_000).max(600_000).optional(),
+  queueTimeoutMs: z.number().int().min(1_000).max(1_800_000).optional(),
   startupTimeoutMs: z.number().int().min(5_000).max(600_000).optional(),
   inactivityTimeoutMs: z.number().int().min(10_000).max(900_000).optional(),
   maxTimeoutMs: z.number().int().positive().optional(),
@@ -322,7 +322,7 @@ export function defaultPoolPoliciesForPreset(presetId?: string): Record<string, 
 export function defaultQuotaPolicyConfig(presetId?: string): QuotaPolicyConfig {
   return {
     pollIntervalMs: 45_000,
-    queueTimeoutMs: 120_000,
+    queueTimeoutMs: 600_000,
     startupTimeoutMs: 60_000,
     inactivityTimeoutMs: 300_000,
     pools: defaultPoolPoliciesForPreset(presetId),

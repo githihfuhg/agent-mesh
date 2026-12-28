@@ -24,15 +24,16 @@ interface SlotsFileData {
 }
 
 export function isPidAlive(pid: number): boolean {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
+  if (!Number.isInteger(pid) || pid <= 0 || pid > 4_194_304) return false;
   if (pid === process.pid) return true;
   try {
     process.kill(pid, 0);
     return true;
   } catch (err) {
     const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === "ESRCH") return false;
     if (code === "EPERM") return true;
-    return false;
+    return true;
   }
 }
 
@@ -66,6 +67,7 @@ function withSlotLock<T>(
   const token = `${process.pid}:${randomBytes(6).toString("hex")}`;
   let fd: number | null = null;
 
+  const reapLockPath = `${lockPath}.reap`;
   while (Date.now() <= deadline) {
     try {
       fd = openSync(lockPath, "wx");
@@ -76,13 +78,71 @@ function withSlotLock<T>(
       if (code !== "EEXIST") throw err;
       try {
         const st = statSync(lockPath);
-        if (Date.now() - st.mtimeMs > STALE_LOCK_MS) {
-          unlinkSync(lockPath);
+        const content = readFileSync(lockPath, "utf8").trim();
+        const match = /^(\d+):([0-9a-f]+)$/.exec(content);
+        const lockPid = match ? Number.parseInt(match[1]!, 10) : Number.NaN;
+        const hasValidParsedPid =
+          Number.isInteger(lockPid) && lockPid > 0 && lockPid <= 4_194_304;
+        const hasValidLiveOwner = hasValidParsedPid && isPidAlive(lockPid);
+        const ageMs = Date.now() - st.mtimeMs;
+        const staleByDeadPid = hasValidParsedPid && lockPid !== process.pid && !hasValidLiveOwner;
+        const staleByAge =
+          ageMs > STALE_LOCK_MS && (!hasValidLiveOwner || ageMs > STALE_LOCK_MS * 4);
+        if (staleByAge || staleByDeadPid) {
+          let reapFd: number | null = null;
+          try {
+            reapFd = openSync(reapLockPath, "wx");
+            writeFileSync(reapFd, `${token}\n`, "utf8");
+          } catch (reapErr) {
+            const reapCode = (reapErr as NodeJS.ErrnoException)?.code;
+            if (reapCode === "EEXIST") {
+              try {
+                const reapSt = statSync(reapLockPath);
+                if (Date.now() - reapSt.mtimeMs > STALE_LOCK_MS) {
+                  unlinkSync(reapLockPath);
+                }
+              } catch {
+                // Ignore if .reap disappeared.
+              }
+            }
+            // Do not unlink slots.lock when .reap already exists; fall through to sleep and retry.
+          }
+          if (reapFd !== null) {
+            let unlinked = false;
+            try {
+              const latestSt = statSync(lockPath);
+              const latestContent = readFileSync(lockPath, "utf8").trim();
+              const sameContent = latestContent === content;
+              const sameMtime = !staleByAge || latestSt.mtimeMs === st.mtimeMs;
+              if (sameContent && sameMtime) {
+                unlinkSync(lockPath);
+                unlinked = true;
+              }
+            } catch (verifyErr) {
+              if ((verifyErr as NodeJS.ErrnoException)?.code === "ENOENT") {
+                unlinked = true;
+              }
+            } finally {
+              try {
+                closeSync(reapFd);
+              } catch {
+                // Ignore close error.
+              }
+              try {
+                unlinkSync(reapLockPath);
+              } catch {
+                // Ignore if already removed.
+              }
+            }
+            if (unlinked) {
+              continue;
+            }
+          }
+        }
+      } catch (inspectErr) {
+        if ((inspectErr as NodeJS.ErrnoException)?.code === "ENOENT") {
           continue;
         }
-      } catch {
-        // Lock disappeared; retry immediately.
-        continue;
       }
       sleepSync(5 + Math.floor(Math.random() * 10));
     }
@@ -155,6 +215,7 @@ export interface AcquireSlotResult {
   lease?: SlotLease;
   activeSlots: number;
   roleActiveSlots: number;
+  saturatedBy?: "pool" | "role" | "lock";
   reason?: string;
 }
 
@@ -164,31 +225,53 @@ export function tryAcquireSlot(opts: AcquireSlotOptions): AcquireSlotResult {
   const nowMs = opts.nowMs ?? Date.now();
   const pid = opts.pid ?? process.pid;
 
-  return withSlotLock(
+  return withSlotLock<AcquireSlotResult>(
     lockPath,
     () => {
-      const active = reapStaleLeases(readSlotsRaw(filePath), nowMs, opts.checkPid);
+      const raw = readSlotsRaw(filePath);
+      const active = reapStaleLeases(raw, nowMs, opts.checkPid);
       const poolCount = active.filter((l) => l.poolId === opts.poolId).length;
-      const roleCount = opts.role ? active.filter((l) => l.role === opts.role).length : 0;
+      const reqScope = opts.chatId ?? "";
+      const roleCount = opts.role
+        ? active.filter((l) => l.role === opts.role && (l.chatId ?? "") === reqScope).length
+        : 0;
 
-      if (opts.allowedConcurrency <= 0 || poolCount >= opts.allowedConcurrency) {
-        if (active.length !== readSlotsRaw(filePath).length) {
+      if (opts.allowedConcurrency <= 0) {
+        if (active.length !== raw.length) {
           writeSlotsAtomic(filePath, active, nowMs);
         }
         return {
           acquired: false,
           activeSlots: poolCount,
           roleActiveSlots: roleCount,
+          saturatedBy: "pool",
           reason: `pool ${opts.poolId} saturated (${poolCount}/${opts.allowedConcurrency} slots)`,
         };
       }
 
       if (opts.roleMaxConcurrency && opts.role && roleCount >= opts.roleMaxConcurrency) {
+        if (active.length !== raw.length) {
+          writeSlotsAtomic(filePath, active, nowMs);
+        }
         return {
           acquired: false,
           activeSlots: poolCount,
           roleActiveSlots: roleCount,
+          saturatedBy: "role",
           reason: `role ${opts.role} saturated (${roleCount}/${opts.roleMaxConcurrency} slots)`,
+        };
+      }
+
+      if (poolCount >= opts.allowedConcurrency) {
+        if (active.length !== raw.length) {
+          writeSlotsAtomic(filePath, active, nowMs);
+        }
+        return {
+          acquired: false,
+          activeSlots: poolCount,
+          roleActiveSlots: roleCount,
+          saturatedBy: "pool",
+          reason: `pool ${opts.poolId} saturated (${poolCount}/${opts.allowedConcurrency} slots)`,
         };
       }
 
@@ -217,6 +300,7 @@ export function tryAcquireSlot(opts: AcquireSlotOptions): AcquireSlotResult {
       acquired: false,
       activeSlots: opts.allowedConcurrency,
       roleActiveSlots: 0,
+      saturatedBy: "lock",
       reason: `slot lock contention on ${opts.poolId}`,
     }),
   );
@@ -244,15 +328,17 @@ export function heartbeatSlot(
   );
 }
 
-export function releaseSlot(
+export type ReleaseSlotStatus = "released" | "absent" | "contended";
+
+export function releaseSlotWithStatus(
   slotId: string,
   opts?: { slotsPath?: string; lockPath?: string; nowMs?: number; checkPid?: (pid: number) => boolean },
-): boolean {
+): ReleaseSlotStatus {
   const filePath = opts?.slotsPath ?? slotsStatePath();
   const lockPath = opts?.lockPath ?? slotsLockPath();
   const nowMs = opts?.nowMs ?? Date.now();
 
-  return withSlotLock(
+  return withSlotLock<ReleaseSlotStatus>(
     lockPath,
     () => {
       const raw = readSlotsRaw(filePath);
@@ -262,10 +348,17 @@ export function releaseSlot(
       if (removed || active.length !== raw.length) {
         writeSlotsAtomic(filePath, next, nowMs);
       }
-      return removed;
+      return removed ? "released" : "absent";
     },
-    () => false,
+    () => "contended",
   );
+}
+
+export function releaseSlot(
+  slotId: string,
+  opts?: { slotsPath?: string; lockPath?: string; nowMs?: number; checkPid?: (pid: number) => boolean },
+): boolean {
+  return releaseSlotWithStatus(slotId, opts) === "released";
 }
 
 export function listActiveSlots(opts?: {

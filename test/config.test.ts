@@ -78,11 +78,21 @@ describe("config", () => {
   it("defaults inactivityTimeoutMs to 300000 and supports optional maxTimeoutMs", () => {
     expect(defaultQuotaPolicyConfig().inactivityTimeoutMs).toBe(300_000);
     expect(defaultQuotaPolicyConfig().maxTimeoutMs).toBeUndefined();
+    expect(defaultQuotaPolicyConfig().queueTimeoutMs).toBe(600_000);
 
     const base = loadProfiles();
+    expect(base.config.roles.research?.maxConcurrency).toBe(8);
     const withoutMax = resolveQuotaPolicyConfig(base.config);
     expect(withoutMax.inactivityTimeoutMs).toBe(300_000);
     expect(withoutMax.maxTimeoutMs).toBeUndefined();
+    expect(withoutMax.queueTimeoutMs).toBe(600_000);
+
+    const withMaxQueue = structuredClone(base.config);
+    withMaxQueue.quotaPolicy = { ...(withMaxQueue.quotaPolicy ?? {}), queueTimeoutMs: 1_800_000 };
+    expect(ProfilesConfigSchema.safeParse(withMaxQueue).success).toBe(true);
+    const withTooHighQueue = structuredClone(base.config);
+    withTooHighQueue.quotaPolicy = { ...(withTooHighQueue.quotaPolicy ?? {}), queueTimeoutMs: 1_800_001 };
+    expect(ProfilesConfigSchema.safeParse(withTooHighQueue).success).toBe(false);
 
     const withMax = structuredClone(base.config);
     withMax.quotaPolicy = { ...(withMax.quotaPolicy ?? {}), maxTimeoutMs: 1_800_000 };

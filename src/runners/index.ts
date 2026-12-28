@@ -37,7 +37,12 @@ import {
   updateLiveRun,
   type LiveRunsStoreOptions,
 } from "../runs.ts";
-import { countActiveSlotsByPool, heartbeatSlot, releaseSlot, tryAcquireSlot } from "../slots.ts";
+import {
+  countActiveSlotsByPool,
+  heartbeatSlot,
+  releaseSlotWithStatus,
+  tryAcquireSlot,
+} from "../slots.ts";
 import type {
   FallbackAttemptRecord,
   JudgeSummary,
@@ -211,7 +216,9 @@ export async function executeWithFallback(opts: {
   let lastResult: RunResult | null = null;
   let executionCount = 0;
   let fallbackUsed = false;
-  let queueStartedAt: number | null = null;
+  let accumulatedQueueWaitMs = 0;
+  let currentQueueWaitStartedAt: number | null = null;
+  let queueWaitLogged = false;
   const maxStaleMs = policy.pollIntervalMs * 3;
 
   const inheritance = resolveInheritanceConfig(opts.config);
@@ -298,8 +305,12 @@ export async function executeWithFallback(opts: {
       });
 
       let chosen: { target: RunnerTarget; poolId: QuotaPoolId; lease: SlotLease } | null = null;
-      const saturatedTargets: Array<{ target: RunnerTarget; poolId: QuotaPoolId; reason: string }> =
-        [];
+      const saturatedTargets: Array<{
+        target: RunnerTarget;
+        poolId: QuotaPoolId;
+        saturatedBy?: "pool" | "role" | "lock";
+        reason: string;
+      }> = [];
       const unavailableReasons: string[] = [];
       const blockedAuthDetails: Array<{ target: RunnerTarget; reason: string; fixCommand?: string }> =
         [];
@@ -373,6 +384,10 @@ export async function executeWithFallback(opts: {
         });
 
         if (slotRes.acquired && slotRes.lease) {
+          if (currentQueueWaitStartedAt !== null) {
+            accumulatedQueueWaitMs += Date.now() - currentQueueWaitStartedAt;
+            currentQueueWaitStartedAt = null;
+          }
           chosen = { target, poolId, lease: slotRes.lease };
           if (idx > 0 || saturatedTargets.length > 0 || recordedSkips.size > 0) {
             fallbackUsed = true;
@@ -396,48 +411,57 @@ export async function executeWithFallback(opts: {
         saturatedTargets.push({
           target,
           poolId,
+          ...(slotRes.saturatedBy ? { saturatedBy: slotRes.saturatedBy } : {}),
           reason: slotRes.reason ?? `pool ${poolId} saturated`,
         });
 
-        // neverDowngrade guard: do NOT spill over to lower-priority candidates when a higher-priority pool is merely busy
-        if (roleConfig.neverDowngrade) {
+        // Role saturation applies across all pools for this chat; neverDowngrade forbids spilling over.
+        if (slotRes.saturatedBy === "role" || roleConfig.neverDowngrade) {
           break;
         }
       }
 
       if (!chosen) {
         // If any eligible candidate is saturated, enter bounded wait queue (holding NO slot lease)
-        const elapsedQueueMs = queueStartedAt !== null ? Date.now() - queueStartedAt : 0;
+        const elapsedQueueMs =
+          accumulatedQueueWaitMs +
+          (currentQueueWaitStartedAt !== null ? Date.now() - currentQueueWaitStartedAt : 0);
         if (saturatedTargets.length > 0 && elapsedQueueMs < queueTimeoutMs) {
-          const firstWait = queueStartedAt === null;
-          if (firstWait) {
-            queueStartedAt = Date.now();
+          const firstWait = !queueWaitLogged;
+          queueWaitLogged = true;
+          if (currentQueueWaitStartedAt === null) {
+            currentQueueWaitStartedAt = Date.now();
           }
           ensureLiveRun(saturatedTargets[0]!.target);
           const waitPools = [...new Set(saturatedTargets.map((s) => formatPoolShortLabel(s.poolId)))].join(
             ", ",
           );
           if (liveRunId && firstWait) {
+            const roleSat = saturatedTargets.find((s) => s.saturatedBy === "role");
+            const waitMsg = roleSat
+              ? `[queued] waiting for free slot (${roleSat.reason})...\n`
+              : `[queued] waiting for free slot on ${waitPools}...\n`;
             appendLiveRunChunk(
               liveRunId,
               saturatedTargets[0]!.target.runner,
-              `[queued] waiting for free slot on ${waitPools}...\n`,
+              waitMsg,
               "stderr",
               effectiveRunsStore,
             );
           }
-          const remainingQueueMs = Math.max(1, queueTimeoutMs - (Date.now() - queueStartedAt!));
+          const totalWaitedSoFar =
+            accumulatedQueueWaitMs + (Date.now() - currentQueueWaitStartedAt);
+          const remainingQueueMs = Math.max(1, queueTimeoutMs - totalWaitedSoFar);
           const stepMs = Math.min(queuePollMs, remainingQueueMs);
           await new Promise((resolve) => setTimeout(resolve, stepMs));
-          // Check wall-clock deadline before retrying slot acquisition
-          if (Date.now() - queueStartedAt! < queueTimeoutMs) {
-            continue;
-          }
+          continue;
         }
 
         // Queue timed out while waiting for saturated pools
         if (saturatedTargets.length > 0) {
-          const totalWaitMs = queueStartedAt !== null ? Date.now() - queueStartedAt : 0;
+          const totalWaitMs =
+            accumulatedQueueWaitMs +
+            (currentQueueWaitStartedAt !== null ? Date.now() - currentQueueWaitStartedAt : 0);
           const waitPools = [...new Set(saturatedTargets.map((s) => s.reason))].join("; ");
           const queueErr: RunResult = {
             ok: false,
@@ -446,8 +470,8 @@ export async function executeWithFallback(opts: {
             output: "",
             durationMs: totalWaitMs,
             exitCode: 1,
-            rateLimited: true,
-            errorKind: "rate_limited",
+            rateLimited: false,
+            errorKind: "timeout",
             error: `Queue timed out after ${Math.round(totalWaitMs / 1000)}s waiting for a free slot: ${waitPools}`,
           };
           if (liveRunId) {
@@ -488,22 +512,43 @@ export async function executeWithFallback(opts: {
                 `${b.target.runner}:${b.target.model ?? "default"} (${b.fixCommand ? `fix: ${b.fixCommand}` : b.reason})`,
             )
             .join("; ");
+          const authErr: RunResult = {
+            ok: false,
+            runner: chain[0]!.runner,
+            ...(chain[0]?.model ? { model: chain[0].model } : {}),
+            output: "",
+            durationMs: 0,
+            exitCode: 1,
+            rateLimited: false,
+            errorKind: "auth_error",
+            ...(fixes[0] ? { authFixCommand: fixes[0] } : {}),
+            error: `All configured targets are blocked by authentication errors: ${details}`,
+          };
+          if (liveRunId) {
+            finishLiveRun(
+              liveRunId,
+              {
+                ok: false,
+                runner: authErr.runner,
+                ...(authErr.model ? { model: authErr.model } : {}),
+                durationMs: authErr.durationMs,
+                fallbackUsed,
+                fallbackTrace,
+                output: "",
+                error: authErr.error,
+                errorKind: authErr.errorKind,
+                ...(opts.worktreeBranch ? { worktreeBranch: opts.worktreeBranch } : {}),
+              },
+              effectiveRunsStore,
+            );
+          }
           return {
+            ...(liveRunId ? { runId: liveRunId } : {}),
             ...(effectiveChatId ? { chatId: effectiveChatId } : {}),
-            result: {
-              ok: false,
-              runner: chain[0]!.runner,
-              output: "",
-              durationMs: 0,
-              exitCode: 1,
-              rateLimited: false,
-              errorKind: "auth_error",
-              ...(fixes[0] ? { authFixCommand: fixes[0] } : {}),
-              error: `All configured targets are blocked by authentication errors: ${details}`,
-            },
+            result: authErr,
             attempts,
             fallbackTrace,
-            fallbackUsed: false,
+            fallbackUsed,
             ...(judgeSummary ? { judge: judgeSummary } : {}),
           };
         }
@@ -692,10 +737,15 @@ export async function executeWithFallback(opts: {
           });
         }
         clearInterval(heartbeatTimer);
-        releaseSlot(lease.slotId, {
+        const slotOpts = {
           ...(effectiveSlotsPath ? { slotsPath: effectiveSlotsPath } : {}),
           ...(effectiveSlotsLockPath ? { lockPath: effectiveSlotsLockPath } : {}),
-        });
+        };
+        let releaseStatus = releaseSlotWithStatus(lease.slotId, slotOpts);
+        for (let attempt = 1; releaseStatus === "contended" && attempt <= 5; attempt++) {
+          await new Promise((resolve) => setTimeout(resolve, 50 * attempt));
+          releaseStatus = releaseSlotWithStatus(lease.slotId, slotOpts);
+        }
       }
 
       lastResult = result;

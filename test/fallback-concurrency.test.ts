@@ -3,10 +3,11 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { defaultQuotaPolicyConfig } from "../src/config.ts";
+import { recordAuthError } from "../src/quota.ts";
 import { listLiveRuns } from "../src/runs.ts";
 import { executeWithFallback } from "../src/runners/index.ts";
 import { detectCliEarlyAbort, runSubprocess } from "../src/runners/shared.ts";
-import { releaseSlot, tryAcquireSlot } from "../src/slots.ts";
+import { releaseSlot, releaseSlotWithStatus, tryAcquireSlot } from "../src/slots.ts";
 import type { ProfilesConfig, QuotaBudgetSnapshot } from "../src/types.ts";
 
 function makeTestConfig(): ProfilesConfig {
@@ -414,6 +415,613 @@ describe("streaming fast-fail & spillover/queue fallback", () => {
       expect(tail).toContain("Second attempt clean");
       expect(tail).not.toContain("PARTIAL");
       expect(tail).not.toContain('"event":"result"');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("role saturation breaks immediately without probing fallback pools and logs role reason", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "agent-mesh-role-sat-"));
+    try {
+      const quotaPath = join(dir, "quota.json");
+      const slotsPath = join(dir, "slots.json");
+      const slotsLockPath = join(dir, "slots.lock");
+      const ledgerFilePath = join(dir, "ledger.jsonl");
+      const runsStore = {
+        runsPath: join(dir, "active-runs.json"),
+        logsDir: join(dir, "logs"),
+      };
+      const cfg: ProfilesConfig = {
+        version: 1,
+        defaultTimeoutMs: 60_000,
+        quotaPolicy: defaultQuotaPolicyConfig("antigravity-20"),
+        roles: {
+          research: {
+            description: "research",
+            readOnly: true,
+            maxConcurrency: 1,
+            chain: [
+              { runner: "opencode", model: "opencode-go/deepseek-v4.1-flash" },
+              { runner: "antigravity", model: "gemini-helium-medium" },
+            ],
+          },
+        },
+      };
+
+      const nowIso = new Date().toISOString();
+      const budgetSnap: QuotaBudgetSnapshot = {
+        updatedAt: nowIso,
+        pools: {
+          "opencode:go": {
+            poolId: "opencode:go",
+            runner: "opencode",
+            window: "5h",
+            remainingPct: 80,
+            weeklyRemainingPct: null,
+            burnRatePctPerHour: 1,
+            safeBurnRatePctPerHour: 10,
+            burnPressure: 0.1,
+            timeToExhaustionHours: 80,
+            maxConcurrency: 10,
+            allowedConcurrency: 10,
+            activeSlots: 1,
+            availableSlots: 9,
+            state: "healthy",
+            updatedAt: nowIso,
+          },
+          "antigravity:gemini": {
+            poolId: "antigravity:gemini",
+            runner: "antigravity",
+            window: "5h",
+            remainingPct: 0,
+            weeklyRemainingPct: null,
+            burnRatePctPerHour: 10,
+            safeBurnRatePctPerHour: 0,
+            burnPressure: 99,
+            timeToExhaustionHours: 0,
+            maxConcurrency: 2,
+            allowedConcurrency: 0,
+            activeSlots: 2,
+            availableSlots: 0,
+            state: "exhausted",
+            reason: "fallback pool exhausted",
+            updatedAt: nowIso,
+          },
+        },
+      };
+
+      const held = tryAcquireSlot({
+        poolId: "opencode:go",
+        runner: "opencode",
+        role: "research",
+        chatId: "chat_a",
+        runId: "held_1",
+        allowedConcurrency: 10,
+        roleMaxConcurrency: 1,
+        slotsPath,
+        lockPath: slotsLockPath,
+      });
+      expect(held.acquired).toBe(true);
+
+      // Also occupy fallback pool (antigravity:gemini 2/2) by another chat/role and mark it
+      // exhausted in quotaBudgetSnapshot so removing `break` on role saturation leaves a
+      // skipped trace entry for antigravity:gemini.
+      const fb1 = tryAcquireSlot({
+        poolId: "antigravity:gemini",
+        runner: "antigravity",
+        role: "coder_routine",
+        chatId: "chat_other",
+        runId: "fb_held_1",
+        allowedConcurrency: 2,
+        slotsPath,
+        lockPath: slotsLockPath,
+      });
+      const fb2 = tryAcquireSlot({
+        poolId: "antigravity:gemini",
+        runner: "antigravity",
+        role: "coder_routine",
+        chatId: "chat_other",
+        runId: "fb_held_2",
+        allowedConcurrency: 2,
+        slotsPath,
+        lockPath: slotsLockPath,
+      });
+      expect(fb1.acquired && fb2.acquired).toBe(true);
+
+      const res = await executeWithFallback({
+        op: "research",
+        role: "research",
+        prompt: "Lookup files",
+        cwd: dir,
+        chatId: "chat_a",
+        inheritContext: false,
+        config: cfg,
+        quotaPath,
+        quotaBudgetSnapshot: budgetSnap,
+        slotsPath,
+        slotsLockPath,
+        queueTimeoutMs: 120,
+        queuePollMs: 40,
+        ledgerFilePath,
+        runsStore,
+        trackLiveRun: true,
+        runTargetFn: async () => {
+          throw new Error("Should not have executed while role is saturated");
+        },
+      });
+
+      expect(res.result.ok).toBe(false);
+      expect(res.result.errorKind).toBe("timeout");
+      expect(res.result.rateLimited).toBe(false);
+      expect(res.result.error).toContain("Queue timed out");
+      expect(res.result.error).toContain("role research saturated (1/1 slots)");
+      expect(res.result.error).not.toContain("antigravity:gemini");
+      expect(res.fallbackTrace?.some((t) => t.poolId === "antigravity:gemini")).toBe(false);
+
+      const run = listLiveRuns(runsStore).find((r) => r.id === res.runId);
+      const tail = run?.logTail ?? "";
+      expect(tail).toContain("[queued] waiting for free slot (role research saturated (1/1 slots))...");
+      expect(tail).not.toContain("AG-Gem");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("logs role saturation reason on mixed pool + role saturation", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "agent-mesh-mixed-sat-log-"));
+    try {
+      const quotaPath = join(dir, "quota.json");
+      const slotsPath = join(dir, "slots.json");
+      const slotsLockPath = join(dir, "slots.lock");
+      const ledgerFilePath = join(dir, "ledger.jsonl");
+      const runsStore = {
+        runsPath: join(dir, "active-runs.json"),
+        logsDir: join(dir, "logs"),
+      };
+      const nowIso = new Date().toISOString();
+      const cfg: ProfilesConfig = {
+        version: 1,
+        defaultTimeoutMs: 60_000,
+        quotaPolicy: defaultQuotaPolicyConfig("antigravity-20"),
+        roles: {
+          research: {
+            description: "research",
+            readOnly: true,
+            maxConcurrency: 1,
+            chain: [
+              { runner: "opencode", model: "opencode-go/deepseek-v4.1-flash" },
+              { runner: "antigravity", model: "gemini-helium-medium" },
+            ],
+          },
+        },
+      };
+      const budgetSnap: QuotaBudgetSnapshot = {
+        updatedAt: nowIso,
+        pools: {
+          "opencode:go": {
+            poolId: "opencode:go",
+            runner: "opencode",
+            window: "5h",
+            remainingPct: 80,
+            weeklyRemainingPct: null,
+            burnRatePctPerHour: 1,
+            safeBurnRatePctPerHour: 10,
+            burnPressure: 0.1,
+            timeToExhaustionHours: 80,
+            maxConcurrency: 1,
+            allowedConcurrency: 1,
+            activeSlots: 1,
+            availableSlots: 0,
+            state: "healthy",
+            updatedAt: nowIso,
+          },
+          "antigravity:gemini": {
+            poolId: "antigravity:gemini",
+            runner: "antigravity",
+            window: "5h",
+            remainingPct: 80,
+            weeklyRemainingPct: null,
+            burnRatePctPerHour: 1,
+            safeBurnRatePctPerHour: 10,
+            burnPressure: 0.1,
+            timeToExhaustionHours: 80,
+            maxConcurrency: 2,
+            allowedConcurrency: 2,
+            activeSlots: 1,
+            availableSlots: 1,
+            state: "healthy",
+            updatedAt: nowIso,
+          },
+        },
+      };
+
+      // Primary pool (opencode:go) saturated by pool via another chat/role.
+      const poolHeld = tryAcquireSlot({
+        poolId: "opencode:go",
+        runner: "opencode",
+        role: "coder_routine",
+        chatId: "chat_other",
+        runId: "pool_held",
+        allowedConcurrency: 1,
+        slotsPath,
+        lockPath: slotsLockPath,
+      });
+      // Fallback pool (antigravity:gemini) saturated by role for chat_a.
+      const roleHeld = tryAcquireSlot({
+        poolId: "antigravity:gemini",
+        runner: "antigravity",
+        role: "research",
+        chatId: "chat_a",
+        runId: "role_held",
+        allowedConcurrency: 2,
+        roleMaxConcurrency: 1,
+        slotsPath,
+        lockPath: slotsLockPath,
+      });
+      expect(poolHeld.acquired && roleHeld.acquired).toBe(true);
+
+      const res = await executeWithFallback({
+        op: "research",
+        role: "research",
+        prompt: "Mixed saturation lookup",
+        cwd: dir,
+        chatId: "chat_a",
+        inheritContext: false,
+        config: cfg,
+        quotaPath,
+        quotaBudgetSnapshot: budgetSnap,
+        slotsPath,
+        slotsLockPath,
+        queueTimeoutMs: 120,
+        queuePollMs: 40,
+        ledgerFilePath,
+        runsStore,
+        trackLiveRun: true,
+        runTargetFn: async () => {
+          throw new Error("Should not execute");
+        },
+      });
+
+      expect(res.result.ok).toBe(false);
+      expect(res.result.errorKind).toBe("timeout");
+      const run = listLiveRuns(runsStore).find((r) => r.id === res.runId);
+      const tail = run?.logTail ?? "";
+      expect(tail).toContain("[queued] waiting for free slot (role research saturated (1/1 slots))...");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("queue retries once more after sleeping up to queueTimeoutMs instead of skipping final check", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "agent-mesh-last-sleep-"));
+    try {
+      const quotaPath = join(dir, "quota.json");
+      const slotsPath = join(dir, "slots.json");
+      const slotsLockPath = join(dir, "slots.lock");
+      const ledgerFilePath = join(dir, "ledger.jsonl");
+
+      const s1 = tryAcquireSlot({
+        poolId: "antigravity:gemini",
+        runner: "antigravity",
+        runId: "existing_1",
+        allowedConcurrency: 2,
+        slotsPath,
+        lockPath: slotsLockPath,
+      });
+      const s2 = tryAcquireSlot({
+        poolId: "antigravity:gemini",
+        runner: "antigravity",
+        runId: "existing_2",
+        allowedConcurrency: 2,
+        slotsPath,
+        lockPath: slotsLockPath,
+      });
+      expect(s1.acquired && s2.acquired).toBe(true);
+
+      // queuePollMs (300ms) > queueTimeoutMs (150ms): the single sleep consumes the entire budget.
+      // Release happens during that sleep, so only the post-sleep retry can acquire it.
+      setTimeout(() => {
+        releaseSlot(s1.lease!.slotId, { slotsPath, lockPath: slotsLockPath });
+      }, 60);
+
+      const res = await executeWithFallback({
+        op: "delegate",
+        role: "checker",
+        prompt: "Review",
+        cwd: dir,
+        inheritContext: false,
+        config: makeTestConfig(),
+        quotaPath,
+        slotsPath,
+        slotsLockPath,
+        queueTimeoutMs: 150,
+        queuePollMs: 300,
+        ledgerFilePath,
+        runTargetFn: async (req) => ({
+          ok: true,
+          runner: req.target.runner,
+          model: req.target.model,
+          output: "Acquired on post-sleep retry",
+          durationMs: 10,
+          exitCode: 0,
+          rateLimited: false,
+          errorKind: "none",
+        }),
+      });
+
+      expect(res.result.ok).toBe(true);
+      expect(res.result.output).toBe("Acquired on post-sleep retry");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("excludes runner execution time from queueTimeoutMs budget across fallback", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "agent-mesh-queue-budget-"));
+    try {
+      const quotaPath = join(dir, "quota.json");
+      const slotsPath = join(dir, "slots.json");
+      const slotsLockPath = join(dir, "slots.lock");
+      const ledgerFilePath = join(dir, "ledger.jsonl");
+      const nowIso = new Date().toISOString();
+
+      const cfg: ProfilesConfig = {
+        version: 1,
+        defaultTimeoutMs: 60_000,
+        quotaPolicy: defaultQuotaPolicyConfig("antigravity-20"),
+        roles: {
+          coder_routine: {
+            description: "coding",
+            chain: [
+              { runner: "antigravity", model: "gemini-4-neon-high" },
+              { runner: "opencode", model: "opencode-go/deepseek-v4.1-flash" },
+            ],
+          },
+        },
+      };
+      const snap: QuotaBudgetSnapshot = {
+        updatedAt: nowIso,
+        pools: {
+          "antigravity:gemini": {
+            poolId: "antigravity:gemini",
+            runner: "antigravity",
+            window: "5h",
+            remainingPct: 80,
+            weeklyRemainingPct: null,
+            burnRatePctPerHour: 1,
+            safeBurnRatePctPerHour: 10,
+            burnPressure: 0.1,
+            timeToExhaustionHours: 80,
+            maxConcurrency: 1,
+            allowedConcurrency: 1,
+            activeSlots: 1,
+            availableSlots: 0,
+            state: "healthy",
+            updatedAt: nowIso,
+          },
+          "opencode:go": {
+            poolId: "opencode:go",
+            runner: "opencode",
+            window: "5h",
+            remainingPct: 80,
+            weeklyRemainingPct: null,
+            burnRatePctPerHour: 1,
+            safeBurnRatePctPerHour: 10,
+            burnPressure: 0.1,
+            timeToExhaustionHours: 80,
+            maxConcurrency: 1,
+            allowedConcurrency: 1,
+            activeSlots: 1,
+            availableSlots: 0,
+            state: "healthy",
+            updatedAt: nowIso,
+          },
+        },
+      };
+
+      const agHold = tryAcquireSlot({
+        poolId: "antigravity:gemini",
+        runner: "antigravity",
+        runId: "ag_hold",
+        allowedConcurrency: 1,
+        slotsPath,
+        lockPath: slotsLockPath,
+      });
+      const ocHold = tryAcquireSlot({
+        poolId: "opencode:go",
+        runner: "opencode",
+        runId: "oc_hold",
+        allowedConcurrency: 1,
+        slotsPath,
+        lockPath: slotsLockPath,
+      });
+      expect(agHold.acquired && ocHold.acquired).toBe(true);
+
+      // Release primary quickly so initial queue wait consumes only ~40ms of the 250ms budget.
+      setTimeout(() => {
+        releaseSlot(agHold.lease!.slotId, { slotsPath, lockPath: slotsLockPath });
+      }, 40);
+
+      let calls = 0;
+      const res = await executeWithFallback({
+        op: "delegate",
+        role: "coder_routine",
+        prompt: "Fallback after long runner",
+        cwd: dir,
+        inheritContext: false,
+        config: cfg,
+        quotaPath,
+        quotaBudgetSnapshot: snap,
+        slotsPath,
+        slotsLockPath,
+        queueTimeoutMs: 250,
+        queuePollMs: 30,
+        ledgerFilePath,
+        runTargetFn: async (req) => {
+          calls += 1;
+          if (req.target.runner === "antigravity") {
+            // Run longer than queueTimeoutMs (250ms) and fail.
+            await new Promise((resolve) => setTimeout(resolve, 350));
+            // Release opencode:go shortly after this runner fails (still within remaining queue budget).
+            setTimeout(() => {
+              releaseSlot(ocHold.lease!.slotId, { slotsPath, lockPath: slotsLockPath });
+            }, 50);
+            return {
+              ok: false,
+              runner: req.target.runner,
+              model: req.target.model,
+              output: "",
+              durationMs: 350,
+              exitCode: 1,
+              rateLimited: false,
+              errorKind: "execution_error",
+              error: "primary failed after long run",
+            };
+          }
+          return {
+            ok: true,
+            runner: req.target.runner,
+            model: req.target.model,
+            output: "Fallback succeeded within queue budget",
+            durationMs: 20,
+            exitCode: 0,
+            rateLimited: false,
+            errorKind: "none",
+          };
+        },
+      });
+
+      expect(res.result.ok).toBe(true);
+      expect(res.result.output).toBe("Fallback succeeded within queue budget");
+      expect(calls).toBe(2);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("finalizes live run when target becomes auth-blocked during queue wait", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "agent-mesh-auth-after-queue-"));
+    try {
+      const quotaPath = join(dir, "quota.json");
+      const slotsPath = join(dir, "slots.json");
+      const slotsLockPath = join(dir, "slots.lock");
+      const ledgerFilePath = join(dir, "ledger.jsonl");
+      const runsStore = {
+        runsPath: join(dir, "active-runs.json"),
+        logsDir: join(dir, "logs"),
+      };
+      const target = { runner: "antigravity" as const, model: "gemini-4-neon-high" };
+      const cfg: ProfilesConfig = {
+        version: 1,
+        defaultTimeoutMs: 60_000,
+        quotaPolicy: defaultQuotaPolicyConfig("antigravity-20"),
+        roles: {
+          checker: {
+            description: "checker",
+            neverDowngrade: true,
+            chain: [target],
+          },
+        },
+      };
+
+      const s1 = tryAcquireSlot({
+        poolId: "antigravity:gemini",
+        runner: "antigravity",
+        runId: "hold_1",
+        allowedConcurrency: 2,
+        slotsPath,
+        lockPath: slotsLockPath,
+      });
+      const s2 = tryAcquireSlot({
+        poolId: "antigravity:gemini",
+        runner: "antigravity",
+        runId: "hold_2",
+        allowedConcurrency: 2,
+        slotsPath,
+        lockPath: slotsLockPath,
+      });
+      expect(s1.acquired && s2.acquired).toBe(true);
+
+      setTimeout(() => {
+        recordAuthError(target, "401 unauthorized token expired", quotaPath);
+        releaseSlot(s1.lease!.slotId, { slotsPath, lockPath: slotsLockPath });
+      }, 50);
+
+      const res = await executeWithFallback({
+        op: "delegate",
+        role: "checker",
+        prompt: "Review after queue",
+        cwd: dir,
+        inheritContext: false,
+        config: cfg,
+        quotaPath,
+        slotsPath,
+        slotsLockPath,
+        queueTimeoutMs: 1_000,
+        queuePollMs: 30,
+        ledgerFilePath,
+        runsStore,
+        trackLiveRun: true,
+        runTargetFn: async () => {
+          throw new Error("Should not execute auth-blocked target");
+        },
+      });
+
+      expect(res.result.ok).toBe(false);
+      expect(res.result.errorKind).toBe("auth_error");
+      expect(res.runId).toBeDefined();
+      const run = listLiveRuns(runsStore).find((r) => r.id === res.runId);
+      expect(run).toBeDefined();
+      expect(run?.status).toBe("failed");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("already-absent lease returns immediately without 750ms retry delay", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "agent-mesh-absent-release-"));
+    try {
+      const slotsPath = join(dir, "slots.json");
+      const slotsLockPath = join(dir, "slots.lock");
+      const quotaPath = join(dir, "quota.json");
+      const ledgerFilePath = join(dir, "ledger.jsonl");
+
+      const directStart = Date.now();
+      expect(
+        releaseSlotWithStatus("slot_nonexistent", { slotsPath, lockPath: slotsLockPath }),
+      ).toBe("absent");
+      expect(Date.now() - directStart).toBeLessThan(200);
+
+      const runStart = Date.now();
+      const res = await executeWithFallback({
+        op: "delegate",
+        role: "checker",
+        prompt: "Absent lease cleanup",
+        cwd: dir,
+        inheritContext: false,
+        config: makeTestConfig(),
+        quotaPath,
+        slotsPath,
+        slotsLockPath,
+        ledgerFilePath,
+        runTargetFn: async (req) => {
+          // Simulate lease disappearing before finally runs
+          rmSync(slotsPath, { force: true });
+          return {
+            ok: true,
+            runner: req.target.runner,
+            model: req.target.model,
+            output: "Done",
+            durationMs: 10,
+            exitCode: 0,
+            rateLimited: false,
+            errorKind: "none",
+          };
+        },
+      });
+      const elapsed = Date.now() - runStart;
+      expect(res.result.ok).toBe(true);
+      expect(elapsed).toBeLessThan(400);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

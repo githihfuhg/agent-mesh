@@ -5,7 +5,7 @@
     "research": {
       "description": "Fast read-only codebase research, dependency tracing, and concise factual summaries.",
       "readOnly": true,
-      "maxConcurrency": 4,
+      "maxConcurrency": 8,
       "chain": [
         {
           "runner": "opencode",
