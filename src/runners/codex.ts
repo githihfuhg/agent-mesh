@@ -229,6 +229,7 @@ export async function runCodex(req: RunRequest): Promise<RunResult> {
       timeoutMs,
       ...(req.startupTimeoutMs ? { startupTimeoutMs: req.startupTimeoutMs } : {}),
       ...(req.inactivityTimeoutMs ? { inactivityTimeoutMs: req.inactivityTimeoutMs } : {}),
+      ...(req.maxTimeoutMs ? { maxTimeoutMs: req.maxTimeoutMs } : {}),
       detectEarlyAbort: (stream, chunk, recent) =>
         detectCliEarlyAbort("codex", stream, chunk, recent),
       ...(req.onOutputChunk
@@ -262,6 +263,15 @@ export async function runCodex(req: RunRequest): Promise<RunResult> {
           structuredOutput: Boolean(parsed.sawJson),
         });
 
+    const hardMaxTimeoutMs =
+      req.maxTimeoutMs ??
+      (req.inactivityTimeoutMs && req.inactivityTimeoutMs > 0
+        ? Math.max(timeoutMs, timeoutMs * 3)
+        : timeoutMs);
+    const timedOutAfterMs =
+      res.durationMs > timeoutMs && hardMaxTimeoutMs > timeoutMs
+        ? Math.round(res.durationMs)
+        : timeoutMs;
     const error = res.earlyAbort
       ? combinedErrors || res.earlyAbort.reason
       : res.timedOut
@@ -269,7 +279,7 @@ export async function runCodex(req: RunRequest): Promise<RunResult> {
           ? `codex produced no output within ${Math.round((req.startupTimeoutMs ?? timeoutMs) / 1000)}s (startup stall)`
           : res.stallKind === "inactivity"
             ? `codex stalled with no output for ${Math.round((req.inactivityTimeoutMs ?? timeoutMs) / 1000)}s`
-            : `codex exec timed out after ${timeoutMs}ms`
+            : `codex exec timed out after ${timedOutAfterMs}ms`
         : !classified.ok
           ? combinedErrors || stdout || `codex exec exited with code ${res.exitCode}`
           : undefined;

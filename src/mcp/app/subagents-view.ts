@@ -250,7 +250,9 @@ export function formatFallbackBadge(run: LiveRunRecord): string {
   if (!active) return `fallback #${run.attempt}`;
 
   if (spillover) {
-    return `spillover: ${formatFallbackPoolShort(spillover.poolId)} → ${formatFallbackPoolShort(active.poolId)}`;
+    const spilloverLabel = `spillover: ${formatFallbackPoolShort(spillover.poolId)} → ${formatFallbackPoolShort(active.poolId)}`;
+    const firstFailed = trace.find((t) => t.outcome === "failed");
+    return firstFailed ? `${fallbackErrorTag(firstFailed)} + ${spilloverLabel}` : spilloverLabel;
   }
 
   const okIdx = okEntry ? trace.indexOf(okEntry) : -1;

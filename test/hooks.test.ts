@@ -890,7 +890,91 @@ describe("LLM-judge hooks across 4 harnesses (antigravity, codex, claude, openco
     }
   });
 
-  it("bails out cleanly with {} when AGENT_MESH_SUBAGENT=1 or AGENT_MESH_DISABLE_HOOKS=1", () => {
+  it("does not treat foreign servers with agent-mesh substrings as agent-mesh", () => {
+    const cleanEnv = { AGENT_MESH_SUBAGENT: undefined, AGENT_MESH_DISABLE_HOOKS: undefined };
+    for (const harness of ["claude", "codex"] as const) {
+      for (const toolName of [
+        "mcp__other-agent-mesh-proxy__mesh_delegate",
+        "mcp__other-agent-mesh-proxy__mesh_global_monitor",
+      ]) {
+        expect(
+          evaluatePreToolUseHook(
+            harness,
+            {
+              session_id: "sess-42",
+              hook_event_name: "PreToolUse",
+              tool_name: toolName,
+              tool_input: { cwd: "/repo", task: "x" },
+            },
+            { env: cleanEnv },
+          ),
+        ).toEqual({});
+      }
+    }
+    expect(
+      evaluatePreToolUseHook(
+        "antigravity",
+        {
+          conversationId: "conv-1",
+          hookEventName: "PreToolUse",
+          toolCall: {
+            id: "tc-foreign-substring",
+            name: "call_mcp_tool",
+            args: {
+              ServerName: "other-agent-mesh-proxy",
+              ToolName: "mesh_global_monitor",
+              Arguments: {},
+            },
+          },
+        },
+        { env: cleanEnv },
+      ),
+    ).toEqual({ decision: "allow" });
+    for (const serverName of [
+      "agent-mesh",
+      "agent_mesh",
+      "agent-mesh_agent-mesh",
+      "agent-mesh:agent-mesh",
+      "plugin_agent-mesh_agent-mesh",
+    ]) {
+      expect(
+        evaluatePreToolUseHook(
+          "antigravity",
+          {
+            conversationId: "conv-1",
+            hookEventName: "PreToolUse",
+            toolCall: {
+              id: "tc-exact",
+              name: "call_mcp_tool",
+              args: {
+                ServerName: serverName,
+                ToolName: "mesh_global_monitor",
+                Arguments: {},
+              },
+            },
+          },
+          { env: cleanEnv },
+        ),
+      ).toEqual({
+        decision: "deny",
+        reason: expect.stringContaining("per-chat isolation"),
+      });
+    }
+    expect(
+      evaluatePreToolUseHook(
+        "claude",
+        {
+          session_id: "sess-42",
+          hook_event_name: "PreToolUse",
+          tool_name: "mcp__other-agent-mesh-proxy__mesh_delegate",
+          tool_input: {},
+        },
+        { env: { AGENT_MESH_SUBAGENT: "1" } },
+      ),
+    ).toEqual({});
+  });
+
+  it("bails out cleanly with {} when AGENT_MESH_DISABLE_HOOKS=1 and for non-mesh tools inside subagents", () => {
     const agyPayload = {
       conversationId: "conv-1",
       hookEventName: "PreToolUse",
@@ -907,15 +991,166 @@ describe("LLM-judge hooks across 4 harnesses (antigravity, codex, claude, openco
       tool_input: { cwd: "/repo", task: "x" },
     };
 
-    for (const env of [
-      { AGENT_MESH_SUBAGENT: "1" },
-      { AGENT_MESH_DISABLE_HOOKS: "1" },
-    ]) {
-      expect(evaluatePreToolUseHook("antigravity", agyPayload, { env })).toEqual({});
-      expect(evaluatePreToolUseHook("claude", claudePayload, { env })).toEqual({});
-      expect(evaluatePreToolUseHook("codex", claudePayload, { env })).toEqual({});
-      expect(evaluatePreToolUseHook("opencode", claudePayload, { env })).toEqual({});
+    const disableEnv = { AGENT_MESH_DISABLE_HOOKS: "1" };
+    expect(evaluatePreToolUseHook("antigravity", agyPayload, { env: disableEnv })).toEqual({});
+    expect(evaluatePreToolUseHook("claude", claudePayload, { env: disableEnv })).toEqual({});
+    expect(evaluatePreToolUseHook("codex", claudePayload, { env: disableEnv })).toEqual({});
+    expect(evaluatePreToolUseHook("opencode", claudePayload, { env: disableEnv })).toEqual({});
+    // DISABLE_HOOKS wins even when both flags are set.
+    expect(
+      evaluatePreToolUseHook("claude", claudePayload, {
+        env: { AGENT_MESH_SUBAGENT: "1", AGENT_MESH_DISABLE_HOOKS: "1" },
+      }),
+    ).toEqual({});
+
+    const subagentEnv = { AGENT_MESH_SUBAGENT: "1" };
+    // Non-delegation mesh/monitor tools and normal tools stay silent ({}).
+    expect(evaluatePreToolUseHook("antigravity", agyPayload, { env: subagentEnv })).toEqual({});
+    const normalAgy = {
+      conversationId: "conv-1",
+      hookEventName: "PreToolUse",
+      toolCall: { id: "tc-2", name: "read_file", args: { Path: "/repo/a.ts" } },
+    };
+    expect(evaluatePreToolUseHook("antigravity", normalAgy, { env: subagentEnv })).toEqual({});
+    for (const toolName of ["read_file", "edit_file", "run_command"]) {
+      expect(
+        evaluatePreToolUseHook("antigravity", {
+          conversationId: "conv-1",
+          hookEventName: "PreToolUse",
+          toolCall: { id: `tc-${toolName}`, name: toolName, args: {} },
+        }, { env: subagentEnv }),
+      ).toEqual({});
     }
+    for (const harness of ["claude", "codex", "opencode"] as const) {
+      expect(
+        evaluatePreToolUseHook(
+          harness,
+          {
+            session_id: "sess-42",
+            hook_event_name: "PreToolUse",
+            tool_name: "Read",
+            tool_input: { file_path: "/repo/a.ts" },
+          },
+          { env: subagentEnv },
+        ),
+      ).toEqual({});
+      expect(
+        evaluatePreToolUseHook(
+          harness,
+          {
+            session_id: "sess-42",
+            hook_event_name: "PreToolUse",
+            tool_name: "mcp__other-server__mesh_delegate",
+            tool_input: {},
+          },
+          { env: subagentEnv },
+        ),
+      ).toEqual({});
+    }
+  });
+
+  it("denies nested mesh_delegate/mesh_research/mesh_wait/mesh_monitor inside AGENT_MESH_SUBAGENT=1 workers", () => {
+    const subagentEnv = { AGENT_MESH_SUBAGENT: "1" };
+    const denyReason = expect.stringContaining("Nested agent-mesh calls are blocked");
+
+    for (const nestedTool of ["mesh_delegate", "mesh_research", "mesh_wait", "mesh_monitor"]) {
+      // Antigravity eager tool call
+      const agyEager = evaluatePreToolUseHook(
+        "antigravity",
+        {
+          conversationId: "conv-1",
+          hookEventName: "PreToolUse",
+          toolCall: { id: "tc-1", name: nestedTool, args: {} },
+        },
+        { env: subagentEnv },
+      );
+      expect(agyEager).toEqual({ decision: "deny", reason: denyReason });
+
+      // Antigravity call_mcp_tool shape (including JSON-stringified args/tool names)
+      const agyMcp = evaluatePreToolUseHook(
+        "antigravity",
+        {
+          conversationId: "conv-1",
+          hookEventName: "PreToolUse",
+          toolCall: {
+            id: "tc-2",
+            name: "call_mcp_tool",
+            args: {
+              ServerName: "agent-mesh_agent-mesh",
+              ToolName: nestedTool,
+              Arguments: {},
+            },
+          },
+        },
+        { env: subagentEnv },
+      );
+      expect(agyMcp).toEqual({ decision: "deny", reason: denyReason });
+
+      // Claude & Codex hookSpecificOutput deny contract
+      for (const harness of ["claude", "codex"] as const) {
+        for (const toolName of [
+          nestedTool,
+          `mcp__agent-mesh__${nestedTool}`,
+          `mcp__plugin_agent-mesh_agent-mesh__${nestedTool}`,
+        ]) {
+          expect(
+            evaluatePreToolUseHook(
+              harness,
+              {
+                session_id: "sess-42",
+                hook_event_name: "PreToolUse",
+                tool_name: toolName,
+                tool_input: {},
+              },
+              { env: subagentEnv },
+            ),
+          ).toEqual({
+            hookSpecificOutput: {
+              hookEventName: "PreToolUse",
+              permissionDecision: "deny",
+              permissionDecisionReason: denyReason,
+            },
+          });
+        }
+      }
+    }
+
+    // Antigravity call_mcp_tool targeting a foreign MCP server is not blocked.
+    expect(
+      evaluatePreToolUseHook(
+        "antigravity",
+        {
+          conversationId: "conv-1",
+          hookEventName: "PreToolUse",
+          toolCall: {
+            id: "tc-foreign",
+            name: "call_mcp_tool",
+            args: { ServerName: "github", ToolName: "mesh_delegate", Arguments: {} },
+          },
+        },
+        { env: subagentEnv },
+      ),
+    ).toEqual({});
+
+    // JSON-stringified nested tool name (real Antigravity transcript format) is also denied.
+    expect(
+      evaluatePreToolUseHook(
+        "antigravity",
+        {
+          conversationId: "conv-1",
+          hookEventName: "PreToolUse",
+          toolCall: {
+            id: "tc-json",
+            name: "call_mcp_tool",
+            args: {
+              ServerName: JSON.stringify("agent-mesh"),
+              ToolName: JSON.stringify("mesh_wait"),
+            },
+          },
+        },
+        { env: subagentEnv },
+      ),
+    ).toEqual({ decision: "deny", reason: denyReason });
   });
 
   it("appends chatId hint to non-skip prompt-time directives while keeping skip turns silent", async () => {

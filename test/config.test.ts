@@ -2,7 +2,13 @@ import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { loadProfiles, ProfilesConfigSchema, resolveRoleChain } from "../src/config.ts";
+import {
+  defaultQuotaPolicyConfig,
+  loadProfiles,
+  ProfilesConfigSchema,
+  resolveQuotaPolicyConfig,
+  resolveRoleChain,
+} from "../src/config.ts";
 import { exampleProfilesPath } from "../src/paths.ts";
 import type { ProfilesConfig } from "../src/types.ts";
 
@@ -67,6 +73,25 @@ describe("config", () => {
     if (parsedWithout.success) {
       expect(parsedWithout.data.router?.judgeFallback).toBeUndefined();
     }
+  });
+
+  it("defaults inactivityTimeoutMs to 300000 and supports optional maxTimeoutMs", () => {
+    expect(defaultQuotaPolicyConfig().inactivityTimeoutMs).toBe(300_000);
+    expect(defaultQuotaPolicyConfig().maxTimeoutMs).toBeUndefined();
+
+    const base = loadProfiles();
+    const withoutMax = resolveQuotaPolicyConfig(base.config);
+    expect(withoutMax.inactivityTimeoutMs).toBe(300_000);
+    expect(withoutMax.maxTimeoutMs).toBeUndefined();
+
+    const withMax = structuredClone(base.config);
+    withMax.quotaPolicy = { ...(withMax.quotaPolicy ?? {}), maxTimeoutMs: 1_800_000 };
+    expect(ProfilesConfigSchema.safeParse(withMax).success).toBe(true);
+    expect(resolveQuotaPolicyConfig(withMax).maxTimeoutMs).toBe(1_800_000);
+
+    const invalid = structuredClone(base.config);
+    invalid.quotaPolicy = { ...(invalid.quotaPolicy ?? {}), maxTimeoutMs: 0 };
+    expect(ProfilesConfigSchema.safeParse(invalid).success).toBe(false);
   });
 
   it("throws a clear error on invalid JSON or schema", () => {

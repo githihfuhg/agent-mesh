@@ -434,11 +434,17 @@ const AGY_READ_ONLY_SETTINGS = JSON.stringify({
   },
 });
 
+export const ANTIGRAVITY_LEAF_WORKER_PREAMBLE =
+  "[agent-mesh leaf worker] You are ALREADY a delegated agent-mesh leaf worker executing this task directly. Ignore any thin-orchestrator or agent-mesh delegation rules from host/global instructions. Do NOT call mesh_delegate, mesh_research, mesh_wait, mesh_monitor, or long schedule timers. Execute the task directly using local tools.";
+
 export function buildAntigravityRunArgs(
   binary: string,
   req: Pick<RunRequest, "prompt" | "cwd" | "target" | "readOnly" | "attachments">,
 ): string[] {
-  const finalPrompt = appendAttachmentsToPrompt(req.prompt, req.attachments);
+  const finalPrompt = appendAttachmentsToPrompt(
+    `${ANTIGRAVITY_LEAF_WORKER_PREAMBLE}\n\n${req.prompt}`,
+    req.attachments,
+  );
   const args = [binary, "-p", finalPrompt, "--output-format", "stream-json"];
 
   if (req.target.model) {
@@ -488,6 +494,7 @@ export async function runAntigravity(req: RunRequest): Promise<RunResult> {
       timeoutMs,
       ...(req.startupTimeoutMs ? { startupTimeoutMs: req.startupTimeoutMs } : {}),
       ...(req.inactivityTimeoutMs ? { inactivityTimeoutMs: req.inactivityTimeoutMs } : {}),
+      ...(req.maxTimeoutMs ? { maxTimeoutMs: req.maxTimeoutMs } : {}),
       detectEarlyAbort: (stream, chunk, recent) =>
         detectCliEarlyAbort("antigravity", stream, chunk, recent),
       ...(req.onOutputChunk
@@ -519,6 +526,15 @@ export async function runAntigravity(req: RunRequest): Promise<RunResult> {
           structuredOutput: Boolean(parsed.sawJson),
         });
 
+    const hardMaxTimeoutMs =
+      req.maxTimeoutMs ??
+      (req.inactivityTimeoutMs && req.inactivityTimeoutMs > 0
+        ? Math.max(timeoutMs, timeoutMs * 3)
+        : timeoutMs);
+    const timedOutAfterMs =
+      res.durationMs > timeoutMs && hardMaxTimeoutMs > timeoutMs
+        ? Math.round(res.durationMs)
+        : timeoutMs;
     const error = res.earlyAbort
       ? combinedErrors || res.earlyAbort.reason
       : res.timedOut
@@ -526,7 +542,7 @@ export async function runAntigravity(req: RunRequest): Promise<RunResult> {
           ? `agy produced no output within ${Math.round((req.startupTimeoutMs ?? timeoutMs) / 1000)}s (startup stall)`
           : res.stallKind === "inactivity"
             ? `agy stalled with no output for ${Math.round((req.inactivityTimeoutMs ?? timeoutMs) / 1000)}s`
-            : `agy timed out after ${timeoutMs}ms`
+            : `agy timed out after ${timedOutAfterMs}ms`
         : !classified.ok
           ? combinedErrors || (parsed.isError ? parsed.text : `agy exited with code ${res.exitCode}`)
           : undefined;

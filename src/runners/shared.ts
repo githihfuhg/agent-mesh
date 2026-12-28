@@ -311,25 +311,29 @@ async function readStreamWithCallback(
   return parts.join("");
 }
 
+export interface RunSubprocessOptions {
+  cwd: string;
+  timeoutMs: number;
+  startupTimeoutMs?: number;
+  inactivityTimeoutMs?: number;
+  maxTimeoutMs?: number;
+  earlyAbortGraceMs?: number;
+  env?: Record<string, string | undefined>;
+  onStdoutChunk?: (chunk: string) => void;
+  onStderrChunk?: (chunk: string) => void;
+  detectEarlyAbort?: (
+    stream: "stdout" | "stderr",
+    chunk: string,
+    recentText: string,
+  ) => EarlyAbortMatch | null;
+}
+
 export async function runSubprocess(
   command: string[],
-  opts: {
-    cwd: string;
-    timeoutMs: number;
-    startupTimeoutMs?: number;
-    inactivityTimeoutMs?: number;
-    earlyAbortGraceMs?: number;
-    env?: Record<string, string | undefined>;
-    onStdoutChunk?: (chunk: string) => void;
-    onStderrChunk?: (chunk: string) => void;
-    detectEarlyAbort?: (
-      stream: "stdout" | "stderr",
-      chunk: string,
-      recentText: string,
-    ) => EarlyAbortMatch | null;
-  },
+  opts: RunSubprocessOptions,
 ): Promise<SubprocessOutput> {
   const startedAt = Date.now();
+  let exited = false;
   let timedOut = false;
   let stallKind: "startup" | "inactivity" | undefined;
   let earlyAbort: EarlyAbortMatch | undefined;
@@ -337,12 +341,21 @@ export async function runSubprocess(
   let stdoutLineBuffer = "";
   let stderrTail = "";
   let abortScheduled = false;
-  let graceTimer: ReturnType<typeof setTimeout> | undefined;
+  let earlyAbortTimer: ReturnType<typeof setTimeout> | undefined;
   let sigkillTimer: ReturnType<typeof setTimeout> | undefined;
   let startupTimer: ReturnType<typeof setTimeout> | undefined;
   let inactivityTimer: ReturnType<typeof setTimeout> | undefined;
+  let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
   let streamDrainTimer: ReturnType<typeof setTimeout> | undefined;
   const streamAbort = new AbortController();
+  const baseTimeoutMs = opts.timeoutMs;
+  const hardMaxTimeoutMs =
+    opts.maxTimeoutMs ??
+    (opts.inactivityTimeoutMs && opts.inactivityTimeoutMs > 0
+      ? Math.max(baseTimeoutMs, baseTimeoutMs * 3)
+      : baseTimeoutMs);
+  let lastActivityAt = startedAt;
+  let timeoutExtensionLogged = false;
 
   const env: Record<string, string | undefined> = { ...process.env, AGENT_MESH_SUBAGENT: "1", ...opts.env };
   // GUI hosts can resolve an absolute NVM CLI but its /usr/bin/env node
@@ -370,13 +383,20 @@ export async function runSubprocess(
   };
 
   const killGracefully = () => {
+    if (exited) return;
     try {
       proc.kill("SIGTERM");
     } catch {
       // Process already exited.
     }
     abortStreamsSoon(200);
+    if (sigkillTimer) {
+      clearTimeout(sigkillTimer);
+      sigkillTimer = undefined;
+    }
     sigkillTimer = setTimeout(() => {
+      sigkillTimer = undefined;
+      if (exited) return;
       try {
         proc.kill("SIGKILL");
       } catch {
@@ -386,10 +406,14 @@ export async function runSubprocess(
   };
 
   const resetInactivityTimer = () => {
-    if (inactivityTimer) clearTimeout(inactivityTimer);
-    if (!opts.inactivityTimeoutMs || opts.inactivityTimeoutMs <= 0) return;
+    if (inactivityTimer) {
+      clearTimeout(inactivityTimer);
+      inactivityTimer = undefined;
+    }
+    if (exited || !opts.inactivityTimeoutMs || opts.inactivityTimeoutMs <= 0) return;
     inactivityTimer = setTimeout(() => {
-      if (earlyAbort || timedOut) return;
+      inactivityTimer = undefined;
+      if (exited || earlyAbort || timedOut) return;
       timedOut = true;
       stallKind = "inactivity";
       killGracefully();
@@ -397,6 +421,9 @@ export async function runSubprocess(
   };
 
   const handleChunk = (stream: "stdout" | "stderr", chunk: string) => {
+    if (chunk.length > 0 && !exited) {
+      lastActivityAt = Date.now();
+    }
     if (!sawAnyOutput) {
       sawAnyOutput = true;
       if (startupTimer) {
@@ -404,7 +431,7 @@ export async function runSubprocess(
         startupTimer = undefined;
       }
     }
-    resetInactivityTimer();
+    if (!exited) resetInactivityTimer();
 
     let completedStdoutLines = "";
     if (stream === "stdout") {
@@ -429,7 +456,7 @@ export async function runSubprocess(
       opts.onStderrChunk?.(chunk);
     }
 
-    if (!abortScheduled && opts.detectEarlyAbort) {
+    if (!exited && !timedOut && !earlyAbort && !abortScheduled && opts.detectEarlyAbort) {
       // For stdout, scan complete lines from the bounded incremental line buffer so large
       // JSON envelopes (>4KB) retain their opening brace and error fields. Stderr keeps
       // its existing recent-tail behavior.
@@ -440,7 +467,10 @@ export async function runSubprocess(
         abortScheduled = true;
         earlyAbort = match;
         const graceMs = opts.earlyAbortGraceMs ?? 500;
-        graceTimer = setTimeout(() => {
+        if (earlyAbortTimer) clearTimeout(earlyAbortTimer);
+        earlyAbortTimer = setTimeout(() => {
+          earlyAbortTimer = undefined;
+          if (exited || timedOut) return;
           killGracefully();
         }, graceMs);
       }
@@ -449,23 +479,64 @@ export async function runSubprocess(
 
   if (opts.startupTimeoutMs && opts.startupTimeoutMs > 0) {
     startupTimer = setTimeout(() => {
-      if (sawAnyOutput || earlyAbort || timedOut) return;
+      startupTimer = undefined;
+      if (exited || sawAnyOutput || earlyAbort || timedOut) return;
       timedOut = true;
       stallKind = "startup";
       killGracefully();
     }, opts.startupTimeoutMs);
   }
 
-  const timer = setTimeout(() => {
-    if (earlyAbort) return;
-    timedOut = true;
-    try {
-      proc.kill("SIGKILL");
-    } catch {
-      // Process already exited.
+  const armDeadlineTimer = (delayMs: number) => {
+    if (deadlineTimer) {
+      clearTimeout(deadlineTimer);
+      deadlineTimer = undefined;
     }
-    abortStreamsSoon(150);
-  }, opts.timeoutMs);
+    deadlineTimer = setTimeout(() => {
+      deadlineTimer = undefined;
+      if (exited || earlyAbort || timedOut) return;
+      const now = Date.now();
+      const elapsed = now - startedAt;
+      const idleMs = now - lastActivityAt;
+      const inactivityTimeoutMs = opts.inactivityTimeoutMs;
+      if (
+        sawAnyOutput &&
+        inactivityTimeoutMs &&
+        inactivityTimeoutMs > 0 &&
+        idleMs < inactivityTimeoutMs
+      ) {
+        const remainingCap = hardMaxTimeoutMs - elapsed;
+        if (remainingCap > 0) {
+          // The agent is actively producing output past the base timeout: extend up to hardMaxTimeoutMs.
+          if (!timeoutExtensionLogged) {
+            timeoutExtensionLogged = true;
+            try {
+              opts.onStderrChunk?.(
+                `[agent-mesh] active output detected past ${Math.round(baseTimeoutMs / 1000)}s; extending timeout up to ${Math.round(hardMaxTimeoutMs / 1000)}s\n`,
+              );
+            } catch {
+              // Never let observer callbacks abort subprocess execution.
+            }
+          }
+          const inactivityRemaining = inactivityTimeoutMs - idleMs;
+          const nextDelayMs = Math.min(
+            remainingCap,
+            Math.max(50, inactivityRemaining + 50),
+          );
+          armDeadlineTimer(nextDelayMs);
+          return;
+        }
+      }
+      timedOut = true;
+      try {
+        proc.kill("SIGKILL");
+      } catch {
+        // Process already exited.
+      }
+      abortStreamsSoon(150);
+    }, delayMs);
+  };
+  armDeadlineTimer(Math.min(baseTimeoutMs, hardMaxTimeoutMs));
 
   const needsCallbacks = Boolean(
     opts.onStdoutChunk ||
@@ -488,6 +559,29 @@ export async function runSubprocess(
     );
 
     const exitCode = await proc.exited;
+    exited = true;
+    // Stop all process-lifetime timers immediately on exit, before draining pipes, so a
+    // lingering child holding stdio open can never flip timedOut/earlyAbort after exit.
+    if (deadlineTimer) {
+      clearTimeout(deadlineTimer);
+      deadlineTimer = undefined;
+    }
+    if (startupTimer) {
+      clearTimeout(startupTimer);
+      startupTimer = undefined;
+    }
+    if (inactivityTimer) {
+      clearTimeout(inactivityTimer);
+      inactivityTimer = undefined;
+    }
+    if (earlyAbortTimer) {
+      clearTimeout(earlyAbortTimer);
+      earlyAbortTimer = undefined;
+    }
+    if (sigkillTimer) {
+      clearTimeout(sigkillTimer);
+      sigkillTimer = undefined;
+    }
     // Always bound post-exit pipe drain so orphaned child processes retaining stdio cannot hang past exit or hard timeout.
     abortStreamsSoon(earlyAbort || timedOut ? 150 : 250);
     const [stdout, stderr] = await Promise.all([stdoutPromise, stderrPromise]);
@@ -501,10 +595,10 @@ export async function runSubprocess(
       ...(earlyAbort ? { earlyAbort } : {}),
     };
   } finally {
-    clearTimeout(timer);
+    if (deadlineTimer) clearTimeout(deadlineTimer);
     if (startupTimer) clearTimeout(startupTimer);
     if (inactivityTimer) clearTimeout(inactivityTimer);
-    if (graceTimer) clearTimeout(graceTimer);
+    if (earlyAbortTimer) clearTimeout(earlyAbortTimer);
     if (sigkillTimer) clearTimeout(sigkillTimer);
     if (streamDrainTimer) clearTimeout(streamDrainTimer);
   }

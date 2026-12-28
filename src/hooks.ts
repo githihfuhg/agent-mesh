@@ -976,9 +976,17 @@ const PREFIXED_MCP_TOOL_RE =
   /^mcp__(.+)__(mesh_(?:research|delegate|monitor|wait|list_models|presets|global_monitor|app_[a-zA-Z0-9_-]+))$/;
 const PREFIXED_SERVER_TOOL_RE =
   /^(.+?)(?:__|:|_)(mesh_(?:research|delegate|monitor|wait|list_models|presets|global_monitor|app_[a-zA-Z0-9_-]+))$/;
-const AGENT_MESH_SERVER_RE = /(?:^|[_:/.-])agent[-_]mesh(?:$|[_:/.-])/i;
+const AGENT_MESH_SERVER_RE = /^(?:plugin[-_])?agent[-_]mesh(?:[_:-]agent[-_]mesh)*$/i;
 const BLOCKED_PRE_TOOL_REASON =
   "Direct model access to agent-mesh global/app tools is blocked to enforce per-chat isolation.";
+const NESTED_AGENT_MESH_DENY_REASON =
+  "Nested agent-mesh calls are blocked inside an agent-mesh worker subagent. Execute this task directly using local tools.";
+const NESTED_AGENT_MESH_TOOL_NAMES = new Set([
+  "mesh_delegate",
+  "mesh_research",
+  "mesh_wait",
+  "mesh_monitor",
+]);
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
@@ -1035,6 +1043,56 @@ function parseArgumentsObject(
   return { ok: false };
 }
 
+function isNestedAgentMeshToolName(rawName: unknown): boolean {
+  const target = extractTargetToolName(rawName);
+  return Boolean(target && NESTED_AGENT_MESH_TOOL_NAMES.has(target));
+}
+
+function readToolNameForSubagentGuard(
+  harness: HookHarness,
+  payload: Record<string, unknown>,
+): string | null {
+  if (harness === "antigravity") {
+    const toolCall = isPlainObject(payload.toolCall) ? payload.toolCall : null;
+    if (!toolCall) return null;
+    const rawToolName = typeof toolCall.name === "string" ? toolCall.name.trim() : "";
+    const toolName = unwrapTranscriptArgString(rawToolName)?.trim() ?? rawToolName;
+    if (!toolName) return null;
+    if (toolName === "call_mcp_tool" || toolName === "mcp_tool") {
+      const callArgs = parseLooseArgs(toolCall.args ?? toolCall.arguments);
+      const rawServerName = callArgs.ServerName ?? callArgs.serverName ?? callArgs.server_name;
+      const serverName =
+        rawServerName !== undefined && rawServerName !== null
+          ? unwrapTranscriptArgString(rawServerName)
+          : undefined;
+      if (!isAgentMeshServer(serverName)) return null;
+      const rawMcpToolName = callArgs.ToolName ?? callArgs.toolName ?? callArgs.tool_name;
+      const nestedToolName =
+        typeof rawMcpToolName === "string"
+          ? (unwrapTranscriptArgString(rawMcpToolName) ?? rawMcpToolName)
+          : rawMcpToolName;
+      return typeof nestedToolName === "string" ? nestedToolName.trim() : null;
+    }
+    return toolName;
+  }
+  if (typeof payload.tool_name === "string") return payload.tool_name.trim();
+  if (typeof payload.tool === "string") return payload.tool.trim();
+  return null;
+}
+
+function nestedAgentMeshDenyResponse(harness: HookHarness): Record<string, unknown> {
+  if (harness === "antigravity") {
+    return { decision: "deny", reason: NESTED_AGENT_MESH_DENY_REASON };
+  }
+  return {
+    hookSpecificOutput: {
+      hookEventName: "PreToolUse",
+      permissionDecision: "deny",
+      permissionDecisionReason: NESTED_AGENT_MESH_DENY_REASON,
+    },
+  };
+}
+
 export function evaluatePreToolUseHook(
   harness: HookHarness,
   rawPayload: unknown,
@@ -1044,11 +1102,19 @@ export function evaluatePreToolUseHook(
   },
 ): Record<string, unknown> {
   const env = opts?.env ?? process.env;
-  if (env.AGENT_MESH_SUBAGENT === "1" || env.AGENT_MESH_DISABLE_HOOKS === "1") {
+  if (env.AGENT_MESH_DISABLE_HOOKS === "1") {
     return {};
   }
 
   const payload = isPlainObject(rawPayload) ? rawPayload : {};
+  if (env.AGENT_MESH_SUBAGENT === "1") {
+    const nestedToolName = readToolNameForSubagentGuard(harness, payload);
+    if (nestedToolName && isNestedAgentMeshToolName(nestedToolName)) {
+      return nestedAgentMeshDenyResponse(harness);
+    }
+    return {};
+  }
+
   const chatId = extractChatIdFromPayload(harness, payload);
   const turnStatePath = opts?.turnStatePath ?? hookTurnStatePath();
 

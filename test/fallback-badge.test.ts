@@ -92,6 +92,33 @@ describe("formatFallbackBadge", () => {
       ],
     });
     expect(formatFallbackBadge(spillover)).toBe("spillover: AG-Gem → OC-Go");
+
+    const failedPlusSpillover = makeRun({
+      id: "spill-after-failure",
+      status: "running",
+      attempt: 3,
+      fallbackUsed: true,
+      fallbackTrace: [
+        {
+          runner: "antigravity",
+          model: "gemini-4-neon-high",
+          poolId: "antigravity:gemini",
+          outcome: "failed",
+          errorKind: "timeout",
+          durationMs: 900_000,
+        },
+        {
+          runner: "antigravity",
+          model: "gemini-4-neon-high",
+          poolId: "antigravity:gemini",
+          outcome: "spillover",
+          durationMs: 0,
+        },
+      ],
+    });
+    expect(formatFallbackBadge(failedPlusSpillover)).toBe(
+      "timeout + spillover: AG-Gem → OC-Go",
+    );
   });
 
   test("single-hop running run resolves destination from live run target", () => {

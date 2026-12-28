@@ -39,8 +39,11 @@ describe("MCP auto-detach, mesh_wait, attachments, and raised timeouts", () => {
   let logsDir = "";
   let quotaPath = "";
   let ledgerFilePath = "";
+  let prevAgentMeshSubagent: string | undefined;
 
   beforeEach(() => {
+    prevAgentMeshSubagent = process.env.AGENT_MESH_SUBAGENT;
+    delete process.env.AGENT_MESH_SUBAGENT;
     tempDir = mkdtempSync(join(tmpdir(), "agent-mesh-jobs-"));
     profilesFile = join(tempDir, "profiles.json");
     runsPath = join(tempDir, "active-runs.json");
@@ -54,6 +57,11 @@ describe("MCP auto-detach, mesh_wait, attachments, and raised timeouts", () => {
   afterEach(() => {
     if (tempDir) {
       rmSync(tempDir, { recursive: true, force: true });
+    }
+    if (prevAgentMeshSubagent === undefined) {
+      delete process.env.AGENT_MESH_SUBAGENT;
+    } else {
+      process.env.AGENT_MESH_SUBAGENT = prevAgentMeshSubagent;
     }
   });
 
@@ -72,6 +80,47 @@ describe("MCP auto-detach, mesh_wait, attachments, and raised timeouts", () => {
       };
       const timeout = parsed.defaultTimeoutMs ?? parsed.config?.defaultTimeoutMs;
       expect(timeout).toBe(900_000);
+    }
+  });
+
+  it("blocks mesh_delegate and mesh_research inside AGENT_MESH_SUBAGENT=1 workers", async () => {
+    let called = false;
+    const server = createAgentMeshServer({
+      profilesPath: profilesFile,
+      quotaPath,
+      ledgerFilePath,
+      runsStore: { runsPath, chatsDir, logsDir },
+      runTargetFn: async () => {
+        called = true;
+        throw new Error("runTargetFn should not be called inside a worker subagent");
+      },
+    });
+    const prev = process.env.AGENT_MESH_SUBAGENT;
+    process.env.AGENT_MESH_SUBAGENT = "1";
+    try {
+      const expected =
+        "Nested agent-mesh delegation is disabled inside an agent-mesh worker subagent. Execute this task directly using local tools.";
+      const delegate = getToolHandler(server, "mesh_delegate");
+      const delegateRes = await delegate({
+        task: "Nested",
+        cwd: tempDir,
+        inheritContext: false,
+      });
+      expect(delegateRes.isError).toBe(true);
+      expect(delegateRes.content[0]?.text).toBe(expected);
+
+      const research = getToolHandler(server, "mesh_research");
+      const researchRes = await research({
+        query: "Nested",
+        cwd: tempDir,
+        inheritContext: false,
+      });
+      expect(researchRes.isError).toBe(true);
+      expect(researchRes.content[0]?.text).toBe(expected);
+      expect(called).toBe(false);
+    } finally {
+      if (prev === undefined) delete process.env.AGENT_MESH_SUBAGENT;
+      else process.env.AGENT_MESH_SUBAGENT = prev;
     }
   });
 

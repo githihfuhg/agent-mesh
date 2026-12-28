@@ -169,8 +169,11 @@ describe("MCP server per-chat isolation and global dashboard", () => {
   let chatBRun: LiveRunRecord;
   let unassignedRun: LiveRunRecord;
   let prevAgentMeshHome: string | undefined;
+  let prevAgentMeshSubagent: string | undefined;
 
   beforeEach(() => {
+    prevAgentMeshSubagent = process.env.AGENT_MESH_SUBAGENT;
+    delete process.env.AGENT_MESH_SUBAGENT;
     tempDir = mkdtempSync(join(tmpdir(), "agent-mesh-mcp-test-"));
     prevAgentMeshHome = process.env.AGENT_MESH_HOME;
     runsStore = {
@@ -232,6 +235,11 @@ describe("MCP server per-chat isolation and global dashboard", () => {
       delete process.env.AGENT_MESH_HOME;
     } else {
       process.env.AGENT_MESH_HOME = prevAgentMeshHome;
+    }
+    if (prevAgentMeshSubagent === undefined) {
+      delete process.env.AGENT_MESH_SUBAGENT;
+    } else {
+      process.env.AGENT_MESH_SUBAGENT = prevAgentMeshSubagent;
     }
     rmSync(tempDir, { recursive: true, force: true });
   });

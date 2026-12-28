@@ -84,6 +84,7 @@ export const QuotaPolicyConfigSchema = z.object({
   queueTimeoutMs: z.number().int().min(1_000).max(600_000).optional(),
   startupTimeoutMs: z.number().int().min(5_000).max(600_000).optional(),
   inactivityTimeoutMs: z.number().int().min(10_000).max(900_000).optional(),
+  maxTimeoutMs: z.number().int().positive().optional(),
   pools: z.record(z.string().min(1), PoolPolicyConfigSchema).optional(),
 });
 
@@ -323,7 +324,7 @@ export function defaultQuotaPolicyConfig(presetId?: string): QuotaPolicyConfig {
     pollIntervalMs: 45_000,
     queueTimeoutMs: 120_000,
     startupTimeoutMs: 60_000,
-    inactivityTimeoutMs: 180_000,
+    inactivityTimeoutMs: 300_000,
     pools: defaultPoolPoliciesForPreset(presetId),
   };
 }
@@ -337,6 +338,7 @@ export function resolveQuotaPolicyConfig(config?: ProfilesConfig): QuotaPolicyCo
     queueTimeoutMs: raw.queueTimeoutMs ?? defaults.queueTimeoutMs,
     startupTimeoutMs: raw.startupTimeoutMs ?? defaults.startupTimeoutMs,
     inactivityTimeoutMs: raw.inactivityTimeoutMs ?? defaults.inactivityTimeoutMs,
+    ...(raw.maxTimeoutMs !== undefined ? { maxTimeoutMs: raw.maxTimeoutMs } : {}),
     pools: {
       ...defaults.pools,
       ...(raw.pools ?? {}),

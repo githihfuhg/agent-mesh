@@ -626,6 +626,7 @@ export async function executeWithFallback(opts: {
           timeoutMs,
           startupTimeoutMs: policy.startupTimeoutMs,
           inactivityTimeoutMs: policy.inactivityTimeoutMs,
+          ...(policy.maxTimeoutMs !== undefined ? { maxTimeoutMs: policy.maxTimeoutMs } : {}),
           ...(opts.attachments && opts.attachments.length > 0
             ? { attachments: opts.attachments }
             : {}),

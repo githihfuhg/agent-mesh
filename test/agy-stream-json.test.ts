@@ -26,7 +26,7 @@ import {
 } from "../src/runners/shared.ts";
 
 describe("antigravity stream-json parsing and live output", () => {
-  test("buildAntigravityRunArgs uses stream-json output", () => {
+  test("buildAntigravityRunArgs uses stream-json output and prepends leaf-worker anti-recursion preamble", () => {
     const args = buildAntigravityRunArgs("/usr/bin/agy", {
       prompt: "Inspect repo",
       cwd: "/tmp/repo",
@@ -36,6 +36,15 @@ describe("antigravity stream-json parsing and live output", () => {
     const idx = args.indexOf("--output-format");
     expect(idx).toBeGreaterThan(-1);
     expect(args[idx + 1]).toBe("stream-json");
+    const prompt = args[args.indexOf("-p") + 1]!;
+    expect(prompt).toContain("ALREADY a delegated agent-mesh leaf worker");
+    expect(prompt).toContain("mesh_delegate");
+    expect(prompt).toContain("mesh_research");
+    expect(prompt).toContain("mesh_wait");
+    expect(prompt).toContain("mesh_monitor");
+    expect(prompt).toContain("Inspect repo");
+    // Preamble is prepended ahead of the actual task.
+    expect(prompt.indexOf("leaf worker")).toBeLessThan(prompt.indexOf("Inspect repo"));
   });
 
   test("parseAgyJsonOutput parses full stream-json NDJSON with authoritative result text/usage", () => {
@@ -804,6 +813,123 @@ describe("antigravity stream-json parsing and live output", () => {
     expect(res.earlyAbort?.errorKind).toBe("rate_limited");
     expect(res.earlyAbort?.rateLimited).toBe(true);
     expect(Date.now() - startedAt).toBeLessThan(3_000);
+  });
+
+  test("runSubprocess extends past timeoutMs while output is active and finishes successfully", async () => {
+    const notices: string[] = [];
+    const startedAt = Date.now();
+    const res = await runSubprocess(
+      ["sh", "-c", "for i in 1 2 3 4 5 6; do echo tick; sleep 0.1; done; echo DONE"],
+      {
+        cwd: process.cwd(),
+        timeoutMs: 250,
+        inactivityTimeoutMs: 400,
+        maxTimeoutMs: 2_500,
+        onStderrChunk: (chunk) => notices.push(chunk),
+      },
+    );
+    const elapsed = Date.now() - startedAt;
+    expect(res.timedOut).toBe(false);
+    expect(res.exitCode).toBe(0);
+    expect(res.stdout).toContain("DONE");
+    expect(elapsed).toBeGreaterThan(250);
+    expect(notices.join("")).toContain("active output detected past");
+  });
+
+  test("runSubprocess caps active output at hardMaxTimeoutMs", async () => {
+    const startedAt = Date.now();
+    const res = await runSubprocess(
+      ["sh", "-c", "while true; do echo tick; sleep 0.05; done"],
+      {
+        cwd: process.cwd(),
+        timeoutMs: 200,
+        inactivityTimeoutMs: 500,
+        maxTimeoutMs: 450,
+      },
+    );
+    const elapsed = Date.now() - startedAt;
+    expect(res.timedOut).toBe(true);
+    expect(res.exitCode).toBe(124);
+    expect(elapsed).toBeGreaterThanOrEqual(400);
+    expect(elapsed).toBeLessThan(3_000);
+  });
+
+  test("runSubprocess kills a stalled process via inactivityTimeoutMs", async () => {
+    const startedAt = Date.now();
+    const res = await runSubprocess(["sh", "-c", "echo started; sleep 5"], {
+      cwd: process.cwd(),
+      timeoutMs: 5_000,
+      inactivityTimeoutMs: 200,
+      maxTimeoutMs: 5_000,
+    });
+    const elapsed = Date.now() - startedAt;
+    expect(res.timedOut).toBe(true);
+    expect(res.stallKind).toBe("inactivity");
+    expect(elapsed).toBeLessThan(2_000);
+  });
+
+  test("runSubprocess keeps fixed timeoutMs behavior when inactivityTimeoutMs is not set", async () => {
+    const startedAt = Date.now();
+    const res = await runSubprocess(["sh", "-c", "echo tick; sleep 5"], {
+      cwd: process.cwd(),
+      timeoutMs: 200,
+    });
+    const elapsed = Date.now() - startedAt;
+    expect(res.timedOut).toBe(true);
+    expect(res.stallKind).toBeUndefined();
+    expect(res.exitCode).toBe(124);
+    expect(elapsed).toBeGreaterThanOrEqual(150);
+    expect(elapsed).toBeLessThan(2_000);
+  });
+
+  test("runSubprocess strictly enforces maxTimeoutMs even when it is lower than timeoutMs", async () => {
+    const startedAt = Date.now();
+    const res = await runSubprocess(["sh", "-c", "sleep 5"], {
+      cwd: process.cwd(),
+      timeoutMs: 5_000,
+      maxTimeoutMs: 250,
+    });
+    const elapsed = Date.now() - startedAt;
+    expect(res.timedOut).toBe(true);
+    expect(res.exitCode).toBe(124);
+    expect(elapsed).toBeGreaterThanOrEqual(200);
+    expect(elapsed).toBeLessThan(1_500);
+  });
+
+  test("runSubprocess does not set timedOut when process exits while a child keeps stdout open", async () => {
+    const startedAt = Date.now();
+    const res = await runSubprocess(["sh", "-c", "sleep 2 & exit 0"], {
+      cwd: process.cwd(),
+      timeoutMs: 150,
+    });
+    const elapsed = Date.now() - startedAt;
+    expect(res.timedOut).toBe(false);
+    expect(res.exitCode).toBe(0);
+    expect(elapsed).toBeLessThan(2_000);
+  });
+
+  test("runSubprocess does not trigger earlyAbort from output emitted during timeout shutdown", async () => {
+    const script = [
+      'const fs = require("node:fs");',
+      'process.on("SIGTERM", () => {',
+      '  fs.writeSync(1, JSON.stringify({ event: "result", result: { status: "ERROR", error: "HTTP 429 Too Many Requests" } }) + "\\n");',
+      "  process.exit(0);",
+      "});",
+      'process.stdout.write("started\\n");',
+      "setInterval(() => {}, 1000);",
+    ].join("\n");
+    const res = await runSubprocess([process.execPath, "-e", script], {
+      cwd: process.cwd(),
+      timeoutMs: 5_000,
+      inactivityTimeoutMs: 200,
+      maxTimeoutMs: 5_000,
+      earlyAbortGraceMs: 50,
+      detectEarlyAbort: (stream, chunk, recent) =>
+        detectCliEarlyAbort("antigravity", stream, chunk, recent),
+    });
+    expect(res.timedOut).toBe(true);
+    expect(res.stallKind).toBe("inactivity");
+    expect(res.earlyAbort).toBeUndefined();
   });
 
   test("parseAgyJsonOutput unifies single-JSON/NDJSON usage and merges cost-only trailing results", () => {

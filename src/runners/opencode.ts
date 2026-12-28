@@ -514,6 +514,7 @@ export async function runOpenCode(req: RunRequest): Promise<RunResult> {
       timeoutMs,
       ...(req.startupTimeoutMs ? { startupTimeoutMs: req.startupTimeoutMs } : {}),
       ...(req.inactivityTimeoutMs ? { inactivityTimeoutMs: req.inactivityTimeoutMs } : {}),
+      ...(req.maxTimeoutMs ? { maxTimeoutMs: req.maxTimeoutMs } : {}),
       detectEarlyAbort: (stream, chunk, recent) =>
         detectCliEarlyAbort("opencode", stream, chunk, recent),
       ...(envOverlay ? { env: envOverlay } : {}),
@@ -542,6 +543,15 @@ export async function runOpenCode(req: RunRequest): Promise<RunResult> {
       const retryRes = await runSubprocess(retryArgs, {
         cwd: req.cwd,
         timeoutMs: remainingTimeout,
+        ...(req.startupTimeoutMs !== undefined
+          ? { startupTimeoutMs: req.startupTimeoutMs }
+          : {}),
+        ...(req.inactivityTimeoutMs !== undefined
+          ? { inactivityTimeoutMs: req.inactivityTimeoutMs }
+          : {}),
+        ...(req.maxTimeoutMs !== undefined
+          ? { maxTimeoutMs: Math.max(5_000, req.maxTimeoutMs - res.durationMs) }
+          : {}),
         ...(envOverlay ? { env: envOverlay } : {}),
         ...(req.onOutputChunk
           ? {
@@ -586,6 +596,15 @@ export async function runOpenCode(req: RunRequest): Promise<RunResult> {
         const retryRes = await runSubprocess(retryArgs, {
           cwd: req.cwd,
           timeoutMs: remainingTimeout,
+          ...(req.startupTimeoutMs !== undefined
+            ? { startupTimeoutMs: req.startupTimeoutMs }
+            : {}),
+          ...(req.inactivityTimeoutMs !== undefined
+            ? { inactivityTimeoutMs: req.inactivityTimeoutMs }
+            : {}),
+          ...(req.maxTimeoutMs !== undefined
+            ? { maxTimeoutMs: Math.max(5_000, req.maxTimeoutMs - res.durationMs) }
+            : {}),
           ...(envOverlay ? { env: envOverlay } : {}),
           ...(req.onOutputChunk
             ? {
@@ -621,6 +640,15 @@ export async function runOpenCode(req: RunRequest): Promise<RunResult> {
           structuredOutput: parsed.events.length > 0,
         });
 
+    const hardMaxTimeoutMs =
+      req.maxTimeoutMs ??
+      (req.inactivityTimeoutMs && req.inactivityTimeoutMs > 0
+        ? Math.max(timeoutMs, timeoutMs * 3)
+        : timeoutMs);
+    const timedOutAfterMs =
+      res.durationMs > timeoutMs && hardMaxTimeoutMs > timeoutMs
+        ? Math.round(res.durationMs)
+        : timeoutMs;
     const error = res.earlyAbort
       ? allErrors || res.earlyAbort.reason
       : res.timedOut
@@ -628,7 +656,7 @@ export async function runOpenCode(req: RunRequest): Promise<RunResult> {
           ? `opencode produced no output within ${Math.round((req.startupTimeoutMs ?? timeoutMs) / 1000)}s (startup stall)`
           : res.stallKind === "inactivity"
             ? `opencode stalled with no output for ${Math.round((req.inactivityTimeoutMs ?? timeoutMs) / 1000)}s`
-            : `opencode run timed out after ${timeoutMs}ms`
+            : `opencode run timed out after ${timedOutAfterMs}ms`
         : !classified.ok
           ? allErrors || `opencode run failed with exit code ${res.exitCode}`
           : undefined;

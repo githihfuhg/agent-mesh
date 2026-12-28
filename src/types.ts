@@ -169,6 +169,7 @@ export interface QuotaPolicyConfig {
   queueTimeoutMs: number;
   startupTimeoutMs: number;
   inactivityTimeoutMs: number;
+  maxTimeoutMs?: number;
   pools: Record<string, PoolPolicyConfig>;
 }
 
@@ -272,6 +273,7 @@ export interface RunRequest {
   timeoutMs?: number;
   startupTimeoutMs?: number;
   inactivityTimeoutMs?: number;
+  maxTimeoutMs?: number;
   attachments?: ResolvedAttachment[];
   mcpServers?: DiscoveredMcpServer[];
   onOutputChunk?: (chunk: string, stream: "stdout" | "stderr") => void;

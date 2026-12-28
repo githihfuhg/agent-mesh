@@ -77,6 +77,16 @@ async function getCachedProviders(refresh: boolean): Promise<{
   return { providers, cached: false };
 }
 
+const NESTED_AGENT_MESH_DISABLED_MESSAGE =
+  "Nested agent-mesh delegation is disabled inside an agent-mesh worker subagent. Execute this task directly using local tools.";
+
+function nestedSubagentDelegationResponse(): McpToolResponse {
+  return {
+    isError: true,
+    content: [{ type: "text", text: NESTED_AGENT_MESH_DISABLED_MESSAGE }],
+  };
+}
+
 export function buildResearchPrompt(query: string, paths?: string[]): string {
   const scope =
     paths && paths.length > 0 ? `\nFocus paths:\n${paths.map((p) => `- ${p}`).join("\n")}` : "";
@@ -837,6 +847,9 @@ export function createAgentMeshServer(opts?: {
       { query, cwd, paths, role, overrideRole, runner, model, variant, skills, attachments, background, inheritContext, chatId },
       extra,
     ) => {
+      if (process.env.AGENT_MESH_SUBAGENT === "1") {
+        return nestedSubagentDelegationResponse();
+      }
       try {
         const { config } = loadProfiles(profilesPath);
         const targetRole = role ?? "research";
@@ -1022,6 +1035,9 @@ export function createAgentMeshServer(opts?: {
       },
       extra,
     ) => {
+      if (process.env.AGENT_MESH_SUBAGENT === "1") {
+        return nestedSubagentDelegationResponse();
+      }
       let wtInfo: Awaited<ReturnType<typeof createIsolatedWorktree>> | null = null;
       const requestStartedAt = Date.now();
       try {
