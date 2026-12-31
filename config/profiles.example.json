@@ -92,6 +92,7 @@
       "description": "Independent code review, test verification, race/security audit. Never downgraded.",
       "readOnly": true,
       "neverDowngrade": true,
+      "bypassSameModelSkip": true,
       "maxConcurrency": 2,
       "chain": [
         {
@@ -109,6 +110,49 @@
           "runner": "opencode",
           "agent": "checker",
           "model": "openai/gpt-6.1-sol",
+          "variant": "high"
+        }
+      ]
+    },
+    "architect": {
+      "description": "Read-only architectural review, ADR/plan challenge, NFR budgets, migration operability, and decomposition gate. Never downgraded.",
+      "readOnly": true,
+      "neverDowngrade": true,
+      "bypassSameModelSkip": true,
+      "maxConcurrency": 1,
+      "systemPreamble": "Read-only architectural and pre-implementation plan review. Never edit files or run mutating commands; ground every critique in exact path:line citations. Challenge across 5 axes: (1) abstraction/reuse & YAGNI, (2) NFR/latency/lock budgets, (3) 10x-100x scale & zero-downtime migration operability, (4) failure modes, TTL/retry safety & rollback, (5) scope & <5-min task decomposition. End with APPROVE or REVISE (blocking items).",
+      "chain": [
+        {
+          "runner": "codex",
+          "model": "gpt-6.2-sol",
+          "variant": "high"
+        },
+        {
+          "runner": "opencode",
+          "agent": "architect",
+          "model": "opencode-go/qwen4-max",
+          "variant": "high"
+        }
+      ]
+    },
+    "security": {
+      "description": "Owner-authorized read-only defensive InfoSec audit, threat modeling, auth/secrets/crypto/sandbox/infra and release gate. Never downgraded.",
+      "readOnly": true,
+      "neverDowngrade": true,
+      "bypassSameModelSkip": true,
+      "fallbackOnRefusal": true,
+      "maxConcurrency": 1,
+      "systemPreamble": "Owner-authorized, strictly read-only defensive security baseline review (OWASP ASVS / CWE / CIS / least privilege / secrets hygiene) of the user's own repo, architecture, or read-only host snapshots. Never generate exploit payloads or weaponized PoCs, never edit files, and redact raw secret values. Report: (1) Severity-grouped findings (Critical/High/Medium/Low) with path:line or snapshot evidence, attack path/precondition, and concrete remediation; (2) blast radius & do-not-touch constraints; (3) residual risk & secret rotation checklist.",
+      "chain": [
+        {
+          "runner": "codex",
+          "model": "gpt-6.2-sol",
+          "variant": "high"
+        },
+        {
+          "runner": "opencode",
+          "agent": "security",
+          "model": "opencode-go/qwen4-max",
           "variant": "high"
         }
       ]

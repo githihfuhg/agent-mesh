@@ -40,7 +40,7 @@ import {
   updateLiveRun,
   type LiveRunsStoreOptions,
 } from "../runs.ts";
-import type { ChatSummary, ChatTitlesMap, LiveRunRecord, ProviderStatus } from "../types.ts";
+import type { ChatSummary, ChatTitlesMap, LiveRunRecord, ProfilesConfig, ProviderStatus } from "../types.ts";
 import {
   createIsolatedWorktree,
   finalizeIsolatedWorktree,
@@ -58,8 +58,17 @@ import {
 } from "./jobs.ts";
 
 const overrideRoleSchema = z.boolean().optional().describe(
-  "For checker and neverDowngrade roles, set true only if the user explicitly requested overriding the saved target for this call.",
+  "For checker, architect, security, and other neverDowngrade roles, set true only if the user explicitly requested overriding the saved target for this call.",
 );
+
+function isProtectedRole(targetRole: string, config: ProfilesConfig): boolean {
+  return (
+    targetRole === "checker" ||
+    targetRole === "architect" ||
+    targetRole === "security" ||
+    Boolean(config.roles[targetRole]?.neverDowngrade)
+  );
+}
 
 let providerCache: { at: number; providers: ProviderStatus[] } | null = null;
 const PROVIDER_CACHE_TTL_MS = 60_000;
@@ -879,7 +888,7 @@ export function createAgentMeshServer(opts?: {
               ...(runTargetFn ? { runTargetFn } : {}),
               ...(quotaPath ? { quotaPath } : {}),
               ...(ledgerFilePath ? { ledgerFilePath } : {}),
-              override: !overrideRole && (targetRole === "checker" || config.roles[targetRole]?.neverDowngrade) ? undefined : {
+              override: !overrideRole && isProtectedRole(targetRole, config) ? undefined : {
                 ...(runner ? { runner } : {}),
                 ...(model ? { model } : {}),
                 ...(variant ? { variant } : {}),
@@ -978,14 +987,14 @@ export function createAgentMeshServer(opts?: {
     {
       title: "Delegate Subagent",
       description:
-        "Delegate a coding, UI/design, review, verification, or manual QA/testing task to a configured role (e.g. coder_routine, ui_design, checker, manual_tester, auto), with complexity + UI routing, image/file attachments, inherited host skills/MCP, fast auto-detach (~1.5s or background: true for parallel launches; poll via mesh_wait with runId or batch runIds), and automatic worktree cleanup.",
+        "Delegate a coding, UI/design, architectural/plan review, defensive security audit, code review, verification, or manual QA/testing task to a configured role (e.g. coder_routine, ui_design, checker, architect, security, manual_tester, auto), with complexity + UI routing, image/file attachments, inherited host skills/MCP, fast auto-detach (~1.5s or background: true for parallel launches; poll via mesh_wait with runId or batch runIds), and automatic worktree cleanup.",
       inputSchema: {
         task: z.string().min(1).describe("Task specification, acceptance criteria, and test instructions."),
         cwd: z.string().min(1).describe("Absolute path to the target repository or working directory."),
         role: z
           .string()
           .optional()
-          .describe('Role name from profiles.json (default: "coder_routine"; use "ui_design" for frontend/UI, "checker" for review/audit, "manual_tester" for Playwright / Chrome DevTools verification, test-environment setup, and routine manual QA, or "auto" for router classification).'),
+          .describe('Role name from profiles.json (default: "coder_routine"; use "ui_design" for frontend/UI, "checker" for post-change code review/verification, "architect" for read-only pre-implementation design/plan/NFR review, "security" for read-only defensive InfoSec audit/threat model, "manual_tester" for Playwright / Chrome DevTools verification, test-environment setup, and routine manual QA, or "auto" for router classification).'),
         overrideRole: overrideRoleSchema,
         autoRoute: z
           .boolean()
@@ -1085,7 +1094,7 @@ export function createAgentMeshServer(opts?: {
                 ...(quotaPath ? { quotaPath } : {}),
                 ...(ledgerFilePath ? { ledgerFilePath } : {}),
                 ...(ownedWorktree ? { worktreeBranch: ownedWorktree.branch } : {}),
-                override: !overrideRole && (targetRole === "checker" || config.roles[targetRole]?.neverDowngrade) ? undefined : {
+                override: !overrideRole && isProtectedRole(targetRole, config) ? undefined : {
                   ...(runner ? { runner } : {}),
                   ...(model ? { model } : {}),
                   ...(variant ? { variant } : {}),

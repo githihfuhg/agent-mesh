@@ -9,6 +9,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { resolveRouterConfig } from "./config.ts";
 import { repoRoot } from "./paths.ts";
+import { getDefaultRolePreamble } from "./prompts.ts";
 import { resolveOpenCodeGoogleModel } from "./providers.ts";
 import type { ProfilesConfig, RunnerTarget, ScoreLevel } from "./types.ts";
 
@@ -146,13 +147,15 @@ function canSafelyOverwriteAgent(filePath: string, force: boolean): boolean {
 }
 
 export function resolveNativeSubagentName(opts: {
-  intent: "research" | "ui" | "review" | "qa" | "coding" | "general";
+  intent: "research" | "ui" | "review" | "qa" | "architect" | "security" | "coding" | "general";
   score?: number;
 }): string {
   if (opts.intent === "research") return "mesh-research";
   if (opts.intent === "ui") return "mesh-ui";
   if (opts.intent === "review") return "mesh-checker";
   if (opts.intent === "qa") return "mesh-tester";
+  if (opts.intent === "architect") return "mesh-architect";
+  if (opts.intent === "security") return "mesh-security";
   if (opts.intent === "coding" && opts.score && opts.score >= 2 && opts.score <= 5) {
     return `mesh-coder-s${opts.score}`;
   }
@@ -164,10 +167,11 @@ function renderOpenCodeInstructions(
   agents: GeneratedOpenCodeAgent[],
 ): string {
   const presetLabel = config.activePreset ?? "custom";
-  const nativeSubagents =
-    config.roles.manual_tester?.chain?.length
-      ? "`mesh-research`, `mesh-coder-s2..s5`, `mesh-ui`, `mesh-checker`, `mesh-tester`"
-      : "`mesh-research`, `mesh-coder-s2..s5`, `mesh-ui`, `mesh-checker`";
+  const nativeList = ["`mesh-research`", "`mesh-coder-s2..s5`", "`mesh-ui`", "`mesh-checker`"];
+  if (config.roles.architect?.chain?.length) nativeList.push("`mesh-architect`");
+  if (config.roles.security?.chain?.length) nativeList.push("`mesh-security`");
+  if (config.roles.manual_tester?.chain?.length) nativeList.push("`mesh-tester`");
+  const nativeSubagents = nativeList.join(", ");
   const rows = agents
     .map((a) => {
       const targetNote = a.model
@@ -197,6 +201,20 @@ function renderOpenCodeInstructions(
     config.roles.checker?.chain[0]?.runner === "opencode"
       ? "- **Code Review & Audits:** Use native `task` with `subagent_type: \"mesh-checker\"`."
       : "- **Code Review & Audits:** The checker role's primary model is hosted on an external harness, so call MCP `mesh_delegate` with `role: \"checker\"`. Omit runner, model and variant to use the current profile.",
+    ...(config.roles.architect?.chain?.length
+      ? [
+          config.roles.architect.chain[0]?.runner === "opencode"
+            ? "- **Architecture & Plan Gate (`@mesh-architect`):** Use native `task` with `subagent_type: \"mesh-architect\"` for pre-implementation ADR/plan, NFR, migration, and decomposition challenges."
+            : "- **Architecture & Plan Gate (`@mesh-architect`):** Primary model is on an external harness; call MCP `mesh_delegate` with `role: \"architect\"` (omit runner, model, variant).",
+        ]
+      : []),
+    ...(config.roles.security?.chain?.length
+      ? [
+          config.roles.security.chain[0]?.runner === "opencode"
+            ? "- **Security Audits (`@mesh-security`):** Use native `task` with `subagent_type: \"mesh-security\"` for owner-authorized read-only defensive InfoSec, auth, secrets, sandbox, and release reviews."
+            : "- **Security Audits (`@mesh-security`):** Primary model is on an external harness; call MCP `mesh_delegate` with `role: \"security\"` (omit runner, model, variant).",
+        ]
+      : []),
     ...(config.roles.manual_tester?.chain?.length
       ? [
           "- **Manual QA & Test Environments (`mesh-tester`):** Use native `task` with `subagent_type: \"mesh-tester\"` for manual/interactive testing, Playwright or Chrome DevTools browser verification, spinning up local servers, and seeding fixtures; pass relevant screenshots/traces via `attachments` when using MCP `mesh_delegate` (`role: \"manual_tester\"`) for an external harness or `worktree: true`.",
@@ -302,6 +320,8 @@ export function syncOpenCodeNativeSetup(
   const force = Boolean(opts?.force);
 
   const hasManualTester = Boolean(config.roles.manual_tester?.chain?.length);
+  const hasArchitect = Boolean(config.roles.architect?.chain?.length);
+  const hasSecurity = Boolean(config.roles.security?.chain?.length);
 
   const specs: Array<{
     name: string;
@@ -360,6 +380,55 @@ export function syncOpenCodeNativeSetup(
       ].join("\n"),
     },
   ];
+
+  // Only emit `mesh-architect` / `mesh-security` when configured; clean up stale managed files when absent.
+  if (hasArchitect) {
+    const architectPreamble =
+      config.roles.architect?.systemPreamble?.trim() || getDefaultRolePreamble("architect") || "";
+    specs.push({
+      name: "mesh-architect",
+      description:
+        "Read-only architectural reviewer challenging plans, ADRs, NFR budgets, migrations, and task decomposition.",
+      chain: config.roles.architect?.chain ?? [],
+      readOnly: true,
+      denyShell: true,
+      body: [
+        "You are a read-only architectural review subagent managed by agent-mesh.",
+        architectPreamble,
+      ]
+        .filter(Boolean)
+        .join("\n\n"),
+    });
+  } else {
+    const staleArchitectPath = join(agentsDir, "mesh-architect.md");
+    if (canSafelyOverwriteAgent(staleArchitectPath, false) && existsSync(staleArchitectPath)) {
+      rmSync(staleArchitectPath, { force: true });
+    }
+  }
+
+  if (hasSecurity) {
+    const securityPreamble =
+      config.roles.security?.systemPreamble?.trim() || getDefaultRolePreamble("security") || "";
+    specs.push({
+      name: "mesh-security",
+      description:
+        "Owner-authorized read-only defensive security reviewer for OWASP/CWE/CIS baselines, auth, secrets, and release hygiene.",
+      chain: config.roles.security?.chain ?? [],
+      readOnly: true,
+      denyShell: true,
+      body: [
+        "You are an owner-authorized read-only defensive security review subagent managed by agent-mesh.",
+        securityPreamble,
+      ]
+        .filter(Boolean)
+        .join("\n\n"),
+    });
+  } else {
+    const staleSecurityPath = join(agentsDir, "mesh-security.md");
+    if (canSafelyOverwriteAgent(staleSecurityPath, false) && existsSync(staleSecurityPath)) {
+      rmSync(staleSecurityPath, { force: true });
+    }
+  }
 
   // Only emit `mesh-tester` when the profile actually defines a manual_tester chain; legacy
   // profiles would otherwise get an empty, unpinned agent file.

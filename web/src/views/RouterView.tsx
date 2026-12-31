@@ -74,6 +74,20 @@ const SAMPLE_PROMPTS: Array<{ id: string; label: string; role: string; prompt: s
     role: 'manual_tester',
     prompt: 'Start the dev server, open Playwright/Chrome DevTools, and verify the login flow.',
   },
+  {
+    id: 'architect',
+    label: 'Migration architecture',
+    role: 'architect',
+    prompt:
+      'Review our pre-implementation plan for a zero-downtime 24k-record tenant migration with dual-write and rollback checkpoints.',
+  },
+  {
+    id: 'security',
+    label: 'Defensive audit',
+    role: 'security',
+    prompt:
+      'Run an authorized defensive security audit of JWT auth middleware, Vault token encryption at rest, and Docker container permissions.',
+  },
 ];
 
 function formatShortTarget(target: RunnerTarget): string {

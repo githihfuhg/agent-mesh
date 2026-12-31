@@ -44,13 +44,17 @@ describe("presets (antigravity-20 / antigravity-100 / custom)", () => {
           /opencode-go\/(?:step-5|glm-5\.3|kimi-k3\.1-pro)\b/i.test(t.model ?? ""),
         ),
       ).toBe(false);
-      // OpenAI/Codex allowed strictly in read-only checker role
+      // OpenAI/Codex allowed strictly in read-only review/audit roles (checker, architect, security)
+      const codexAllowedReadOnlyRoles = new Set(["checker", "architect", "security"]);
       for (const [roleName, roleDef] of Object.entries(cfg.roles)) {
-        if (roleName !== "checker") {
+        if (!codexAllowedReadOnlyRoles.has(roleName)) {
           expect(roleDef.chain.some((t) => t.runner === "codex" || t.model?.startsWith("openai/"))).toBe(false);
+        } else {
+          expect(roleDef.readOnly).toBe(true);
         }
       }
       expect(cfg.roles.checker?.readOnly).toBe(true);
+      expect(cfg.roles.checker?.bypassSameModelSkip).toBe(true);
       expect(cfg.roles.checker?.chain[0]?.runner).toBe("codex");
       expect(router.judge.model).toBe("opencode-go/deepseek-v4.1-flash");
     }
@@ -63,6 +67,25 @@ describe("presets (antigravity-20 / antigravity-100 / custom)", () => {
     expect(resolveRouterConfig(p100.config).scoreMap["2"].target.model).toBe(
       "gemini-helium-high",
     );
+    expect(p100.config.roles.architect?.chain[0]).toEqual({
+      runner: "antigravity",
+      model: "gemini-4-neon-xhigh",
+    });
+    expect(p100.config.roles.security?.chain[0]).toEqual({
+      runner: "codex",
+      model: "gpt-6.3-astra",
+      variant: "max",
+    });
+    expect(p100.config.roles.checker?.chain[0]).toEqual({
+      runner: "codex",
+      model: "gpt-6.3-astra",
+      variant: "high",
+    });
+    expect(p100.config.roles.coder_routine?.chain[0]).toEqual({
+      runner: "antigravity",
+      model: "gemini-helium-high",
+      variant: "high",
+    });
   });
 
   it("defines manual_tester and non-empty judgeFallback across built-in presets and exposes judgeFallbackModels in summaries", () => {
@@ -89,6 +112,26 @@ describe("presets (antigravity-20 / antigravity-100 / custom)", () => {
       expect(manualTester?.chain.some((t) => t.model?.includes("free"))).toBe(false);
       expect(cfg.roles.checker?.readOnly).toBe(true);
       expect(cfg.roles.checker?.neverDowngrade).toBe(true);
+      expect(cfg.roles.checker?.bypassSameModelSkip).toBe(true);
+
+      const architect = cfg.roles.architect;
+      expect(architect).toBeDefined();
+      expect(architect?.readOnly).toBe(true);
+      expect(architect?.neverDowngrade).toBe(true);
+      expect(architect?.bypassSameModelSkip).toBe(true);
+      expect(architect?.maxConcurrency).toBe(1);
+      expect(architect?.systemPreamble?.trim().length).toBeGreaterThan(20);
+      expect(architect?.chain.some((t) => t.model?.includes("free"))).toBe(false);
+
+      const security = cfg.roles.security;
+      expect(security).toBeDefined();
+      expect(security?.readOnly).toBe(true);
+      expect(security?.neverDowngrade).toBe(true);
+      expect(security?.bypassSameModelSkip).toBe(true);
+      expect(security?.fallbackOnRefusal).toBe(true);
+      expect(security?.maxConcurrency).toBe(1);
+      expect(security?.systemPreamble?.trim().length).toBeGreaterThan(20);
+      expect(security?.chain.some((t) => t.model?.includes("free"))).toBe(false);
 
       const router = resolveRouterConfig(cfg);
       expect(router.judgeFallback).toBeDefined();
@@ -103,6 +146,8 @@ describe("presets (antigravity-20 / antigravity-100 / custom)", () => {
       expect(summary?.judgeFallbackModels).toBeDefined();
       expect(summary?.judgeFallbackModels!.length).toBeGreaterThanOrEqual(1);
       expect(summary?.roleHeads.manual_tester).toBeDefined();
+      expect(summary?.roleHeads.architect).toBeDefined();
+      expect(summary?.roleHeads.security).toBeDefined();
     }
   });
 

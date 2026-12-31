@@ -8,6 +8,8 @@ export type RoleName =
   | "ui_design"
   | "manual_tester"
   | "checker"
+  | "architect"
+  | "security"
   | (string & {});
 
 export type TaskCategory = "general" | "ui";
@@ -18,7 +20,8 @@ export type ErrorKind =
   | "auth_error"
   | "not_installed"
   | "timeout"
-  | "execution_error";
+  | "execution_error"
+  | "refusal";
 
 export type ScoreLevel = "1" | "2" | "3" | "4" | "5";
 
@@ -108,6 +111,9 @@ export interface RoleConfig {
   readOnly?: boolean;
   neverDowngrade?: boolean;
   maxConcurrency?: number;
+  systemPreamble?: string;
+  bypassSameModelSkip?: boolean;
+  fallbackOnRefusal?: boolean;
   chain: RunnerTarget[];
 }
 

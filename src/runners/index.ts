@@ -5,8 +5,9 @@ import {
   resolveRoleChain,
   type RoleOverride,
 } from "../config.ts";
-import { buildInheritedContext } from "../context.ts";
+import { applyRolePreamble, buildInheritedContext } from "../context.ts";
 import { appendLedger } from "../ledger.ts";
+import { detectModelRefusal, getDefaultRolePreamble } from "../prompts.ts";
 import {
   getPoolCooldownUntil,
   isCoolingDown,
@@ -82,9 +83,11 @@ export interface ExecuteResult {
   judge?: JudgeSummary;
 }
 
-export type RunTargetFn = (req: RunRequest) => Promise<RunResult>;
+export type RunTargetRequest = RunRequest & { role?: string };
 
-export async function defaultRunTarget(req: RunRequest): Promise<RunResult> {
+export type RunTargetFn = (req: RunTargetRequest) => Promise<RunResult>;
+
+export async function defaultRunTarget(req: RunTargetRequest): Promise<RunResult> {
   switch (req.target.runner) {
     case "opencode":
       return runOpenCode(req);
@@ -221,7 +224,12 @@ export async function executeWithFallback(opts: {
   let queueWaitLogged = false;
   const maxStaleMs = policy.pollIntervalMs * 3;
 
+  const isSpecialistAuditRole = effectiveRole === "architect" || effectiveRole === "security";
+  const effectiveReadOnly = isSpecialistAuditRole ? true : (opts.readOnly ?? roleConfig.readOnly);
+  const effectiveNeverDowngrade = Boolean(roleConfig.neverDowngrade || isSpecialistAuditRole);
+
   const inheritance = resolveInheritanceConfig(opts.config);
+  const rolePreamble = roleConfig.systemPreamble?.trim() || getDefaultRolePreamble(effectiveRole);
   const category =
     judgeSummary?.category ?? (effectiveRole === "ui_design" ? "ui" : "general");
   const taskPreview = summarizeTaskPrompt(opts.prompt);
@@ -416,7 +424,7 @@ export async function executeWithFallback(opts: {
         });
 
         // Role saturation applies across all pools for this chat; neverDowngrade forbids spilling over.
-        if (slotRes.saturatedBy === "role" || roleConfig.neverDowngrade) {
+        if (slotRes.saturatedBy === "role" || effectiveNeverDowngrade) {
           break;
         }
       }
@@ -652,7 +660,11 @@ export async function executeWithFallback(opts: {
         const timeoutMs = target.timeoutMs ?? opts.config.defaultTimeoutMs;
         const inherited =
           opts.inheritContext === false
-            ? { augmentedPrompt: opts.prompt, portableMcp: [], inlinedSkills: [] }
+            ? {
+                augmentedPrompt: applyRolePreamble(opts.prompt, effectiveRole, rolePreamble),
+                portableMcp: [],
+                inlinedSkills: [],
+              }
             : buildInheritedContext({
                 prompt: opts.prompt,
                 cwd: opts.cwd,
@@ -661,13 +673,17 @@ export async function executeWithFallback(opts: {
                 requestedSkills: opts.skills,
                 inheritance,
                 homeDir: opts.homeDir,
+                role: effectiveRole,
+                ...(rolePreamble ? { rolePreamble } : {}),
               });
+        const effectivePrompt = inherited.augmentedPrompt;
 
         result = await runTarget({
-          prompt: inherited.augmentedPrompt,
+          prompt: effectivePrompt,
           cwd: opts.cwd,
           target,
-          readOnly: opts.readOnly ?? roleConfig.readOnly,
+          role: effectiveRole,
+          readOnly: effectiveReadOnly,
           timeoutMs,
           startupTimeoutMs: policy.startupTimeoutMs,
           inactivityTimeoutMs: policy.inactivityTimeoutMs,
@@ -690,6 +706,21 @@ export async function executeWithFallback(opts: {
               }
             : {}),
         });
+
+        if (roleConfig.fallbackOnRefusal && result.ok) {
+          const refusal = detectModelRefusal(result.output);
+          if (refusal.refused) {
+            result = {
+              ...result,
+              ok: false,
+              rateLimited: false,
+              errorKind: "refusal",
+              error: refusal.reason
+                ? `Model refused authorized request: ${refusal.reason}`
+                : "Model refused authorized request; falling back to next chain target",
+            };
+          }
+        }
         attemptSucceeded = result.ok;
 
         if (liveRunId) {

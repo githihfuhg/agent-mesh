@@ -549,11 +549,19 @@ export function applyRouterPolicy(
     };
   }
 
-  const isChecker = Boolean(roleConfig.neverDowngrade || role === "checker");
-  if (isChecker) {
-    if (effectiveScore < routerConfig.minCheckerScore) {
-      effectiveScore = routerConfig.minCheckerScore;
-      notes.push(`checker floor -> ${routerConfig.minCheckerScore}`);
+  const isArchitectOrSecurity = role === "architect" || role === "security";
+  const isProtectedRole = Boolean(
+    roleConfig.neverDowngrade || role === "checker" || isArchitectOrSecurity,
+  );
+  if (isProtectedRole) {
+    const minFloor: 1 | 2 | 3 | 4 | 5 = isArchitectOrSecurity ? 5 : routerConfig.minCheckerScore;
+    if (effectiveScore < minFloor) {
+      effectiveScore = minFloor;
+      notes.push(
+        isArchitectOrSecurity
+          ? `${role} floor -> 5`
+          : `checker floor -> ${routerConfig.minCheckerScore}`,
+      );
     }
     return {
       judge: {
@@ -574,7 +582,7 @@ export function applyRouterPolicy(
   const uiRoute = routerConfig.uiRoute;
   const isUiTask =
     Boolean(uiRoute?.enabled) &&
-    !isChecker &&
+    !isProtectedRole &&
     !highRiskEscalated &&
     !roleConfig.readOnly &&
     role !== "research" &&

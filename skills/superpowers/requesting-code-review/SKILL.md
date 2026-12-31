@@ -21,6 +21,10 @@ Dispatch a code reviewer subagent to catch issues before they cascade. The revie
 - Before refactoring (baseline check)
 - After fixing complex bug
 
+## Security Gate
+
+When changes touch authentication/authorization, secrets/Vault/crypto, permissions/sandbox/`readOnly` boundaries, infrastructure/SSH/Docker, or public-release hygiene, run `mesh_delegate` (`role: "security"`, read-only, omitting runner/model/variant) alongside or in addition to `checker`. Resolve any Critical/High findings and confirm secret rotation/blast-radius constraints before merge or release.
+
 ## How to Request
 
 **1. Get git SHAs:**

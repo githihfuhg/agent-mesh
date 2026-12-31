@@ -89,11 +89,14 @@ export function RolesTab({
         if (key.return) {
           const pickedModel = filteredModels[clampedPickerIndex];
           if (pickedModel && selectedRoleName && selectedRole) {
-            const defaultVariant: VariantLevel = selectedRole.neverDowngrade
-              ? "high"
-              : selectedRoleName === "research"
-                ? "low"
-                : "medium";
+            const defaultVariant: VariantLevel =
+              selectedRoleName === "architect" || selectedRoleName === "security"
+                ? "max"
+                : selectedRole.neverDowngrade
+                  ? "high"
+                  : selectedRoleName === "research"
+                    ? "low"
+                    : "medium";
             const next = addTargetToRole(config, selectedRoleName, {
               runner: "opencode",
               model: pickedModel,
@@ -213,6 +216,20 @@ export function RolesTab({
         const next = toggleRoleFlag(config, selectedRoleName, "neverDowngrade");
         const flagVal = Boolean(next.roles[selectedRoleName]?.neverDowngrade);
         onUpdateConfig(next, `${selectedRoleName}: neverDowngrade=${flagVal}`);
+        return;
+      }
+
+      if (input === "b") {
+        const next = toggleRoleFlag(config, selectedRoleName, "bypassSameModelSkip");
+        const flagVal = Boolean(next.roles[selectedRoleName]?.bypassSameModelSkip);
+        onUpdateConfig(next, `${selectedRoleName}: bypassSameModelSkip=${flagVal}`);
+        return;
+      }
+
+      if (input === "f") {
+        const next = toggleRoleFlag(config, selectedRoleName, "fallbackOnRefusal");
+        const flagVal = Boolean(next.roles[selectedRoleName]?.fallbackOnRefusal);
+        onUpdateConfig(next, `${selectedRoleName}: fallbackOnRefusal=${flagVal}`);
       }
     },
     { isActive: active },
@@ -232,7 +249,7 @@ export function RolesTab({
       <Box flexDirection="row" gap={1}>
         <Box
           flexDirection="column"
-          width={26}
+          width={32}
           flexShrink={0}
           borderStyle="round"
           borderColor={focusPane === "roles" && !pickerOpen ? "cyan" : "gray"}
@@ -247,11 +264,14 @@ export function RolesTab({
             const badges = [
               role.readOnly ? "RO" : null,
               role.neverDowngrade ? "LOCK" : null,
+              role.bypassSameModelSkip ? "NOSKIP" : null,
+              role.fallbackOnRefusal ? "REFUSAL" : null,
+              role.systemPreamble ? "PREAMBLE" : null,
             ]
               .filter(Boolean)
               .join(",");
             return (
-              <Text key={name} color={isSel ? "cyan" : undefined} bold={isSel}>
+              <Text key={name} color={isSel ? "cyan" : undefined} bold={isSel} wrap="truncate-end">
                 {isSel ? ">" : " "} {name} ({role.chain.length})
                 {badges ? ` [${badges}]` : ""}
               </Text>
@@ -268,13 +288,16 @@ export function RolesTab({
         >
           {selectedRole ? (
             <>
-              <Box flexDirection="row" justifyContent="space-between">
+              <Box flexDirection="row" justifyContent="space-between" gap={1}>
                 <Text bold color="cyan">
                   {selectedRoleName}
                 </Text>
-                <Text dimColor>
-                  readOnly={String(Boolean(selectedRole.readOnly))} · neverDowngrade=
-                  {String(Boolean(selectedRole.neverDowngrade))}
+                <Text dimColor wrap="truncate-end">
+                  readOnly={String(Boolean(selectedRole.readOnly))} · lock=
+                  {String(Boolean(selectedRole.neverDowngrade))} · noSkip=
+                  {String(Boolean(selectedRole.bypassSameModelSkip))} · refusal=
+                  {String(Boolean(selectedRole.fallbackOnRefusal))}
+                  {selectedRole.systemPreamble ? " · [PREAMBLE]" : ""}
                 </Text>
               </Box>
               <Text dimColor>{selectedRole.description}</Text>
@@ -344,7 +367,11 @@ export function RolesTab({
             })
           )}
         </Box>
-      ) : null}
+      ) : (
+        <Text dimColor>
+          Role flags: o readOnly · n lock · b noSkip · f refusal
+        </Text>
+      )}
     </Box>
   );
 }

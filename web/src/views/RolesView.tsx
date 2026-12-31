@@ -28,6 +28,7 @@ import {
   DialogShell,
   EmptyState,
   FormField,
+  InfoTip,
   Section,
   StateBand,
 } from '../shared/ui/ui';
@@ -114,12 +115,23 @@ export function RolesView({
       return;
     }
     const defaultProvider = providers.find((p) => p.authStatus === 'ok') ?? providers[0];
+    const specialistDefaults: Partial<RoleConfig> =
+      cleaned === 'architect' || cleaned === 'security'
+        ? {
+            readOnly: true,
+            neverDowngrade: true,
+            bypassSameModelSkip: true,
+            maxConcurrency: 1,
+            ...(cleaned === 'security' ? { fallbackOnRefusal: true } : {}),
+          }
+        : {};
     onUpdateConfig((prev) => ({
       ...prev,
       roles: {
         ...prev.roles,
         [cleaned]: {
           description: newRoleDesc.trim() || 'Custom role',
+          ...specialistDefaults,
           chain: [
             {
               runner: defaultProvider?.runner ?? 'opencode',
@@ -219,7 +231,7 @@ export function RolesView({
                 />
               </FormField>
 
-              <div className="flex flex-wrap gap-6">
+              <div className="flex flex-wrap gap-x-6 gap-y-2">
                 <Checkbox
                   checked={Boolean(role.readOnly)}
                   onCheckedChange={(checked) =>
@@ -237,7 +249,61 @@ export function RolesView({
                 >
                   Never downgrade
                 </Checkbox>
+
+                <span className="inline-flex items-center gap-1">
+                  <Checkbox
+                    checked={Boolean(role.bypassSameModelSkip)}
+                    onCheckedChange={(checked) =>
+                      updateActiveRole((r) => ({ ...r, bypassSameModelSkip: checked }))
+                    }
+                  >
+                    Bypass same-model skip
+                  </Checkbox>
+                  <InfoTip label="About Bypass same-model skip">
+                    Always delegate via MCP instead of skipping to a native same-model host subagent
+                    (OpenCode native @mesh-* routing still applies when the primary runner is
+                    opencode).
+                  </InfoTip>
+                </span>
+
+                <span className="inline-flex items-center gap-1">
+                  <Checkbox
+                    checked={Boolean(role.fallbackOnRefusal)}
+                    onCheckedChange={(checked) =>
+                      updateActiveRole((r) => ({ ...r, fallbackOnRefusal: checked }))
+                    }
+                  >
+                    Fallback on refusal
+                  </Checkbox>
+                  <InfoTip label="About Fallback on refusal">
+                    Advance to the next model in the chain if the primary refuses an authorized
+                    defensive audit.
+                  </InfoTip>
+                </span>
               </div>
+
+              <FormField
+                id="role-system-preamble"
+                label="System preamble (optional)"
+                hintTooltip="Injected only into this role's subagent prompt (zero tokens in the main chat). Leave blank to restore the built-in default preamble for specialist roles (architect/security) or omit extra instructions."
+              >
+                <textarea
+                  id="role-system-preamble"
+                  rows={3}
+                  placeholder="Optional instructions injected only into this role's subagent prompt (leave blank to restore built-in architect/security defaults or omit)…"
+                  value={role.systemPreamble ?? ''}
+                  onChange={(e) => {
+                    const nextValue = e.target.value;
+                    updateActiveRole((r) => {
+                      if (nextValue.trim().length === 0) {
+                        const { systemPreamble: _removed, ...rest } = r;
+                        return rest;
+                      }
+                      return { ...r, systemPreamble: nextValue };
+                    });
+                  }}
+                />
+              </FormField>
             </Section>
 
             <Section

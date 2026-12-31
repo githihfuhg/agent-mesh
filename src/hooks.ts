@@ -34,6 +34,7 @@ import { defaultRunTarget, type RunTargetFn } from "./runners/index.ts";
 import type {
   ProfilesConfig,
   QuotaEntry,
+  RoleConfig,
   RunnerTarget,
   ScoreLevel,
   TaskCategory,
@@ -41,7 +42,16 @@ import type {
 
 export type HookHarness = "antigravity" | "claude" | "codex" | "opencode";
 
-export type HookIntent = "skip" | "ui" | "review" | "research" | "qa" | "coding" | "general";
+export type HookIntent =
+  | "skip"
+  | "ui"
+  | "review"
+  | "research"
+  | "qa"
+  | "architect"
+  | "security"
+  | "coding"
+  | "general";
 
 export interface HookJudgeVerdict {
   delegate: boolean;
@@ -1277,7 +1287,9 @@ export function buildHookJudgePrompt(prompt: string, config: ProfilesConfig): st
     '- "skip": ONLY for trivial acknowledgements/greetings ("ok", "thanks", "yes", "да", "привет"), pure conversational chatter, or short factual Q&A that clearly requires no workspace reading, research, code changes, or review.',
     '- "research": finding/searching files, dialogs, logs, context handoffs, investigating how code works, tracing bugs without asking to edit yet, summarizing docs/repos.',
     '- "ui": tasks whose PRIMARY deliverable is visual frontend design, layout, CSS/Tailwind styling, mockups, animations, or UI polish (do NOT pick "ui" just because the user mentions the word "ui" in a backend/tooling/integration request).',
-    '- "review": code review, security audit, PR/diff inspection, verifying an implementation for bugs or regressions.',
+    '- "review": code review, PR/diff inspection, verifying an implementation for bugs or regressions.',
+    '- "architect": pre-implementation system architecture, design/plan/ADR/TZ review, major migration/cutover, NFR/latency/scale trade-offs (NOT simple factual lookups or small feasibility checks -> "research").',
+    '- "security": defensive InfoSec audit, threat modeling, auth/secrets/Vault/crypto/token storage, permissions/RBAC/sandbox/`readOnly`/`denyShell`, SSH/UFW/Docker privileges, public-repo release hygiene.',
     '- "qa": manual/interactive testing, Playwright or Chrome DevTools browser verification, spinning up local test environments/servers, seeding fixtures, or routine test environment setup (do NOT pick "qa" for static code review or production feature implementation).',
     '- "coding": implementing features, fixing bugs, refactoring, migrations, config/infra/CLI/MCP changes, writing tests, or multi-step engineering requests.',
     "",
@@ -1285,7 +1297,7 @@ export function buildHookJudgePrompt(prompt: string, config: ProfilesConfig): st
     rubric,
     "",
     "Reply with a SINGLE JSON object and nothing else:",
-    '{"delegate": true|false, "intent": "skip"|"research"|"coding"|"ui"|"review"|"qa", "score": 1..5, "category": "general"|"ui", "confidence": 0..1, "risky": 0..1, "title": "3-6 word chat title in same language", "reason": "short phrase"}',
+    '{"delegate": true|false, "intent": "skip"|"research"|"coding"|"ui"|"review"|"architect"|"security"|"qa", "score": 1..5, "category": "general"|"ui", "confidence": 0..1, "risky": 0..1, "title": "3-6 word chat title in same language", "reason": "short phrase"}',
     "",
     `<user_message>\n${safeMessage}${truncated ? "\n[truncated]" : ""}\n</user_message>`,
   ].join("\n");
@@ -1301,7 +1313,17 @@ function clampUnit(value: unknown): number | null {
   return Number.isFinite(num) && num >= 0 && num <= 1 ? num : null;
 }
 
-const VALID_INTENTS = new Set<HookIntent>(["skip", "ui", "review", "research", "qa", "coding", "general"]);
+const VALID_INTENTS = new Set<HookIntent>([
+  "skip",
+  "ui",
+  "review",
+  "research",
+  "qa",
+  "architect",
+  "security",
+  "coding",
+  "general",
+]);
 
 export function parseHookJudgeOutput(text: string): HookJudgeVerdict | null {
   const start = text.indexOf("{");
@@ -1461,6 +1483,11 @@ export function buildHookAdviceFromVerdict(
   const scoreTag = `score=${verdict.score}/5`;
   const isOpenCodeHost = harness === "opencode";
   const nativeHint = nativeSubagentHintForHarness(harness);
+  const shouldSkipSameModel = (
+    roleConfig: RoleConfig | undefined,
+    target: RunnerTarget | undefined,
+  ): boolean =>
+    !roleConfig?.bypassSameModelSkip && isSameExecutorModel(harness, callerModel, target);
 
   if (verdict.intent === "research") {
     const primaryTarget = config.roles.research?.chain[0];
@@ -1475,7 +1502,7 @@ export function buildHookAdviceFromVerdict(
         directive: `[agent-mesh judge | ${presetTag} | ${scoreTag}] Research/context task detected.${reasonNote} Use OpenCode's native \`task\` tool with \`subagent_type: "${subagent}"\` (pinned to ${primary}) instead of reading many files in main context or spawning external MCP subprocesses.${statusNote}`,
       };
     }
-    if (isSameExecutorModel(harness, callerModel, primaryTarget)) {
+    if (shouldSkipSameModel(config.roles.research, primaryTarget)) {
       return {
         intent: "research",
         recommendedRole: "research",
@@ -1494,7 +1521,8 @@ export function buildHookAdviceFromVerdict(
   }
 
   if (verdict.intent === "review") {
-    const primaryTarget = config.roles.checker?.chain[0];
+    const checkerRole = config.roles.checker;
+    const primaryTarget = checkerRole?.chain[0];
     const primary = formatTarget(primaryTarget);
     if (isOpenCodeHost && primaryTarget?.runner === "opencode") {
       const subagent = resolveNativeSubagentName({ intent: "review" });
@@ -1506,7 +1534,7 @@ export function buildHookAdviceFromVerdict(
         directive: `[agent-mesh judge | ${presetTag} | ${scoreTag}] Review/audit task detected.${reasonNote} Use OpenCode's native \`task\` tool with \`subagent_type: "${subagent}"\` (read-only, pinned to ${primary}) for independent review.${statusNote}`,
       };
     }
-    if (isSameExecutorModel(harness, callerModel, primaryTarget)) {
+    if (shouldSkipSameModel(checkerRole, primaryTarget)) {
       return {
         intent: "review",
         recommendedRole: "checker",
@@ -1519,8 +1547,99 @@ export function buildHookAdviceFromVerdict(
       intent: "review",
       recommendedTool: "mesh_delegate",
       recommendedRole: "checker",
+      preferNativeSubagent: false,
       verdict,
       directive: `[agent-mesh judge | ${presetTag} | ${scoreTag}] Review/audit task detected.${reasonNote} Delegate independent review via \`mesh_delegate\` with \`role: "checker"\` (read-only, neverDowngrade, primary: ${primary}; pass \`attachments: [...]\` for any visual references).${statusNote}`,
+    };
+  }
+
+  if (verdict.intent === "architect") {
+    const hasArchitect = Boolean(config.roles.architect?.chain?.length);
+    const effectiveRole = hasArchitect
+      ? "architect"
+      : config.roles.checker?.chain?.length
+        ? "checker"
+        : undefined;
+    if (!effectiveRole) {
+      return { intent: verdict.intent, directive: null, verdict };
+    }
+    const roleConfig = config.roles[effectiveRole];
+    const primaryTarget = roleConfig?.chain[0];
+    const primary = formatTarget(primaryTarget);
+    const researchPrimary = formatTarget(config.roles.research?.chain[0]);
+    if (isOpenCodeHost && primaryTarget?.runner === "opencode") {
+      const subagent = hasArchitect
+        ? "mesh-architect"
+        : resolveNativeSubagentName({ intent: "review" });
+      return {
+        intent: "architect",
+        recommendedRole: subagent,
+        preferNativeSubagent: true,
+        verdict,
+        directive: `[agent-mesh judge | ${presetTag} | ${scoreTag}] Architecture/design task detected.${reasonNote} First gather codebase facts/files via narrow parallel \`mesh_research\` (or \`mesh-research\`), then use OpenCode's native \`task\` tool with \`subagent_type: "${subagent}"\` (read-only, neverDowngrade, pinned to ${primary}) to challenge the architecture/plan before implementation.${statusNote}`,
+      };
+    }
+    if (shouldSkipSameModel(roleConfig, primaryTarget)) {
+      return {
+        intent: "architect",
+        recommendedRole: effectiveRole,
+        preferNativeSubagent: true,
+        verdict,
+        directive: `[agent-mesh judge | ${presetTag} | ${scoreTag}] Architecture/design task detected.${reasonNote} Target ${primary} matches your current executor model (${callerModel}). Gather codebase facts via \`mesh_research\` (${researchPrimary}), then prefer ${nativeHint} in read-only mode for pre-implementation architecture/plan review instead of a redundant MCP subprocess.${statusNote}`,
+      };
+    }
+    return {
+      intent: "architect",
+      recommendedTool: "mesh_delegate",
+      recommendedRole: effectiveRole,
+      preferNativeSubagent: false,
+      verdict,
+      directive: `[agent-mesh judge | ${presetTag} | ${scoreTag}] Architecture/design task detected.${reasonNote} Use a 2-stage funnel: first gather codebase facts/files via narrow parallel \`mesh_research\` (${researchPrimary}), then delegate pre-implementation architecture/plan challenge via \`mesh_delegate\` with \`role: "${effectiveRole}"\` (read-only, neverDowngrade, primary: ${primary}; pass \`background: true\`, wait via \`mesh_wait\`, and pass \`attachments: [...]\` for any diagrams/specs).${statusNote}`,
+    };
+  }
+
+  if (verdict.intent === "security") {
+    const hasSecurity = Boolean(config.roles.security?.chain?.length);
+    const effectiveRole = hasSecurity
+      ? "security"
+      : config.roles.checker?.chain?.length
+        ? "checker"
+        : undefined;
+    if (!effectiveRole) {
+      return { intent: verdict.intent, directive: null, verdict };
+    }
+    const roleConfig = config.roles[effectiveRole];
+    const primaryTarget = roleConfig?.chain[0];
+    const primary = formatTarget(primaryTarget);
+    const researchPrimary = formatTarget(config.roles.research?.chain[0]);
+    if (isOpenCodeHost && primaryTarget?.runner === "opencode") {
+      const subagent = hasSecurity
+        ? "mesh-security"
+        : resolveNativeSubagentName({ intent: "review" });
+      return {
+        intent: "security",
+        recommendedRole: subagent,
+        preferNativeSubagent: true,
+        verdict,
+        directive: `[agent-mesh judge | ${presetTag} | ${scoreTag}] Security/InfoSec audit task detected.${reasonNote} First gather repo facts via parallel \`mesh_research\` (plus main-agent read-only SSH snapshots if live infra), then use OpenCode's native \`task\` tool with \`subagent_type: "${subagent}"\` (read-only, neverDowngrade, pinned to ${primary}) for defensive InfoSec audit.${statusNote}`,
+      };
+    }
+    if (shouldSkipSameModel(roleConfig, primaryTarget)) {
+      return {
+        intent: "security",
+        recommendedRole: effectiveRole,
+        preferNativeSubagent: true,
+        verdict,
+        directive: `[agent-mesh judge | ${presetTag} | ${scoreTag}] Security/InfoSec audit task detected.${reasonNote} Target ${primary} matches your current executor model (${callerModel}). Gather repo facts via \`mesh_research\` (${researchPrimary}), then prefer ${nativeHint} in read-only mode for defensive InfoSec audit instead of a redundant MCP subprocess.${statusNote}`,
+      };
+    }
+    return {
+      intent: "security",
+      recommendedTool: "mesh_delegate",
+      recommendedRole: effectiveRole,
+      preferNativeSubagent: false,
+      verdict,
+      directive: `[agent-mesh judge | ${presetTag} | ${scoreTag}] Security/InfoSec audit task detected.${reasonNote} Use a 2-stage funnel: first gather repo facts via narrow parallel \`mesh_research\` (${researchPrimary}; plus main-agent read-only SSH snapshots if live infra), then delegate defensive InfoSec audit via \`mesh_delegate\` with \`role: "${effectiveRole}"\` (read-only, neverDowngrade, primary: ${primary}; pass \`background: true\`, wait via \`mesh_wait\`, and pass \`attachments: [...]\` for any configs/logs).${statusNote}`,
     };
   }
 
@@ -1560,7 +1679,7 @@ export function buildHookAdviceFromVerdict(
         directive: `[agent-mesh judge | ${presetTag} | ${scoreTag}] Manual QA / test-environment task detected.${reasonNote} Use OpenCode's native \`task\` tool with \`subagent_type: "${subagent}"\` (read-write, pinned to ${primary}) to drive Playwright/Chrome DevTools, spin up local servers, and seed fixtures; pass \`attachments: [...]\` for screenshots, traces, or videos.${statusNote}`,
       };
     }
-    if (isSameExecutorModel(harness, callerModel, primaryTarget)) {
+    if (shouldSkipSameModel(config.roles[effectiveRole], primaryTarget)) {
       return {
         intent: "qa",
         recommendedRole: effectiveRole,
@@ -1593,7 +1712,7 @@ export function buildHookAdviceFromVerdict(
         directive: `[agent-mesh judge | ${presetTag} | ${scoreTag}] UI/design task detected.${reasonNote} ${THIN_ORCHESTRATOR_GUARD} Use OpenCode's native \`task\` tool with \`subagent_type: "${subagent}"\` (pinned to ${uiTarget}) for native child-session execution in CLI & Desktop.${statusNote}`,
       };
     }
-    if (isSameExecutorModel(harness, callerModel, uiTargetObj)) {
+    if (shouldSkipSameModel(config.roles.ui_design, uiTargetObj)) {
       return {
         intent: "ui",
         recommendedRole: "ui_design",
@@ -1603,13 +1722,16 @@ export function buildHookAdviceFromVerdict(
       };
     }
     const selfCheckNote =
-      !callerModel && uiTargetObj?.runner === harness
+      !config.roles.ui_design?.bypassSameModelSkip &&
+      !callerModel &&
+      uiTargetObj?.runner === harness
         ? ` (If your active model is already ${uiTarget}, prefer ${nativeHint} instead.)`
         : "";
     return {
       intent: "ui",
       recommendedTool: "mesh_delegate",
       recommendedRole: "ui_design",
+      preferNativeSubagent: false,
       verdict,
       directive: `[agent-mesh judge | ${presetTag} | ${scoreTag}] UI/design task detected.${reasonNote} ${THIN_ORCHESTRATOR_GUARD} Delegate visual/UI work via \`mesh_delegate\` with \`role: "ui_design"\` (primary: ${uiTarget}) or \`autoRoute: true\` — pass any user screenshots/mockups/files via \`attachments: [...]\` and \`worktree: true\` for isolated edits.${selfCheckNote}${statusNote}`,
     };
@@ -1644,18 +1766,40 @@ export function buildHookAdviceFromVerdict(
   const researchPrimary = formatTarget(config.roles.research?.chain[0]);
 
   if (verdict.intent === "general") {
-    // Legacy profiles may predate roles.manual_tester: never advertise `mesh-tester` or
-    // `role: "manual_tester"` when the role cannot resolve.
+    // Legacy profiles may predate roles.manual_tester / architect / security: never advertise
+    // missing roles or native subagents when the role cannot resolve.
     const hasManualTester = Boolean(config.roles.manual_tester?.chain?.length);
-    const openCodeSubagents = hasManualTester
-      ? "(`mesh-research`, `mesh-coder-s2..s5`, `mesh-ui`, `mesh-checker`, `mesh-tester`)"
-      : "(`mesh-research`, `mesh-coder-s2..s5`, `mesh-ui`, `mesh-checker`)";
+    const hasArchitect = Boolean(config.roles.architect?.chain?.length);
+    const hasSecurity = Boolean(config.roles.security?.chain?.length);
+    const subagentNames = [
+      "`mesh-research`",
+      "`mesh-coder-s2..s5`",
+      "`mesh-ui`",
+      "`mesh-checker`",
+      ...(hasArchitect ? ["`mesh-architect`"] : []),
+      ...(hasSecurity ? ["`mesh-security`"] : []),
+      ...(hasManualTester ? ["`mesh-tester`"] : []),
+    ];
+    const openCodeSubagents = `(${subagentNames.join(", ")})`;
     const qaNote = hasManualTester
       ? 'manual QA/test-environment work to `mesh_delegate` (`role: "manual_tester"`/`mesh-tester`), and'
       : "and";
-    const openCodeMcpRouteExamples = hasManualTester
-      ? '`autoRoute: true`, `role: "coder_routine"`, `role: "ui_design"`, `role: "manual_tester"`, or `role: "checker"`'
-      : '`autoRoute: true`, `role: "coder_routine"`, `role: "ui_design"`, or `role: "checker"`';
+    const specialistRoles = [
+      ...(hasArchitect ? ['`role: "architect"`'] : []),
+      ...(hasSecurity ? ['`role: "security"`'] : []),
+    ];
+    const specialistNote =
+      specialistRoles.length > 0 ? ` architecture/security via ${specialistRoles.join("/")},` : "";
+    const mcpRoleList = [
+      "`autoRoute: true`",
+      '`role: "coder_routine"`',
+      '`role: "ui_design"`',
+      ...(hasManualTester ? ['`role: "manual_tester"`'] : []),
+      ...(hasArchitect ? ['`role: "architect"`'] : []),
+      ...(hasSecurity ? ['`role: "security"`'] : []),
+      '`role: "checker"`',
+    ];
+    const openCodeMcpRouteExamples = `${mcpRoleList.slice(0, -1).join(", ")}, or ${mcpRoleList[mcpRoleList.length - 1]}`;
     if (isOpenCodeHost) {
       return {
         intent: "general",
@@ -1670,7 +1814,7 @@ export function buildHookAdviceFromVerdict(
       recommendedTool: "mesh_delegate",
       recommendedRole: router.enabled ? "auto" : "coder_routine",
       verdict,
-      directive: `[agent-mesh judge | ${presetTag}] Active global routing: ${THIN_ORCHESTRATOR_GUARD} split broad exploration into narrow parallel \`mesh_research\` calls (${researchPrimary}; pass \`background: true\` or rely on ~1.5s auto-detach; never abandon running ones — wait via \`mesh_wait\` with \`runIds: [...]\` in one batched call), delegate implementation to \`mesh_delegate\` (\`autoRoute: true\`, \`role: "coder_routine"\`, or \`role: "ui_design"\`; pass \`attachments: [...]\` for images/files; prefer ${nativeHint} if the target matches your own active model), ${qaNote} reviews to \`role: "checker"\`.${statusNote}`,
+      directive: `[agent-mesh judge | ${presetTag}] Active global routing: ${THIN_ORCHESTRATOR_GUARD} split broad exploration into narrow parallel \`mesh_research\` calls (${researchPrimary}; pass \`background: true\` or rely on ~1.5s auto-detach; never abandon running ones — wait via \`mesh_wait\` with \`runIds: [...]\` in one batched call), delegate implementation to \`mesh_delegate\` (\`autoRoute: true\`, \`role: "coder_routine"\`, or \`role: "ui_design"\`; pass \`attachments: [...]\` for images/files; prefer ${nativeHint} if the target matches your own active model), ${qaNote}${specialistNote} reviews to \`role: "checker"\`.${statusNote}`,
     };
   }
 
@@ -1685,7 +1829,7 @@ export function buildHookAdviceFromVerdict(
     };
   }
 
-  if (isSameExecutorModel(harness, callerModel, tierTargetObj)) {
+  if (shouldSkipSameModel(config.roles.coder_routine, tierTargetObj)) {
     const coderRoutineTarget = config.roles.coder_routine?.chain[0];
     const coderRoutinePrimary = formatTarget(coderRoutineTarget);
     const checkerPrimary = formatTarget(config.roles.checker?.chain[0]);
@@ -1715,15 +1859,21 @@ export function buildHookAdviceFromVerdict(
   }
 
   const selfCheckNote =
-    !callerModel && tierTargetObj?.runner === harness
+    !config.roles.coder_routine?.bypassSameModelSkip &&
+    !callerModel &&
+    tierTargetObj?.runner === harness
       ? ` (If your active model is already ${tierTarget}, prefer ${nativeHint} instead.)`
       : "";
+  const delegateReason = isSameExecutorModel(harness, callerModel, tierTargetObj)
+    ? "because bypassSameModelSkip is enabled for this role"
+    : `because ${tierTarget} differs from your executor model`;
   return {
     intent: "coding",
     recommendedTool: "mesh_delegate",
     recommendedRole: router.enabled ? "auto" : "coder_routine",
+    preferNativeSubagent: false,
     verdict,
-    directive: `[agent-mesh judge | ${presetTag} | ${effectiveScoreTag} -> ${tierTarget}] Engineering task detected.${reasonNote} ${THIN_ORCHESTRATOR_GUARD} Offload codebase exploration to \`mesh_research\` (${researchPrimary}) and delegate implementation to \`mesh_delegate\` (${router.enabled ? "autoRoute: true" : 'role: "coder_routine"'}; pass \`attachments: [...]\` for screenshots/files and \`worktree: true\` for parallel isolation) — including for \`subagent-driven-development\` tasks instead of ${nativeHint} because ${tierTarget} differs from your executor model.${selfCheckNote}${statusNote}`,
+    directive: `[agent-mesh judge | ${presetTag} | ${effectiveScoreTag} -> ${tierTarget}] Engineering task detected.${reasonNote} ${THIN_ORCHESTRATOR_GUARD} Offload codebase exploration to \`mesh_research\` (${researchPrimary}) and delegate implementation to \`mesh_delegate\` (${router.enabled ? "autoRoute: true" : 'role: "coder_routine"'}; pass \`attachments: [...]\` for screenshots/files and \`worktree: true\` for parallel isolation) — including for \`subagent-driven-development\` tasks instead of ${nativeHint} ${delegateReason}.${selfCheckNote}${statusNote}`,
   };
 }
 

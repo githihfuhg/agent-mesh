@@ -122,7 +122,7 @@ export function removeTargetFromRole(
 export function toggleRoleFlag(
   config: ProfilesConfig,
   role: string,
-  flag: "readOnly" | "neverDowngrade",
+  flag: "readOnly" | "neverDowngrade" | "bypassSameModelSkip" | "fallbackOnRefusal",
 ): ProfilesConfig {
   const next = cloneConfig(config);
   const roleCfg = next.roles[role];

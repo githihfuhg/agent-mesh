@@ -19,6 +19,9 @@ export interface RoleConfig {
   readOnly?: boolean;
   neverDowngrade?: boolean;
   maxConcurrency?: number;
+  systemPreamble?: string;
+  bypassSameModelSkip?: boolean;
+  fallbackOnRefusal?: boolean;
   chain: RunnerTarget[];
 }
 

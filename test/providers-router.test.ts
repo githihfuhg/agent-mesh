@@ -1281,4 +1281,62 @@ Available models:
     });
     expect(third.judge.judgeModel).toBe("opencode-go/updated-judge");
   });
+
+  it("applyRouterPolicy protects architect and security roles with score>=5 floor and ignores uiRoute", () => {
+    const { config } = loadProfiles(exampleProfilesPath());
+    const router = resolveRouterConfig(config);
+    const customUiRouter = {
+      ...router,
+      uiRoute: {
+        ...router.uiRoute!,
+        enabled: true,
+        target: { runner: "antigravity" as const, model: "gemini-pro-ui", variant: "high" as const },
+      },
+    };
+
+    const architectRole: RoleConfig = {
+      description: "Pre-implementation architecture specialist",
+      readOnly: true,
+      chain: [
+        { runner: "antigravity", model: "gemini-4-neon-xhigh", variant: "high" },
+        { runner: "codex", model: "gpt-6.2-sol", variant: "high" },
+      ],
+    };
+    const securityRole: RoleConfig = {
+      description: "Defensive InfoSec audit specialist",
+      readOnly: true,
+      chain: [
+        { runner: "codex", model: "gpt-6.2-sol", variant: "high" },
+        { runner: "antigravity", model: "gemini-4-neon-xhigh", variant: "high" },
+      ],
+    };
+
+    const lowUiVerdict = parseJudgeOutput(
+      '{"score": 2, "category": "ui", "confidence": 0.95, "risky": 0.1, "reason": "auth modal layout"}',
+    );
+    expect(lowUiVerdict).not.toBeNull();
+
+    const archLow = applyRouterPolicy(lowUiVerdict, architectRole, "architect", customUiRouter);
+    expect(archLow.judge.effectiveScore).toBe(5);
+    expect(archLow.judge.matchedRoute).toBe("role");
+    expect(archLow.judge.policyNote).toContain("architect floor -> 5");
+    expect(archLow.judge.policyNote).toContain("protected role chain preserved");
+    expect(archLow.chain).toEqual(architectRole.chain);
+
+    const secLow = applyRouterPolicy(lowUiVerdict, securityRole, "security", customUiRouter);
+    expect(secLow.judge.effectiveScore).toBe(5);
+    expect(secLow.judge.matchedRoute).toBe("role");
+    expect(secLow.judge.policyNote).toContain("security floor -> 5");
+    expect(secLow.judge.policyNote).toContain("protected role chain preserved");
+    expect(secLow.chain).toEqual(securityRole.chain);
+
+    const score5Verdict = parseJudgeOutput(
+      '{"score": 5, "category": "general", "confidence": 0.9, "risky": 0.3, "reason": "distributed consensus"}',
+    );
+    const arch5 = applyRouterPolicy(score5Verdict, architectRole, "architect", customUiRouter);
+    expect(arch5.judge.effectiveScore).toBe(5);
+    expect(arch5.judge.matchedRoute).toBe("role");
+    expect(arch5.judge.policyNote).toBe("protected role chain preserved");
+    expect(arch5.chain).toEqual(architectRole.chain);
+  });
 });

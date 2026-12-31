@@ -575,13 +575,20 @@ export function buildInheritedContext(opts: {
   requestedSkills?: string[];
   inheritance: InheritanceConfig;
   homeDir?: string;
+  role?: string;
+  rolePreamble?: string;
 }): {
   augmentedPrompt: string;
   portableMcp: DiscoveredMcpServer[];
   inlinedSkills: string[];
 } {
+  const promptWithRole = applyRolePreamble(
+    opts.prompt,
+    opts.role ?? "default",
+    opts.rolePreamble,
+  );
   if (!opts.inheritance.enabled) {
-    return { augmentedPrompt: opts.prompt, portableMcp: [], inlinedSkills: [] };
+    return { augmentedPrompt: promptWithRole, portableMcp: [], inlinedSkills: [] };
   }
 
   const skills = discoverSkills({
@@ -672,18 +679,33 @@ export function buildInheritedContext(opts: {
 
   if (sections.length === 0) {
     return {
-      augmentedPrompt: opts.prompt,
+      augmentedPrompt: promptWithRole,
       portableMcp,
       inlinedSkills: Array.from(inlinedNames),
     };
   }
 
-  const augmentedPrompt = `<inherited_host_context>\n${sections.join("\n\n")}\n</inherited_host_context>\n\n${opts.prompt}`;
+  const contextBlock = `<inherited_host_context>\n${sections.join("\n\n")}\n</inherited_host_context>`;
+  const augmentedPrompt = promptWithRole ? `${contextBlock}\n\n${promptWithRole}` : contextBlock;
   return {
     augmentedPrompt,
     portableMcp,
     inlinedSkills: Array.from(inlinedNames),
   };
+}
+
+export function applyRolePreamble(prompt: string, role: string, preamble?: string): string {
+  const trimmedPreamble = preamble?.trim();
+  if (!trimmedPreamble) return prompt;
+
+  const safeRole = role.trim().replace(/"/g, "") || "default";
+  const expectedBlock = `<role_instructions role="${safeRole}">\n${trimmedPreamble}\n</role_instructions>`;
+
+  if (prompt.trimStart().startsWith(expectedBlock)) {
+    return prompt;
+  }
+
+  return prompt ? `${expectedBlock}\n\n${prompt}` : expectedBlock;
 }
 
 function readSyncedMarker(targetDir: string): Set<string> {

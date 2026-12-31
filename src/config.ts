@@ -32,6 +32,9 @@ export const RoleConfigSchema = z.object({
   readOnly: z.boolean().optional(),
   neverDowngrade: z.boolean().optional(),
   maxConcurrency: z.number().int().positive().optional(),
+  systemPreamble: z.string().trim().min(1).optional(),
+  bypassSameModelSkip: z.boolean().optional(),
+  fallbackOnRefusal: z.boolean().optional(),
   chain: z.array(RunnerTargetSchema).min(1),
 });
 
@@ -403,17 +406,37 @@ export interface RoleOverride {
 }
 
 const VARIANT_ORDER: Record<VariantLevel, number> = {
-  low: 0,
-  medium: 1,
-  high: 2,
-  max: 3,
+  low: 1,
+  medium: 2,
+  high: 3,
+  max: 4,
 };
 
-const WEAK_MODEL_PATTERN = /(?:^|\/|-)((?:haiku|flash-free|mini|nano|40b-free)\b|-free$)/i;
+const WEAK_MODEL_PATTERN = /(?:^|\/|-)(?:haiku|flash-free|mini|nano|40b-free)\b|-free\b/i;
+
+const MODEL_EFFORT_SUFFIX_RE = /(?:^|[/-]|#)(xhigh|max|high|medium|low)$/i;
+
+export function inferModelEffortRank(target: Pick<RunnerTarget, "model" | "variant">): number {
+  if (target.variant) {
+    return VARIANT_ORDER[target.variant];
+  }
+  const model = target.model?.trim();
+  if (!model) return 0;
+  const match = model.match(MODEL_EFFORT_SUFFIX_RE);
+  if (!match?.[1]) return 0;
+  const token = match[1].toLowerCase();
+  if (token === "xhigh" || token === "max") return 4;
+  if (token === "high") return 3;
+  if (token === "medium") return 2;
+  if (token === "low") return 1;
+  return 0;
+}
 
 export function defaultAgentForRole(role: string): string {
   if (role === "research") return "research";
   if (role === "checker") return "checker";
+  if (role === "architect") return "architect";
+  if (role === "security") return "security";
   return "coder";
 }
 
@@ -497,20 +520,52 @@ export function resolveRoleChain(
     override.agent ??
     (runner === "opencode" ? runnerMatch?.agent ?? baseTarget.agent ?? defaultAgent : undefined);
 
-  if (roleConfig.neverDowngrade) {
-    if (runner === "opencode" && (!agent || agent === "research")) {
-      agent = "checker";
+  const selectedTarget =
+    override.runner && override.runner !== baseTarget.runner ? runnerMatch : baseTarget;
+  const isSpecialistAuditRole = role === "architect" || role === "security";
+  const effectiveNeverDowngrade = Boolean(roleConfig.neverDowngrade || isSpecialistAuditRole);
+  const effectiveReadOnly = isSpecialistAuditRole ? true : Boolean(roleConfig.readOnly);
+
+  if (effectiveNeverDowngrade) {
+    if (
+      runner === "opencode" &&
+      (!agent ||
+        agent === "research" ||
+        agent === "coder" ||
+        (isSpecialistAuditRole && agent === "checker"))
+    ) {
+      const roleDefault = defaultAgentForRole(role);
+      agent =
+        effectiveReadOnly && roleDefault !== "research" && roleDefault !== "coder"
+          ? roleDefault
+          : "checker";
     }
-    const baseVariantRank = baseTarget.variant
-      ? VARIANT_ORDER[baseTarget.variant]
-      : VARIANT_ORDER.high;
-    if (variant && VARIANT_ORDER[variant] < baseVariantRank) {
-      variant = baseTarget.variant ?? "high";
+    const baseInferredRank = inferModelEffortRank(baseTarget);
+    const baseRank = baseInferredRank > 0 ? baseInferredRank : VARIANT_ORDER.high;
+    if (model) {
+      if (WEAK_MODEL_PATTERN.test(model)) {
+        throw new Error(
+          `Role "${role}" has neverDowngrade=true and refuses weaker model override "${model}".`,
+        );
+      }
+      const resolvedModelRank = inferModelEffortRank({ model });
+      if (resolvedModelRank > 0 && resolvedModelRank < baseRank) {
+        throw new Error(
+          `Role "${role}" has neverDowngrade=true and refuses lower-effort model override "${model}".`,
+        );
+      }
     }
-    if (explicitModel && WEAK_MODEL_PATTERN.test(explicitModel)) {
-      throw new Error(
-        `Role "${role}" has neverDowngrade=true and refuses weaker model override "${explicitModel}".`,
-      );
+    const resolvedModelRank = inferModelEffortRank({ model });
+    if (override.variant && VARIANT_ORDER[override.variant] < baseRank) {
+      if (selectedTarget?.variant && VARIANT_ORDER[selectedTarget.variant] >= VARIANT_ORDER.high) {
+        variant = selectedTarget.variant;
+      } else if (resolvedModelRank >= baseRank) {
+        variant = undefined;
+      } else {
+        variant = baseTarget.variant ?? "high";
+      }
+    } else if (!override.variant && variant && VARIANT_ORDER[variant] < VARIANT_ORDER.high) {
+      variant = resolvedModelRank >= baseRank ? undefined : (baseTarget.variant ?? "high");
     }
   }
 

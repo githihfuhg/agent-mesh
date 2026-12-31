@@ -408,9 +408,49 @@ export async function listOpenCodeModels(
   }
 }
 
+const OPENCODE_READ_ONLY_AGENTS = new Set([
+  "research",
+  "checker",
+  "architect",
+  "security",
+  "mesh-research",
+  "mesh-checker",
+  "mesh-architect",
+  "mesh-security",
+]);
+
+const OPENCODE_SPECIALIST_READ_ONLY_AGENTS = new Set([
+  "architect",
+  "security",
+  "mesh-architect",
+  "mesh-security",
+]);
+
+function resolveOpenCodeAgent(
+  agent: string | undefined,
+  readOnly: boolean | undefined,
+  role: string | undefined,
+): string | undefined {
+  if (!readOnly) {
+    return agent;
+  }
+  const normalized = agent?.trim();
+  if (role === "architect" || role === "security") {
+    if (normalized && OPENCODE_SPECIALIST_READ_ONLY_AGENTS.has(normalized)) {
+      return normalized;
+    }
+    return role;
+  }
+  if (normalized && OPENCODE_READ_ONLY_AGENTS.has(normalized)) {
+    return normalized;
+  }
+  if (role === "checker") return "checker";
+  return "research";
+}
+
 export function buildOpenCodeRunArgs(
   binary: string,
-  req: Pick<RunRequest, "prompt" | "target" | "attachments">,
+  req: Pick<RunRequest, "prompt" | "target" | "attachments" | "readOnly"> & { role?: string },
   includeVariant: boolean = true,
 ): string[] {
   const args = [binary, "run", "--format", "json", "--archived"];
@@ -422,8 +462,9 @@ export function buildOpenCodeRunArgs(
         : req.target.model;
     args.push("--model", modelArg);
   }
-  if (req.target.agent) {
-    args.push("--agent", req.target.agent);
+  const resolvedAgent = resolveOpenCodeAgent(req.target.agent, req.readOnly, req.role);
+  if (resolvedAgent) {
+    args.push("--agent", resolvedAgent);
   }
   for (const att of req.attachments ?? []) {
     args.push("-f", att.path);
@@ -433,7 +474,63 @@ export function buildOpenCodeRunArgs(
   return args;
 }
 
-export async function runOpenCode(req: RunRequest): Promise<RunResult> {
+export function buildOpenCodeEnvOverlay(
+  req: Pick<RunRequest, "mcpServers" | "readOnly"> & { role?: string },
+  existingConfigContent: string | undefined = process.env.OPENCODE_CONFIG_CONTENT,
+): Record<string, string | undefined> | undefined {
+  // Never inject host MCP servers into read-only specialist runs (architect/security)
+  // so potentially writable MCP tools are not exposed.
+  if (req.readOnly === true && (req.role === "architect" || req.role === "security")) {
+    return undefined;
+  }
+  const bridgeServers = (req.mcpServers ?? []).filter(
+    (s) => s.portable && !s.excluded && s.name !== "agent-mesh" && s.source !== "opencode",
+  );
+  if (bridgeServers.length === 0) {
+    return undefined;
+  }
+  const mcpMap: Record<string, unknown> = {};
+  for (const s of bridgeServers) {
+    if (s.transport === "stdio" && s.command) {
+      mcpMap[s.name] = {
+        type: "local",
+        command: [s.command, ...(s.args ?? [])],
+        enabled: true,
+        ...(s.env ? { environment: s.env } : {}),
+      };
+    } else if (s.transport === "remote" && s.url) {
+      mcpMap[s.name] = {
+        type: "remote",
+        url: s.url,
+        enabled: true,
+        ...(s.headers ? { headers: s.headers } : {}),
+      };
+    }
+  }
+  if (Object.keys(mcpMap).length === 0) {
+    return undefined;
+  }
+  let existingOverlay: Record<string, unknown> = {};
+  if (existingConfigContent) {
+    try {
+      existingOverlay = JSON.parse(existingConfigContent) as Record<string, unknown>;
+    } catch {
+      existingOverlay = {};
+    }
+  }
+  const prevMcp =
+    existingOverlay.mcp && typeof existingOverlay.mcp === "object"
+      ? (existingOverlay.mcp as Record<string, unknown>)
+      : {};
+  return {
+    OPENCODE_CONFIG_CONTENT: JSON.stringify({
+      ...existingOverlay,
+      mcp: { ...mcpMap, ...prevMcp },
+    }),
+  };
+}
+
+export async function runOpenCode(req: RunRequest & { role?: string }): Promise<RunResult> {
   const binary = resolveBinary("opencode");
   if (!binary) {
     return {
@@ -460,53 +557,7 @@ export async function runOpenCode(req: RunRequest): Promise<RunResult> {
     }
   };
 
-  const bridgeServers = (req.mcpServers ?? []).filter(
-    (s) => s.portable && !s.excluded && s.name !== "agent-mesh" && s.source !== "opencode",
-  );
-  let envOverlay: Record<string, string | undefined> | undefined;
-  if (bridgeServers.length > 0) {
-    const mcpMap: Record<string, unknown> = {};
-    for (const s of bridgeServers) {
-      if (s.transport === "stdio" && s.command) {
-        mcpMap[s.name] = {
-          type: "local",
-          command: [s.command, ...(s.args ?? [])],
-          enabled: true,
-          ...(s.env ? { environment: s.env } : {}),
-        };
-      } else if (s.transport === "remote" && s.url) {
-        mcpMap[s.name] = {
-          type: "remote",
-          url: s.url,
-          enabled: true,
-          ...(s.headers ? { headers: s.headers } : {}),
-        };
-      }
-    }
-    if (Object.keys(mcpMap).length > 0) {
-      let existingOverlay: Record<string, unknown> = {};
-      if (process.env.OPENCODE_CONFIG_CONTENT) {
-        try {
-          existingOverlay = JSON.parse(process.env.OPENCODE_CONFIG_CONTENT) as Record<
-            string,
-            unknown
-          >;
-        } catch {
-          existingOverlay = {};
-        }
-      }
-      const prevMcp =
-        existingOverlay.mcp && typeof existingOverlay.mcp === "object"
-          ? (existingOverlay.mcp as Record<string, unknown>)
-          : {};
-      envOverlay = {
-        OPENCODE_CONFIG_CONTENT: JSON.stringify({
-          ...existingOverlay,
-          mcp: { ...mcpMap, ...prevMcp },
-        }),
-      };
-    }
-  }
+  const envOverlay = buildOpenCodeEnvOverlay(req);
 
   try {
     let res = await runSubprocess(args, {
@@ -589,6 +640,8 @@ export async function runOpenCode(req: RunRequest): Promise<RunResult> {
             prompt: req.prompt,
             target: { ...req.target, model: resolvedModel },
             ...(req.attachments ? { attachments: req.attachments } : {}),
+            ...(req.readOnly !== undefined ? { readOnly: req.readOnly } : {}),
+            ...(req.role ? { role: req.role } : {}),
           },
           true,
         );

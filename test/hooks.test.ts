@@ -4083,4 +4083,374 @@ describe("LLM-judge hooks across 4 harnesses (antigravity, codex, claude, openco
     expect(legacyAdvice.directive).toContain("Active OpenCode routing");
     expect(legacyAdvice.directive).not.toContain("mesh-tester");
   });
+
+  it("parses architect and security intents and routes with 2-stage funnel, OpenCode native names, and legacy fallback", () => {
+    const { config } = loadProfiles(profilesFile);
+
+    const judgePrompt = buildHookJudgePrompt("Review our zero-trust auth architecture", config);
+    expect(judgePrompt).toContain('"architect"');
+    expect(judgePrompt).toContain('"security"');
+
+    const archParsed = parseHookJudgeOutput(
+      '{"delegate":true,"intent":"architect","score":5,"category":"general","confidence":0.93,"risky":0.4,"reason":"System design and migration ADR"}',
+    );
+    expect(archParsed?.intent).toBe("architect");
+    expect(archParsed?.delegate).toBe(true);
+
+    const secParsed = parseHookJudgeOutput(
+      '{"delegate":true,"intent":"security","score":5,"category":"general","confidence":0.95,"risky":0.7,"reason":"Defensive auth and secrets audit"}',
+    );
+    expect(secParsed?.intent).toBe("security");
+    expect(secParsed?.delegate).toBe(true);
+
+    const withSpecialists: ProfilesConfig = {
+      ...config,
+      roles: {
+        ...config.roles,
+        architect: {
+          description: "System architecture specialist",
+          readOnly: true,
+          neverDowngrade: true,
+          bypassSameModelSkip: true,
+          chain: [{ runner: "codex", model: "gpt-6.2-sol", variant: "high" }],
+        },
+        security: {
+          description: "Defensive InfoSec specialist",
+          readOnly: true,
+          neverDowngrade: true,
+          bypassSameModelSkip: true,
+          chain: [{ runner: "codex", model: "gpt-6.2-sol", variant: "high" }],
+        },
+      },
+    };
+
+    const archAdvice = buildHookAdviceFromVerdict(
+      archParsed!,
+      withSpecialists,
+      {},
+      Date.now(),
+      "antigravity",
+      "gemini-4-neon-high",
+    );
+    expect(archAdvice.intent).toBe("architect");
+    expect(archAdvice.recommendedTool).toBe("mesh_delegate");
+    expect(archAdvice.recommendedRole).toBe("architect");
+    expect(archAdvice.preferNativeSubagent).toBe(false);
+    expect(archAdvice.directive).toContain("mesh_research");
+    expect(archAdvice.directive).toContain('role: "architect"');
+
+    const secAdvice = buildHookAdviceFromVerdict(
+      secParsed!,
+      withSpecialists,
+      {},
+      Date.now(),
+      "antigravity",
+      "gemini-4-neon-high",
+    );
+    expect(secAdvice.intent).toBe("security");
+    expect(secAdvice.recommendedTool).toBe("mesh_delegate");
+    expect(secAdvice.recommendedRole).toBe("security");
+    expect(secAdvice.preferNativeSubagent).toBe(false);
+    expect(secAdvice.directive).toContain("mesh_research");
+    expect(secAdvice.directive).toContain('role: "security"');
+    expect(secAdvice.directive).toContain("SSH");
+
+    // OpenCode host with OpenCode primary target -> mesh-architect / mesh-security
+    const openCodeSpecialists: ProfilesConfig = {
+      ...config,
+      roles: {
+        ...config.roles,
+        architect: {
+          description: "Architect",
+          readOnly: true,
+          neverDowngrade: true,
+          chain: [{ runner: "opencode", model: "opencode-go/glm-5" }],
+        },
+        security: {
+          description: "Security",
+          readOnly: true,
+          neverDowngrade: true,
+          chain: [{ runner: "opencode", model: "opencode-go/glm-5" }],
+        },
+      },
+    };
+    const ocArch = buildHookAdviceFromVerdict(archParsed!, openCodeSpecialists, {}, Date.now(), "opencode");
+    expect(ocArch.preferNativeSubagent).toBe(true);
+    expect(ocArch.recommendedRole).toBe("mesh-architect");
+    expect(ocArch.directive).toContain("mesh-architect");
+
+    const ocSec = buildHookAdviceFromVerdict(secParsed!, openCodeSpecialists, {}, Date.now(), "opencode");
+    expect(ocSec.preferNativeSubagent).toBe(true);
+    expect(ocSec.recommendedRole).toBe("mesh-security");
+    expect(ocSec.directive).toContain("mesh-security");
+
+    // Legacy config lacking architect/security roles falls back cleanly to checker
+    const legacy: ProfilesConfig = {
+      ...config,
+      roles: { ...config.roles },
+    };
+    delete legacy.roles.architect;
+    delete legacy.roles.security;
+
+    const legacyArch = buildHookAdviceFromVerdict(
+      archParsed!,
+      legacy,
+      {},
+      Date.now(),
+      "antigravity",
+      "gemini-4-neon-high",
+    );
+    expect(legacyArch.recommendedTool).toBe("mesh_delegate");
+    expect(legacyArch.recommendedRole).toBe("checker");
+    expect(legacyArch.preferNativeSubagent).toBe(false);
+    expect(legacyArch.directive).toContain('role: "checker"');
+
+    const legacySec = buildHookAdviceFromVerdict(
+      secParsed!,
+      legacy,
+      {},
+      Date.now(),
+      "antigravity",
+      "gemini-4-neon-high",
+    );
+    expect(legacySec.recommendedTool).toBe("mesh_delegate");
+    expect(legacySec.recommendedRole).toBe("checker");
+    expect(legacySec.preferNativeSubagent).toBe(false);
+    expect(legacySec.directive).toContain('role: "checker"');
+
+    // general intent only advertises architect/security when configured
+    const generalVerdict = { ...archParsed!, intent: "general" as const };
+    const generalWith = buildHookAdviceFromVerdict(generalVerdict, withSpecialists, {}, Date.now(), "codex");
+    expect(generalWith.directive).toContain('role: "architect"');
+    expect(generalWith.directive).toContain('role: "security"');
+    const generalLegacy = buildHookAdviceFromVerdict(generalVerdict, legacy, {}, Date.now(), "codex");
+    expect(generalLegacy.directive).not.toContain('role: "architect"');
+    expect(generalLegacy.directive).not.toContain('role: "security"');
+  });
+
+  it("honors bypassSameModelSkip on architect, security, and checker even when callerModel matches primary target", () => {
+    const { config } = loadProfiles(profilesFile);
+    const sameTarget: RunnerTarget = { runner: "antigravity", model: "gemini-4-neon-xhigh" };
+
+    const bypassConfig: ProfilesConfig = {
+      ...config,
+      roles: {
+        ...config.roles,
+        architect: {
+          description: "Architect",
+          readOnly: true,
+          neverDowngrade: true,
+          bypassSameModelSkip: true,
+          chain: [sameTarget],
+        },
+        security: {
+          description: "Security",
+          readOnly: true,
+          neverDowngrade: true,
+          bypassSameModelSkip: true,
+          chain: [sameTarget],
+        },
+        checker: {
+          description: "Checker",
+          readOnly: true,
+          neverDowngrade: true,
+          bypassSameModelSkip: true,
+          chain: [sameTarget],
+        },
+      },
+    };
+
+    const baseVerdict = {
+      delegate: true,
+      score: 5 as const,
+      category: "general" as const,
+      confidence: 0.92,
+      risky: 0.3,
+      reason: "Independent high-rigor check",
+      source: "judge" as const,
+    };
+
+    for (const [intent, expectedRole] of [
+      ["architect", "architect"],
+      ["security", "security"],
+      ["review", "checker"],
+    ] as const) {
+      const advice = buildHookAdviceFromVerdict(
+        { ...baseVerdict, intent },
+        bypassConfig,
+        {},
+        Date.now(),
+        "antigravity",
+        "gemini-4-neon-xhigh",
+      );
+      expect(advice.preferNativeSubagent).toBe(false);
+      expect(advice.recommendedTool).toBe("mesh_delegate");
+      expect(advice.recommendedRole).toBe(expectedRole);
+      expect(advice.directive).toContain(`role: "${expectedRole}"`);
+    }
+
+    // Without bypassSameModelSkip, same-model checker still preserves native subagent hint
+    const noBypassConfig: ProfilesConfig = {
+      ...bypassConfig,
+      roles: {
+        ...bypassConfig.roles,
+        checker: {
+          description: "Checker without bypass",
+          readOnly: true,
+          neverDowngrade: true,
+          chain: [sameTarget],
+        },
+      },
+    };
+    const sameModelChecker = buildHookAdviceFromVerdict(
+      { ...baseVerdict, intent: "review" },
+      noBypassConfig,
+      {},
+      Date.now(),
+      "antigravity",
+      "gemini-4-neon-xhigh",
+    );
+    expect(sameModelChecker.preferNativeSubagent).toBe(true);
+    expect(sameModelChecker.recommendedRole).toBe("checker");
+    expect(sameModelChecker.directive).toContain("invoke_subagent");
+  });
+
+  it("returns directive: null for architect and security when both specialist and checker roles are absent", () => {
+    const { config } = loadProfiles(profilesFile);
+    const reducedRoles = { ...config.roles };
+    delete reducedRoles.architect;
+    delete reducedRoles.security;
+    delete reducedRoles.checker;
+    const reducedConfig: ProfilesConfig = {
+      ...config,
+      roles: reducedRoles,
+    };
+
+    const baseVerdict = {
+      delegate: true,
+      score: 5 as const,
+      category: "general" as const,
+      confidence: 0.94,
+      risky: 0.4,
+      reason: "Needs specialist review",
+      source: "judge" as const,
+    };
+
+    for (const intent of ["architect", "security"] as const) {
+      const advice = buildHookAdviceFromVerdict(
+        { ...baseVerdict, intent },
+        reducedConfig,
+        {},
+        Date.now(),
+        "antigravity",
+        "gemini-4-neon-high",
+      );
+      expect(advice.intent).toBe(intent);
+      expect(advice.directive).toBeNull();
+      expect(advice.recommendedRole).toBeUndefined();
+      expect(advice.recommendedTool).toBeUndefined();
+    }
+  });
+
+  it("honors bypassSameModelSkip on coding (coder_routine) and suppresses ui self-check hint when ui_design bypasses", () => {
+    const { config } = loadProfiles(profilesFile);
+    const sameTarget: RunnerTarget = { runner: "antigravity", model: "gemini-4-neon-xhigh" };
+
+    const baseRouter = config.router!;
+
+    // Coding intent with coder_routine.bypassSameModelSkip = true and matching callerModel
+    const codingBypassConfig: ProfilesConfig = {
+      ...config,
+      roles: {
+        ...config.roles,
+        coder_routine: {
+          ...config.roles.coder_routine,
+          description: config.roles.coder_routine?.description ?? "Routine coder",
+          bypassSameModelSkip: true,
+          chain: [sameTarget],
+        },
+      },
+      router: {
+        ...baseRouter,
+        enabled: true,
+        scoreMap: {
+          ...baseRouter.scoreMap,
+          "3": {
+            label: "Standard",
+            description: "Standard tier",
+            target: sameTarget,
+          },
+        },
+      },
+    };
+
+    const codingAdvice = buildHookAdviceFromVerdict(
+      {
+        delegate: true,
+        intent: "coding",
+        score: 3,
+        category: "general",
+        confidence: 0.9,
+        risky: 0.1,
+        reason: "Implement feature",
+        source: "judge",
+      },
+      codingBypassConfig,
+      {},
+      Date.now(),
+      "antigravity",
+      "gemini-4-neon-xhigh",
+    );
+    expect(codingAdvice.intent).toBe("coding");
+    expect(codingAdvice.preferNativeSubagent).toBe(false);
+    expect(codingAdvice.recommendedTool).toBe("mesh_delegate");
+    expect(codingAdvice.directive).toContain("mesh_delegate");
+    expect(codingAdvice.directive).toContain("because bypassSameModelSkip is enabled for this role");
+    expect(codingAdvice.directive).not.toContain("differs from your executor model");
+
+    // UI intent with ui_design.bypassSameModelSkip = true and absent callerModel -> no same-model self-check hint
+    const uiBypassConfig: ProfilesConfig = {
+      ...config,
+      roles: {
+        ...config.roles,
+        ui_design: {
+          ...config.roles.ui_design,
+          description: config.roles.ui_design?.description ?? "UI design",
+          bypassSameModelSkip: true,
+          chain: [sameTarget],
+        },
+      },
+      router: {
+        ...baseRouter,
+        uiRoute: {
+          enabled: true,
+          label: "UI Route",
+          description: "UI design route",
+          target: sameTarget,
+        },
+      },
+    };
+
+    const uiAdvice = buildHookAdviceFromVerdict(
+      {
+        delegate: true,
+        intent: "ui",
+        score: 3,
+        category: "ui",
+        confidence: 0.92,
+        risky: 0.1,
+        reason: "Redesign settings panel",
+        source: "judge",
+      },
+      uiBypassConfig,
+      {},
+      Date.now(),
+      "antigravity",
+      undefined,
+    );
+    expect(uiAdvice.intent).toBe("ui");
+    expect(uiAdvice.preferNativeSubagent).toBe(false);
+    expect(uiAdvice.recommendedTool).toBe("mesh_delegate");
+    expect(uiAdvice.directive).not.toContain("If your active model is already");
+  });
 });

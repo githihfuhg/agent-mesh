@@ -173,6 +173,16 @@ describe("tui state & persistence helpers", () => {
     const toggled = toggleRoleFlag(config, "coder_routine", "readOnly");
     expect(toggled.roles.coder_routine!.readOnly).toBe(true);
 
+    const toggledNoSkip = toggleRoleFlag(config, "coder_routine", "bypassSameModelSkip");
+    expect(toggledNoSkip.roles.coder_routine!.bypassSameModelSkip).toBe(true);
+    const toggledNoSkipOff = toggleRoleFlag(toggledNoSkip, "coder_routine", "bypassSameModelSkip");
+    expect(toggledNoSkipOff.roles.coder_routine!.bypassSameModelSkip).toBe(false);
+
+    const toggledRefusal = toggleRoleFlag(config, "coder_routine", "fallbackOnRefusal");
+    expect(toggledRefusal.roles.coder_routine!.fallbackOnRefusal).toBe(true);
+    const toggledRefusalOff = toggleRoleFlag(toggledRefusal, "coder_routine", "fallbackOnRefusal");
+    expect(toggledRefusalOff.roles.coder_routine!.fallbackOnRefusal).toBe(false);
+
     // Filter models by multi-token query.
     const filtered = filterModels(
       ["opencode/deepseek-v4.1-flash-free", "opencode-go/qwen3.8-flash", "openai/gpt-6.1-sol"],

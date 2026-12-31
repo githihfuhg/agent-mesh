@@ -38,9 +38,13 @@ describe("OpenCode native subagents, Google AI Ultra, and Desktop support", () =
       expect(t.model ?? "").not.toMatch(/opencode-go\/(?:step-5|glm-5\.3|kimi-k3\.1-pro)\b/i);
     }
 
-    // No OpenAI/Codex in any non-checker coding role or score tier
+    // No OpenAI/Codex in any non-read-only coding role or score tier
+    const codexAllowedReadOnlyRoles = new Set(["checker", "architect", "security"]);
     for (const [roleName, role] of Object.entries(cfg.roles)) {
-      if (roleName === "checker") continue;
+      if (codexAllowedReadOnlyRoles.has(roleName)) {
+        expect(role.readOnly).toBe(true);
+        continue;
+      }
       for (const t of role.chain) {
         expect(t.runner).not.toBe("codex");
       }
@@ -131,6 +135,7 @@ describe("OpenCode native subagents, Google AI Ultra, and Desktop support", () =
         discoveredModels: [
           "opencode-go/deepseek-v4.1-flash",
           "google-ultra/gemini-4-neon",
+          "google-ultra/gemini-4-carbon",
           "google-ultra/gemini-helium",
         ],
         mergeConfig: true,
@@ -142,6 +147,8 @@ describe("OpenCode native subagents, Google AI Ultra, and Desktop support", () =
       "mesh-coder",
       "mesh-ui",
       "mesh-checker",
+      "mesh-architect",
+      "mesh-security",
       "mesh-tester",
       "mesh-coder-s2",
       "mesh-coder-s3",
@@ -179,6 +186,18 @@ describe("OpenCode native subagents, Google AI Ultra, and Desktop support", () =
     expect(checkerMd).toContain(expectedReadOnlyPermissions);
     expect(checkerMd).not.toContain("action: bash");
 
+    const architectMd = readFileSync(join(ocDir, "agents", "mesh-architect.md"), "utf8");
+    expect(architectMd).toContain("model: google-ultra/gemini-4-neon#max");
+    expect(architectMd).toContain(expectedReadOnlyPermissions);
+    expect(architectMd).not.toContain("action: bash");
+    expect(architectMd).toContain("APPROVE or REVISE");
+
+    const securityMd = readFileSync(join(ocDir, "agents", "mesh-security.md"), "utf8");
+    expect(securityMd).toContain("model: google-ultra/gemini-4-carbon#high");
+    expect(securityMd).toContain(expectedReadOnlyPermissions);
+    expect(securityMd).not.toContain("action: bash");
+    expect(securityMd).toContain("OWASP ASVS");
+
     // Read-write agents (mesh-tester, mesh-coder, mesh-coder-s4) must not deny edit/write/shell.
     const testerMd = readFileSync(join(ocDir, "agents", "mesh-tester.md"), "utf8");
     expect(testerMd).toContain("mode: subagent");
@@ -195,6 +214,8 @@ describe("OpenCode native subagents, Google AI Ultra, and Desktop support", () =
 
     const instructions = readFileSync(synced.instructionsPath, "utf8");
     expect(instructions).toContain("@mesh-tester");
+    expect(instructions).toContain("@mesh-architect");
+    expect(instructions).toContain("@mesh-security");
     expect(instructions).toContain("Manual QA & Test Environments");
 
     // User's custom agent untouched
@@ -215,10 +236,25 @@ describe("OpenCode native subagents, Google AI Ultra, and Desktop support", () =
     expect(existsSync(synced.instructionsPath)).toBe(true);
   });
 
-  it("skips mesh-tester sync entirely for legacy profiles without manual_tester", () => {
+  it("skips mesh-tester, mesh-architect, and mesh-security sync and removes stale managed files for legacy profiles", () => {
     const fakeHome = join(tempDir, "legacy-home");
+    const agentsDir = join(fakeHome, ".config", "opencode", "agents");
+    mkdirSync(agentsDir, { recursive: true });
+    for (const staleName of ["mesh-tester.md", "mesh-architect.md", "mesh-security.md"]) {
+      writeFileSync(
+        join(agentsDir, staleName),
+        "---\ndescription: stale\nmode: subagent\n---\n<!-- managed-by: agent-mesh -->\nstale\n",
+        "utf8",
+      );
+    }
+
     const preset = getPreset("opencode-ultra")!;
-    const { manual_tester: _omit, ...legacyRoles } = preset.config.roles;
+    const {
+      manual_tester: _omitTester,
+      architect: _omitArchitect,
+      security: _omitSecurity,
+      ...legacyRoles
+    } = preset.config.roles;
     const synced = syncOpenCodeNativeSetup(
       { ...preset.config, roles: legacyRoles, activePreset: "legacy" },
       {
@@ -227,12 +263,17 @@ describe("OpenCode native subagents, Google AI Ultra, and Desktop support", () =
       },
     );
 
-    expect(synced.agents.map((a) => a.name)).not.toContain("mesh-tester");
-    expect(
-      existsSync(join(fakeHome, ".config", "opencode", "agents", "mesh-tester.md")),
-    ).toBe(false);
+    const names = synced.agents.map((a) => a.name);
+    expect(names).not.toContain("mesh-tester");
+    expect(names).not.toContain("mesh-architect");
+    expect(names).not.toContain("mesh-security");
+    expect(existsSync(join(agentsDir, "mesh-tester.md"))).toBe(false);
+    expect(existsSync(join(agentsDir, "mesh-architect.md"))).toBe(false);
+    expect(existsSync(join(agentsDir, "mesh-security.md"))).toBe(false);
     const instructions = readFileSync(synced.instructionsPath, "utf8");
     expect(instructions).not.toContain("mesh-tester");
+    expect(instructions).not.toContain("mesh-architect");
+    expect(instructions).not.toContain("mesh-security");
   });
 
   it("routes OpenCode hooks natively to OpenCode task subagents on opencode-ultra and to MCP only for external harnesses", async () => {

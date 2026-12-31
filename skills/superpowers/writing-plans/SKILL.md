@@ -176,6 +176,10 @@ After writing the complete plan, look at the spec with fresh eyes and check the 
 
 If you find issues, fix them inline. No need to re-review — just fix and move on. If you find a spec requirement with no task, add the task.
 
+## Architectural Gate
+
+Before handing off or executing any non-trivial, multi-file, or migration plan, run one pass of `mesh_delegate` (`role: "architect"`, read-only, omitting runner/model/variant) with the plan and relevant `mesh_research` facts. Challenge abstractions/reuse, NFR and latency budgets, migration scale/rollback, and `<5`-minute task decomposition; resolve blocking `REVISE` items before implementation begins.
+
 ## Execution Handoff
 
 After saving and self-reviewing the plan, link it for your human partner
